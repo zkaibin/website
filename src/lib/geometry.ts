@@ -22,6 +22,11 @@ export interface DepthMeshOptions {
   dropMask?: Float32Array
   dropMaskWidth?: number
   dropMaskHeight?: number
+  /**
+   * When true with dropMask, also drop if any cell corner is masked —
+   * reduces sawtooth stubs on coarse mobile grids.
+   */
+  dropSampleCorners?: boolean
   /** Z bias added to all vertices (background layer sits farther) */
   zBias?: number
 }
@@ -43,6 +48,7 @@ export function buildDepthGeometry(options: DepthMeshOptions): THREE.BufferGeome
     dropMask,
     dropMaskWidth,
     dropMaskHeight,
+    dropSampleCorners = false,
     zBias = 0,
   } = options
 
@@ -94,9 +100,20 @@ export function buildDepthGeometry(options: DepthMeshOptions): THREE.BufferGeome
       const c = a + (gw + 1)
       const d = c + 1
 
+      const u0 = gx / gw
+      const u1 = (gx + 1) / gw
+      const v0 = gy / gh
+      const v1 = (gy + 1) / gh
       const uMid = (gx + 0.5) / gw
       const vMid = (gy + 0.5) / gh
-      if (sampleDrop(uMid, vMid) > 0.55) {
+      const dropHit =
+        sampleDrop(uMid, vMid) > 0.55 ||
+        (dropSampleCorners &&
+          (sampleDrop(u0, v0) > 0.55 ||
+            sampleDrop(u1, v0) > 0.55 ||
+            sampleDrop(u0, v1) > 0.55 ||
+            sampleDrop(u1, v1) > 0.55))
+      if (dropHit) {
         // Intentionally omit — show layer behind
         continue
       }

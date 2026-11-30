@@ -1,14 +1,20 @@
 /**
  * Depth discontinuity masks, dilation, and canvas expansion for layered fill.
+ * Silhouette-first: tear/drop follows subject outline, not every depth noise edge.
  */
 
 export interface OcclusionMasks {
-  /** 0..1, high at depth jumps (silhouette edges) */
+  /** 0..1, high at depth jumps (raw gradient strength) */
   edge: Float32Array
-  /** 1 = fill / invent (dilated FG + pads), 0 = keep */
+  /** 1 = fill / invent (dilated solid FG + pads), 0 = keep */
   fill: Float32Array
-  /** 1 = likely foreground (near side of discontinuity) */
+  /** 1 = solid foreground subject (near depth body) */
   foreground: Float32Array
+  /**
+   * Thin band around the FG silhouette only — use for FG mesh drop / tear.
+   * Excludes internal depth edges (windows, body panel noise).
+   */
+  silhouette: Float32Array
   width: number
   height: number
 }
@@ -48,70 +54,271 @@ export function sampleDepth(
   return (d00 * (1 - tx) + d10 * tx) * (1 - ty) + (d01 * (1 - tx) + d11 * tx) * ty
 }
 
+/** Light separable box blur — kills speckles that become false tears. */
+export function smoothDepth(
+  depth: Float32Array,
+  width: number,
+  height: number,
+  radius = 1,
+): Float32Array {
+  const r = Math.max(0, Math.round(radius))
+  if (r === 0) return new Float32Array(depth)
+  const tmp = new Float32Array(depth.length)
+  const out = new Float32Array(depth.length)
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      let sum = 0
+      let n = 0
+      const x0 = Math.max(0, x - r)
+      const x1 = Math.min(width - 1, x + r)
+      const row = y * width
+      for (let xx = x0; xx <= x1; xx++) {
+        sum += depth[row + xx]
+        n++
+      }
+      tmp[row + x] = sum / n
+    }
+  }
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      let sum = 0
+      let n = 0
+      const y0 = Math.max(0, y - r)
+      const y1 = Math.min(height - 1, y + r)
+      for (let yy = y0; yy <= y1; yy++) {
+        sum += tmp[yy * width + x]
+        n++
+      }
+      out[y * width + x] = sum / n
+    }
+  }
+  return out
+}
+
+function percentileOf(values: Float32Array, p: number): number {
+  const copy = Float32Array.from(values)
+  copy.sort()
+  const idx = Math.min(
+    copy.length - 1,
+    Math.max(0, Math.floor(p * (copy.length - 1))),
+  )
+  return copy[idx]
+}
+
 /**
- * Build edge + foreground + fill masks from a relative depth map
- * (higher = closer). Fill mask is aggressively dilated for side/behind invent.
+ * Build edge + solid FG + silhouette + fill masks from a relative depth map
+ * (higher = closer). Fill invents behind the subject; silhouette drives mesh tear.
  */
 export function buildOcclusionMasks(
   depth: Float32Array,
   width: number,
   height: number,
   options?: {
-    /** Relative jump threshold (fraction of depth range ≈ 1) */
+    /** Relative jump threshold (fraction of depth range ≈ 1); adaptive floor */
     edgeThreshold?: number
     /** Dilation radius in pixels for fill region */
     dilateRadius?: number
+    /** Pre-blur radius before gradients (reduces body-panel false edges) */
+    smoothRadius?: number
   },
 ): OcclusionMasks {
-  const edgeThreshold = options?.edgeThreshold ?? 0.085
-  const dilateRadius = options?.dilateRadius ?? Math.max(8, Math.round(Math.min(width, height) * 0.045))
+  const edgeThresholdFloor = options?.edgeThreshold ?? 0.085
+  const dilateRadius =
+    options?.dilateRadius ??
+    Math.max(8, Math.round(Math.min(width, height) * 0.045))
+  const smoothRadius = options?.smoothRadius ?? 1
 
-  const edge = new Float32Array(width * height)
-  const foreground = new Float32Array(width * height)
+  const smoothed = smoothDepth(depth, width, height, smoothRadius)
+  const n = width * height
+  const edge = new Float32Array(n)
+  const grad = new Float32Array(n)
 
+  // Sobel-ish gradient magnitude (smoother than raw neighbor jumps).
   for (let y = 0; y < height; y++) {
     for (let x = 0; x < width; x++) {
       const i = y * width + x
-      const d = depth[i]
+      const xm = Math.max(0, x - 1)
+      const xp = Math.min(width - 1, x + 1)
+      const ym = Math.max(0, y - 1)
+      const yp = Math.min(height - 1, y + 1)
       const dx =
-        x + 1 < width ? Math.abs(depth[i + 1] - d) : 0
+        -smoothed[ym * width + xm] -
+        2 * smoothed[y * width + xm] -
+        smoothed[yp * width + xm] +
+        smoothed[ym * width + xp] +
+        2 * smoothed[y * width + xp] +
+        smoothed[yp * width + xp]
       const dy =
-        y + 1 < height ? Math.abs(depth[i + width] - d) : 0
-      const jump = Math.max(dx, dy)
-      edge[i] = jump >= edgeThreshold ? Math.min(1, jump / (edgeThreshold * 2.5)) : 0
-
-      // Near side of a jump → foreground (for left/up neighbor compare)
-      if (x + 1 < width && Math.abs(depth[i + 1] - d) >= edgeThreshold) {
-        if (d > depth[i + 1]) foreground[i] = 1
-        else foreground[i + 1] = 1
-      }
-      if (y + 1 < height && Math.abs(depth[i + width] - d) >= edgeThreshold) {
-        if (d > depth[i + width]) foreground[i] = 1
-        else foreground[i + width] = 1
-      }
+        -smoothed[ym * width + xm] -
+        2 * smoothed[ym * width + x] -
+        smoothed[ym * width + xp] +
+        smoothed[yp * width + xm] +
+        2 * smoothed[yp * width + x] +
+        smoothed[yp * width + xp]
+      const mag = Math.hypot(dx, dy) / 8
+      grad[i] = mag
     }
   }
 
-  // Flood-ish: also mark very near pixels as FG when depth is above Otsu-ish mid
-  // so solid subjects get filled behind, not only thin edges.
+  // Adaptive threshold: ignore weak noise edges inside flat panels.
+  const gThr = Math.max(edgeThresholdFloor, percentileOf(grad, 0.9) * 0.85)
+  for (let i = 0; i < n; i++) {
+    edge[i] = grad[i] >= gThr ? Math.min(1, grad[i] / (gThr * 2.2)) : 0
+  }
+
+  // Suppress isolated edge speckles (need a neighbor).
+  const edgeClean = new Float32Array(n)
+  for (let y = 1; y < height - 1; y++) {
+    for (let x = 1; x < width - 1; x++) {
+      const i = y * width + x
+      if (edge[i] < 0.15) continue
+      let support = 0
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          if (dx === 0 && dy === 0) continue
+          if (edge[(y + dy) * width + (x + dx)] > 0.15) support++
+        }
+      }
+      if (support >= 2) edgeClean[i] = edge[i]
+    }
+  }
+
+  // Solid FG body from depth — not only thin discontinuity pixels.
   let sum = 0
-  for (let i = 0; i < depth.length; i++) sum += depth[i]
-  const mean = sum / depth.length
-  for (let i = 0; i < depth.length; i++) {
-    if (depth[i] > mean + 0.12 && edge[i] > 0.15) {
-      foreground[i] = 1
+  let sumSq = 0
+  for (let i = 0; i < n; i++) {
+    const d = smoothed[i]
+    sum += d
+    sumSq += d * d
+  }
+  const mean = sum / n
+  const variance = Math.max(0, sumSq / n - mean * mean)
+  const std = Math.sqrt(variance)
+  const nearCut = Math.min(0.78, Math.max(mean + 0.06, mean + 0.35 * std))
+
+  const foreground = new Float32Array(n)
+  for (let i = 0; i < n; i++) {
+    if (smoothed[i] >= nearCut) foreground[i] = 1
+  }
+
+  // Keep FG only where it touches a strong edge (subject vs background),
+  // plus a light dilate so the body stays solid — drops sky/ground flats.
+  const nearEdge = dilateBinary(edgeClean, width, height, Math.max(3, Math.round(Math.min(width, height) * 0.02)))
+  for (let i = 0; i < n; i++) {
+    if (nearEdge[i] < 0.5) foreground[i] = 0
+  }
+  // Re-grow body inside the edge shell from remaining seeds via morph close.
+  const bodySeed = new Float32Array(foreground)
+  // Also mark near-side of strong discontinuities as FG seeds.
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const i = y * width + x
+      const d = smoothed[i]
+      if (x + 1 < width && Math.abs(smoothed[i + 1] - d) >= gThr) {
+        if (d > smoothed[i + 1]) bodySeed[i] = 1
+        else bodySeed[i + 1] = 1
+      }
+      if (y + 1 < height && Math.abs(smoothed[i + width] - d) >= gThr) {
+        if (d > smoothed[i + width]) bodySeed[i] = 1
+        else bodySeed[i + width] = 1
+      }
     }
   }
 
-  // Dilate foreground into a fill mask (invent behind subject)
-  const fill = dilateBinary(foreground, width, height, dilateRadius)
+  // Flood FG into near-depth pixels from seeds (bounded by far depth).
+  const flooded = floodForeground(
+    smoothed,
+    bodySeed,
+    width,
+    height,
+    nearCut - 0.04,
+  )
+  // Morphological close fills windshield / roof holes in the subject mask.
+  const closeR = Math.max(2, Math.round(Math.min(width, height) * 0.018))
+  const foregroundSolid = erodeBinary(
+    dilateBinary(flooded, width, height, closeR),
+    width,
+    height,
+    closeR,
+  )
 
-  // Also include strong edges so tears get paint
-  for (let i = 0; i < fill.length; i++) {
-    if (edge[i] > 0.35) fill[i] = 1
+  // Silhouette band only — smooth ring around FG, not internal edges.
+  const silOuter = Math.max(2, Math.round(Math.min(width, height) * 0.014))
+  const silInner = Math.max(1, Math.round(silOuter * 0.55))
+  const outer = dilateBinary(foregroundSolid, width, height, silOuter)
+  const inner = erodeBinary(foregroundSolid, width, height, silInner)
+  const silhouette = new Float32Array(n)
+  for (let i = 0; i < n; i++) {
+    silhouette[i] = outer[i] > 0.5 && inner[i] < 0.5 ? 1 : 0
+  }
+  // Close the ring slightly so mesh holes aren't sawtooth speckles.
+  const silhouetteSmooth = erodeBinary(
+    dilateBinary(silhouette, width, height, 1),
+    width,
+    height,
+    1,
+  )
+
+  // Fill invents a *thick ring* behind/beside the silhouette + (later) side pads.
+  // Do NOT mask the whole solid subject — that forced LaMa to reinvent the entire
+  // car face at ~450px and produced the smeared blocky wall in the user report.
+  const fillOuter = dilateBinary(foregroundSolid, width, height, dilateRadius)
+  const keepCore = Math.max(
+    2,
+    Math.round(Math.min(width, height) * 0.02),
+  )
+  const fillInner = erodeBinary(foregroundSolid, width, height, keepCore)
+  const fill = new Float32Array(n)
+  for (let i = 0; i < n; i++) {
+    // Ring only — never promote internal depth edges (windows / panel noise)
+    // into the inpaint mask; those caused dark vertical seams on the car.
+    fill[i] = fillOuter[i] > 0.5 && fillInner[i] < 0.5 ? 1 : 0
   }
 
-  return { edge, fill, foreground, width, height }
+  return {
+    edge: edgeClean,
+    fill,
+    foreground: foregroundSolid,
+    silhouette: silhouetteSmooth,
+    width,
+    height,
+  }
+}
+
+/** Grow FG seeds into connected near-depth pixels (stops at far background). */
+function floodForeground(
+  depth: Float32Array,
+  seeds: Float32Array,
+  width: number,
+  height: number,
+  minDepth: number,
+): Float32Array {
+  const out = new Float32Array(seeds.length)
+  const stack: number[] = []
+  for (let i = 0; i < seeds.length; i++) {
+    if (seeds[i] > 0.5 && depth[i] >= minDepth) {
+      out[i] = 1
+      stack.push(i)
+    }
+  }
+  while (stack.length) {
+    const i = stack.pop()!
+    const x = i % width
+    const y = (i / width) | 0
+    const neighbors = [
+      x > 0 ? i - 1 : -1,
+      x + 1 < width ? i + 1 : -1,
+      y > 0 ? i - width : -1,
+      y + 1 < height ? i + width : -1,
+    ]
+    for (const j of neighbors) {
+      if (j < 0 || out[j] > 0.5) continue
+      if (depth[j] < minDepth) continue
+      out[j] = 1
+      stack.push(j)
+    }
+  }
+  return out
 }
 
 export function dilateBinary(
@@ -154,6 +361,23 @@ export function dilateBinary(
       out[y * width + x] = m
     }
   }
+  return out
+}
+
+export function erodeBinary(
+  src: Float32Array,
+  width: number,
+  height: number,
+  radius: number,
+): Float32Array {
+  if (radius <= 0) return new Float32Array(src)
+  const r = Math.max(1, Math.round(radius))
+  // Erode = invert → dilate → invert
+  const inv = new Float32Array(src.length)
+  for (let i = 0; i < src.length; i++) inv[i] = src[i] > 0.5 ? 0 : 1
+  const dilated = dilateBinary(inv, width, height, r)
+  const out = new Float32Array(src.length)
+  for (let i = 0; i < src.length; i++) out[i] = dilated[i] > 0.5 ? 0 : 1
   return out
 }
 
@@ -282,6 +506,67 @@ export function heuristicInpaint(
     m = next
     next = swap
     if (changed === 0) break
+  }
+  ctx.putImageData(img, 0, 0)
+  return canvas
+}
+
+/**
+ * Soften hard mask boundaries in-place: blend inpainted pixels near the
+ * keep/fill edge toward neighboring kept colors (reduces blocky seams).
+ */
+export function featherInpaintSeams(
+  canvas: HTMLCanvasElement,
+  mask: Float32Array,
+  radius = 2,
+): HTMLCanvasElement {
+  const w = canvas.width
+  const h = canvas.height
+  const r = Math.max(1, Math.round(radius))
+  const ctx = canvas.getContext('2d', { willReadFrequently: true })
+  if (!ctx) return canvas
+  const img = ctx.getImageData(0, 0, w, h)
+  const data = img.data
+  const copy = new Uint8ClampedArray(data)
+
+  for (let y = r; y < h - r; y++) {
+    for (let x = r; x < w - r; x++) {
+      const i = y * w + x
+      if (mask[i] < 0.5) continue
+      // Only feather near the boundary (has a kept neighbor in radius).
+      let hasKeep = false
+      for (let dy = -r; dy <= r && !hasKeep; dy++) {
+        for (let dx = -r; dx <= r; dx++) {
+          if (mask[(y + dy) * w + (x + dx)] < 0.5) {
+            hasKeep = true
+            break
+          }
+        }
+      }
+      if (!hasKeep) continue
+
+      let rSum = 0
+      let gSum = 0
+      let bSum = 0
+      let wSum = 0
+      for (let dy = -r; dy <= r; dy++) {
+        for (let dx = -r; dx <= r; dx++) {
+          const j = (y + dy) * w + (x + dx)
+          const keep = mask[j] < 0.5
+          const weight = keep ? 2.2 : 0.65
+          const p = j * 4
+          rSum += copy[p] * weight
+          gSum += copy[p + 1] * weight
+          bSum += copy[p + 2] * weight
+          wSum += weight
+        }
+      }
+      const p = i * 4
+      const t = 0.55
+      data[p] = Math.round(copy[p] * (1 - t) + (rSum / wSum) * t)
+      data[p + 1] = Math.round(copy[p + 1] * (1 - t) + (gSum / wSum) * t)
+      data[p + 2] = Math.round(copy[p + 2] * (1 - t) + (bSum / wSum) * t)
+    }
   }
   ctx.putImageData(img, 0, 0)
   return canvas

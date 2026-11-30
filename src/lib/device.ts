@@ -150,11 +150,13 @@ export async function detectDevice(): Promise<DeviceProfile> {
       webgpuSoftware,
       preferFallback: true,
       forceWasmInpaint: true,
-      // Keep display texture modest; fill ≤ ~420 so +8% pad still fits one 512 tile.
+      // Keep display texture modest; fill ≤ ~448 + 7% pad still fits one 512 tile.
+      // Slightly higher mesh + depth long-edge reduces silhouette sawteeth without
+      // undoing the jetsam fix (depth weights still disposed before LaMa).
       maxTextureEdge: 1024,
-      fillMaxEdge: 420,
-      inferenceLongEdge: 364,
-      meshGrid: 128,
+      fillMaxEdge: 448,
+      inferenceLongEdge: 392,
+      meshGrid: 160,
     }
   }
 

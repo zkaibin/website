@@ -42,11 +42,12 @@ Fill pipeline: depth-edge tear → dilated occlusion mask → **side pad** → h
 Safari jetsams tabs near ~1–1.5 GB. Fill used to reset around ~90% progress when peak RAM spiked (depth weights + multiple full-res canvases + LaMa activations). The mobile path now:
 
 - Forces the **37 MB** int4/int8 model and **WASM** (not WebGPU) on iOS/Safari
-- Caps display texture (~1024) and **fill work canvas (~448 + small pad)** so LaMa often runs as a **single 512 tile**
+- Caps display texture (~1024) and **fill work canvas (~448 + ~7% pad)** so LaMa often runs as a **single 512 tile**
 - Disposes the depth pipeline **before** loading LaMa
 - Reuses tile NCHW / ImageData buffers, disposes ORT tensors each tile, yields between chunks
 - Keeps background depth at **depth-map** resolution (not full texture pixels)
 - Skips mipmaps + full-res mask preview on touch devices
+- **Silhouette tear (quality):** FG mesh drops a smooth subject outline band only — not every internal depth edge (windows / panel noise). Mesh grid ~160, depth long-edge ~392, thicker heuristic seed + seam feather. Still disposes depth before LaMa.
 
 Desktop quality path is unchanged (fp32 WebGPU when available, larger pad / resolution).
 
