@@ -2,7 +2,22 @@
 
 Client-only SPA: upload a photo → on-device monocular depth → textured parallax mesh → orbit → save a PNG from a new angle.
 
+**Live:** [https://zkaibin.github.io/website/](https://zkaibin.github.io/website/) (project site — Vite `base` is `/website/`)
+
 **Privacy:** inference never leaves the browser. Photos are not uploaded for processing.
+
+## Deploy (GitHub Pages)
+
+CI builds `dist/` and deploys via [`.github/workflows/deploy-pages.yml`](.github/workflows/deploy-pages.yml) on every push to `main`.
+
+**One-time setup** (required; the API cannot enable this for you):
+
+1. Open [Settings → Pages](https://github.com/zkaibin/website/settings/pages)
+2. Under **Build and deployment → Source**, choose **GitHub Actions**
+3. Merge this deploy PR (or re-run the **Deploy GitHub Pages** workflow after enabling)
+4. Wait for the workflow to finish, then open https://zkaibin.github.io/website/
+
+No custom domain is configured. This is **not** a user site (`zkaibin.github.io`); the repo name `website` makes it a project site at `/website/`.
 
 ## Stack
 
