@@ -8,16 +8,11 @@ Client-only SPA: upload a photo → on-device monocular depth → textured paral
 
 ## Deploy (GitHub Pages)
 
-CI builds `dist/` and deploys via [`.github/workflows/deploy-pages.yml`](.github/workflows/deploy-pages.yml) on every push to `main`.
+CI builds `dist/` and deploys via [`.github/workflows/deploy-pages.yml`](.github/workflows/deploy-pages.yml) on every push to `main` (Source: **GitHub Actions**).
 
-**One-time setup** (required; the API cannot enable this for you):
+Do **not** use the Jekyll “Deploy … Pages” sample workflow — this is a Vite SPA, not Jekyll. Only `deploy-pages.yml` should publish the site.
 
-1. Open [Settings → Pages](https://github.com/zkaibin/website/settings/pages)
-2. Under **Build and deployment → Source**, choose **GitHub Actions**
-3. Merge this deploy PR (or re-run the **Deploy GitHub Pages** workflow after enabling)
-4. Wait for the workflow to finish, then open https://zkaibin.github.io/website/
-
-No custom domain is configured. This is **not** a user site (`zkaibin.github.io`); the repo name `website` makes it a project site at `/website/`.
+No custom domain. Project site URL: https://zkaibin.github.io/website/ (not `zkaibin.github.io`).
 
 ## Stack
 
