@@ -298,3 +298,14 @@ export function fakeDepth(
 export function canvasFromBitmap(bitmap: ImageBitmap): HTMLCanvasElement {
   return bitmapToCanvas(bitmap)
 }
+
+/** Release cached depth pipeline weights (call before LaMa on memory-tight devices). */
+export async function disposeDepth(): Promise<void> {
+  if (!cached) return
+  try {
+    await cached.pipe.dispose?.()
+  } catch {
+    /* ignore */
+  }
+  cached = null
+}

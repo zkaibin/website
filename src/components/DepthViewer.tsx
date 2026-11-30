@@ -136,15 +136,23 @@ const DepthViewer = forwardRef<DepthViewerHandle, Props>(function DepthViewer(
 
     const disposables: Array<{ dispose: () => void }> = []
 
+    // Layered fill already holds extra canvases; skip mip chains on touch /
+    // iOS-class devices to keep GPU memory under Safari's jetsam threshold.
+    const saveGpuMem =
+      typeof navigator !== 'undefined' &&
+      (/iPhone|iPad|iPod|Android|Mobile/i.test(navigator.userAgent) ||
+        (navigator.maxTouchPoints > 1 && window.innerWidth < 900))
+    const texOpts = saveGpuMem ? { mipmaps: false } : undefined
+
     const layered = useLayers && mesh.layers
     if (layered && mesh.layers) {
       const L = mesh.layers
-      const bgTex = createPhotoTexture(L.backgroundTexture)
+      const bgTex = createPhotoTexture(L.backgroundTexture, texOpts)
       const bgGeo = buildBackgroundGeometry({
         depth: L.backgroundDepth,
         depthWidth: L.depthWidth,
         depthHeight: L.depthHeight,
-        grid: Math.min(mesh.meshGrid + 32, 320),
+        grid: Math.min(mesh.meshGrid + 32, saveGpuMem ? 192 : 320),
         depthScale: 0.58,
         worldWidth: 2.6 * L.backgroundWorldScale,
         tearSteep: false,
@@ -160,7 +168,7 @@ const DepthViewer = forwardRef<DepthViewerHandle, Props>(function DepthViewer(
       const fgDepth = mesh.fgDepth ?? mesh.depth
       const fgDw = mesh.fgDepthWidth ?? mesh.depthWidth
       const fgDh = mesh.fgDepthHeight ?? mesh.depthHeight
-      const fgTex = createPhotoTexture(mesh.textureSource)
+      const fgTex = createPhotoTexture(mesh.textureSource, texOpts)
       const fgGeo = buildDepthGeometry({
         depth: fgDepth,
         depthWidth: fgDw,
@@ -183,7 +191,7 @@ const DepthViewer = forwardRef<DepthViewerHandle, Props>(function DepthViewer(
       scene.add(fgMesh)
       disposables.push(fgTex, fgGeo, fgMat)
     } else {
-      const texture = createPhotoTexture(mesh.textureSource)
+      const texture = createPhotoTexture(mesh.textureSource, texOpts)
       const geometry = buildDepthGeometry({
         depth: mesh.depth,
         depthWidth: mesh.depthWidth,
