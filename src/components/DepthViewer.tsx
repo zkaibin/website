@@ -3,9 +3,27 @@ import * as THREE from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 import {
   buildDepthGeometry,
+  buildBackgroundGeometry,
   createPhotoTexture,
 } from '../lib/geometry'
 import { downloadCanvasPng } from '../lib/capture'
+
+export interface LayeredMeshData {
+  backgroundTexture: HTMLCanvasElement
+  backgroundDepth: Float32Array
+  depthWidth: number
+  depthHeight: number
+  foregroundDrop: Float32Array
+  /** Drop mask is at original depth resolution — store dims */
+  dropWidth: number
+  dropHeight: number
+  backgroundWorldScale: number
+  modelLabel: string
+  modelId: string
+  approxMb: number
+  device: string
+  generative: boolean
+}
 
 export interface ViewerMeshData {
   depth: Float32Array
@@ -13,6 +31,12 @@ export interface ViewerMeshData {
   depthHeight: number
   textureSource: HTMLCanvasElement
   meshGrid: number
+  /** When set and useLayers, render FG+BG instead of single mesh */
+  layers?: LayeredMeshData
+  /** Original depth dims for FG (when layers use expanded BG depth) */
+  fgDepth?: Float32Array
+  fgDepthWidth?: number
+  fgDepthHeight?: number
 }
 
 export interface DepthViewerHandle {
@@ -22,6 +46,10 @@ export interface DepthViewerHandle {
 
 interface Props {
   mesh: ViewerMeshData
+  /** Prefer layered scene when layers exist */
+  useLayers?: boolean
+  /** Show wider orbit when enhanced */
+  enhancedOrbit?: boolean
   onReady?: () => void
 }
 
@@ -35,7 +63,7 @@ interface ViewerApi {
 }
 
 const DepthViewer = forwardRef<DepthViewerHandle, Props>(function DepthViewer(
-  { mesh, onReady },
+  { mesh, useLayers = true, enhancedOrbit = false, onReady },
   ref,
 ) {
   const mountRef = useRef<HTMLDivElement>(null)
@@ -95,42 +123,97 @@ const DepthViewer = forwardRef<DepthViewerHandle, Props>(function DepthViewer(
     controls.rotateSpeed = 0.55
     controls.zoomSpeed = 0.7
     controls.panSpeed = 0.45
-    // Soft clamps: keep orbit in a plausible parallax range (avoid edge-on smear)
-    controls.minDistance = 1.45
-    controls.maxDistance = 3.35
-    controls.minPolarAngle = Math.PI * 0.38
-    controls.maxPolarAngle = Math.PI * 0.62
-    controls.minAzimuthAngle = -Math.PI * 0.22
-    controls.maxAzimuthAngle = Math.PI * 0.22
+
+    const wide = enhancedOrbit && useLayers && Boolean(mesh.layers)
+    controls.minDistance = wide ? 1.25 : 1.45
+    controls.maxDistance = wide ? 3.85 : 3.35
+    controls.minPolarAngle = Math.PI * (wide ? 0.32 : 0.38)
+    controls.maxPolarAngle = Math.PI * (wide ? 0.68 : 0.62)
+    controls.minAzimuthAngle = -Math.PI * (wide ? 0.38 : 0.22)
+    controls.maxAzimuthAngle = Math.PI * (wide ? 0.38 : 0.22)
     controls.target.copy(defaultTarget)
     controls.update()
 
-    const texture = createPhotoTexture(mesh.textureSource)
-    const geometry = buildDepthGeometry({
-      depth: mesh.depth,
-      depthWidth: mesh.depthWidth,
-      depthHeight: mesh.depthHeight,
-      grid: mesh.meshGrid,
-      depthScale: 0.62,
-      worldWidth: 2.6,
-    })
+    const disposables: Array<{ dispose: () => void }> = []
 
-    const material = new THREE.MeshBasicMaterial({
-      map: texture,
-      side: THREE.DoubleSide,
-    })
-    const photoMesh = new THREE.Mesh(geometry, material)
-    scene.add(photoMesh)
+    const layered = useLayers && mesh.layers
+    if (layered && mesh.layers) {
+      const L = mesh.layers
+      const bgTex = createPhotoTexture(L.backgroundTexture)
+      const bgGeo = buildBackgroundGeometry({
+        depth: L.backgroundDepth,
+        depthWidth: L.depthWidth,
+        depthHeight: L.depthHeight,
+        grid: Math.min(mesh.meshGrid + 32, 320),
+        depthScale: 0.58,
+        worldWidth: 2.6 * L.backgroundWorldScale,
+        tearSteep: false,
+      })
+      const bgMat = new THREE.MeshBasicMaterial({
+        map: bgTex,
+        side: THREE.DoubleSide,
+      })
+      const bgMesh = new THREE.Mesh(bgGeo, bgMat)
+      scene.add(bgMesh)
+      disposables.push(bgTex, bgGeo, bgMat)
 
-    const backGeo = new THREE.PlaneGeometry(8, 8)
-    const backMat = new THREE.MeshBasicMaterial({
-      color: 0x0a1219,
-      transparent: true,
-      opacity: 0.9,
-    })
-    const back = new THREE.Mesh(backGeo, backMat)
-    back.position.z = -0.8
-    scene.add(back)
+      const fgDepth = mesh.fgDepth ?? mesh.depth
+      const fgDw = mesh.fgDepthWidth ?? mesh.depthWidth
+      const fgDh = mesh.fgDepthHeight ?? mesh.depthHeight
+      const fgTex = createPhotoTexture(mesh.textureSource)
+      const fgGeo = buildDepthGeometry({
+        depth: fgDepth,
+        depthWidth: fgDw,
+        depthHeight: fgDh,
+        grid: mesh.meshGrid,
+        depthScale: 0.62,
+        worldWidth: 2.6,
+        tearSteep: true,
+        tearThreshold: 0.34,
+        dropMask: L.foregroundDrop,
+        dropMaskWidth: L.dropWidth,
+        dropMaskHeight: L.dropHeight,
+      })
+      const fgMat = new THREE.MeshBasicMaterial({
+        map: fgTex,
+        side: THREE.DoubleSide,
+        depthWrite: true,
+      })
+      const fgMesh = new THREE.Mesh(fgGeo, fgMat)
+      scene.add(fgMesh)
+      disposables.push(fgTex, fgGeo, fgMat)
+    } else {
+      const texture = createPhotoTexture(mesh.textureSource)
+      const geometry = buildDepthGeometry({
+        depth: mesh.depth,
+        depthWidth: mesh.depthWidth,
+        depthHeight: mesh.depthHeight,
+        grid: mesh.meshGrid,
+        depthScale: 0.62,
+        worldWidth: 2.6,
+        // F0 baseline: tear steep triangles even without fill
+        tearSteep: true,
+        tearThreshold: 0.42,
+      })
+      const material = new THREE.MeshBasicMaterial({
+        map: texture,
+        side: THREE.DoubleSide,
+      })
+      const photoMesh = new THREE.Mesh(geometry, material)
+      scene.add(photoMesh)
+      disposables.push(texture, geometry, material)
+
+      const backGeo = new THREE.PlaneGeometry(8, 8)
+      const backMat = new THREE.MeshBasicMaterial({
+        color: 0x0a1219,
+        transparent: true,
+        opacity: 0.9,
+      })
+      const back = new THREE.Mesh(backGeo, backMat)
+      back.position.z = -0.8
+      scene.add(back)
+      disposables.push(backGeo, backMat)
+    }
 
     apiRef.current = {
       renderer,
@@ -168,18 +251,14 @@ const DepthViewer = forwardRef<DepthViewerHandle, Props>(function DepthViewer(
       cancelAnimationFrame(frame)
       ro.disconnect()
       controls.dispose()
-      geometry.dispose()
-      material.dispose()
-      texture.dispose()
-      backGeo.dispose()
-      backMat.dispose()
+      for (const d of disposables) d.dispose()
       renderer.dispose()
       if (renderer.domElement.parentElement === mount) {
         mount.removeChild(renderer.domElement)
       }
       apiRef.current = null
     }
-  }, [mesh, onReady])
+  }, [mesh, useLayers, enhancedOrbit, onReady])
 
   return <div className="viewer-mount" ref={mountRef} />
 })

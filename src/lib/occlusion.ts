@@ -1,0 +1,392 @@
+/**
+ * Depth discontinuity masks, dilation, and canvas expansion for layered fill.
+ */
+
+export interface OcclusionMasks {
+  /** 0..1, high at depth jumps (silhouette edges) */
+  edge: Float32Array
+  /** 1 = fill / invent (dilated FG + pads), 0 = keep */
+  fill: Float32Array
+  /** 1 = likely foreground (near side of discontinuity) */
+  foreground: Float32Array
+  width: number
+  height: number
+}
+
+export interface ExpandResult {
+  canvas: HTMLCanvasElement
+  mask: Float32Array
+  /** Original content placed at this pixel offset */
+  offsetX: number
+  offsetY: number
+  /** Pad as fraction of original short side */
+  padFraction: number
+  origWidth: number
+  origHeight: number
+}
+
+/** Sample bilinear depth in 0..1 UV space. */
+export function sampleDepth(
+  depth: Float32Array,
+  width: number,
+  height: number,
+  u: number,
+  v: number,
+): number {
+  const x = Math.min(width - 1, Math.max(0, u * (width - 1)))
+  const y = Math.min(height - 1, Math.max(0, v * (height - 1)))
+  const x0 = Math.floor(x)
+  const y0 = Math.floor(y)
+  const x1 = Math.min(width - 1, x0 + 1)
+  const y1 = Math.min(height - 1, y0 + 1)
+  const tx = x - x0
+  const ty = y - y0
+  const d00 = depth[y0 * width + x0]
+  const d10 = depth[y0 * width + x1]
+  const d01 = depth[y1 * width + x0]
+  const d11 = depth[y1 * width + x1]
+  return (d00 * (1 - tx) + d10 * tx) * (1 - ty) + (d01 * (1 - tx) + d11 * tx) * ty
+}
+
+/**
+ * Build edge + foreground + fill masks from a relative depth map
+ * (higher = closer). Fill mask is aggressively dilated for side/behind invent.
+ */
+export function buildOcclusionMasks(
+  depth: Float32Array,
+  width: number,
+  height: number,
+  options?: {
+    /** Relative jump threshold (fraction of depth range ≈ 1) */
+    edgeThreshold?: number
+    /** Dilation radius in pixels for fill region */
+    dilateRadius?: number
+  },
+): OcclusionMasks {
+  const edgeThreshold = options?.edgeThreshold ?? 0.085
+  const dilateRadius = options?.dilateRadius ?? Math.max(8, Math.round(Math.min(width, height) * 0.045))
+
+  const edge = new Float32Array(width * height)
+  const foreground = new Float32Array(width * height)
+
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const i = y * width + x
+      const d = depth[i]
+      const dx =
+        x + 1 < width ? Math.abs(depth[i + 1] - d) : 0
+      const dy =
+        y + 1 < height ? Math.abs(depth[i + width] - d) : 0
+      const jump = Math.max(dx, dy)
+      edge[i] = jump >= edgeThreshold ? Math.min(1, jump / (edgeThreshold * 2.5)) : 0
+
+      // Near side of a jump → foreground (for left/up neighbor compare)
+      if (x + 1 < width && Math.abs(depth[i + 1] - d) >= edgeThreshold) {
+        if (d > depth[i + 1]) foreground[i] = 1
+        else foreground[i + 1] = 1
+      }
+      if (y + 1 < height && Math.abs(depth[i + width] - d) >= edgeThreshold) {
+        if (d > depth[i + width]) foreground[i] = 1
+        else foreground[i + width] = 1
+      }
+    }
+  }
+
+  // Flood-ish: also mark very near pixels as FG when depth is above Otsu-ish mid
+  // so solid subjects get filled behind, not only thin edges.
+  let sum = 0
+  for (let i = 0; i < depth.length; i++) sum += depth[i]
+  const mean = sum / depth.length
+  for (let i = 0; i < depth.length; i++) {
+    if (depth[i] > mean + 0.12 && edge[i] > 0.15) {
+      foreground[i] = 1
+    }
+  }
+
+  // Dilate foreground into a fill mask (invent behind subject)
+  const fill = dilateBinary(foreground, width, height, dilateRadius)
+
+  // Also include strong edges so tears get paint
+  for (let i = 0; i < fill.length; i++) {
+    if (edge[i] > 0.35) fill[i] = 1
+  }
+
+  return { edge, fill, foreground, width, height }
+}
+
+export function dilateBinary(
+  src: Float32Array,
+  width: number,
+  height: number,
+  radius: number,
+): Float32Array {
+  if (radius <= 0) return new Float32Array(src)
+  const out = new Float32Array(src.length)
+  const r = Math.max(1, Math.round(radius))
+  // Separable box dilate via horizontal then vertical max
+  const tmp = new Float32Array(src.length)
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      let m = 0
+      const x0 = Math.max(0, x - r)
+      const x1 = Math.min(width - 1, x + r)
+      const row = y * width
+      for (let xx = x0; xx <= x1; xx++) {
+        if (src[row + xx] > 0.5) {
+          m = 1
+          break
+        }
+      }
+      tmp[row + x] = m
+    }
+  }
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      let m = 0
+      const y0 = Math.max(0, y - r)
+      const y1 = Math.min(height - 1, y + r)
+      for (let yy = y0; yy <= y1; yy++) {
+        if (tmp[yy * width + x] > 0.5) {
+          m = 1
+          break
+        }
+      }
+      out[y * width + x] = m
+    }
+  }
+  return out
+}
+
+/**
+ * Expand canvas with side/top/bottom pad for outpainting larger orbits.
+ * Mask covers pads + upscaled fill mask from original resolution.
+ */
+export function expandForSideFill(
+  source: HTMLCanvasElement,
+  fillMask: Float32Array,
+  maskW: number,
+  maskH: number,
+  padFraction = 0.2,
+): ExpandResult {
+  const ow = source.width
+  const oh = source.height
+  const pad = Math.round(Math.min(ow, oh) * padFraction)
+  const nw = ow + pad * 2
+  const nh = oh + pad * 2
+
+  const canvas = document.createElement('canvas')
+  canvas.width = nw
+  canvas.height = nh
+  const ctx = canvas.getContext('2d')
+  if (!ctx) throw new Error('2D canvas unavailable for expand.')
+
+  // Mirror-edge seed in pad (helps LaMa; still masked for rewrite)
+  ctx.imageSmoothingEnabled = true
+  // Fill with edge-stretched clone
+  ctx.drawImage(source, 0, 0, ow, oh, pad, pad, ow, oh)
+  // Left / right strips
+  ctx.drawImage(source, 0, 0, 1, oh, 0, pad, pad, oh)
+  ctx.drawImage(source, ow - 1, 0, 1, oh, pad + ow, pad, pad, oh)
+  // Top / bottom
+  ctx.drawImage(source, 0, 0, ow, 1, pad, 0, ow, pad)
+  ctx.drawImage(source, 0, oh - 1, ow, 1, pad, pad + oh, ow, pad)
+  // Corners
+  ctx.drawImage(source, 0, 0, 1, 1, 0, 0, pad, pad)
+  ctx.drawImage(source, ow - 1, 0, 1, 1, pad + ow, 0, pad, pad)
+  ctx.drawImage(source, 0, oh - 1, 1, 1, 0, pad + oh, pad, pad)
+  ctx.drawImage(source, ow - 1, oh - 1, 1, 1, pad + ow, pad + oh, pad, pad)
+  // Re-draw original on top
+  ctx.drawImage(source, pad, pad)
+
+  const mask = new Float32Array(nw * nh)
+  // Pads = fill
+  for (let y = 0; y < nh; y++) {
+    for (let x = 0; x < nw; x++) {
+      const inOrig =
+        x >= pad && x < pad + ow && y >= pad && y < pad + oh
+      if (!inOrig) {
+        mask[y * nw + x] = 1
+      } else {
+        const u = (x - pad) / Math.max(1, ow - 1)
+        const v = (y - pad) / Math.max(1, oh - 1)
+        const mx = Math.min(maskW - 1, Math.max(0, Math.round(u * (maskW - 1))))
+        const my = Math.min(maskH - 1, Math.max(0, Math.round(v * (maskH - 1))))
+        mask[y * nw + x] = fillMask[my * maskW + mx] > 0.5 ? 1 : 0
+      }
+    }
+  }
+
+  return {
+    canvas,
+    mask,
+    offsetX: pad,
+    offsetY: pad,
+    padFraction,
+    origWidth: ow,
+    origHeight: oh,
+  }
+}
+
+/** Soft push-pull / telea-like clone fill (F0 heuristic, no ML). */
+export function heuristicInpaint(
+  canvas: HTMLCanvasElement,
+  mask: Float32Array,
+  passes = 48,
+): HTMLCanvasElement {
+  const w = canvas.width
+  const h = canvas.height
+  const ctx = canvas.getContext('2d')
+  if (!ctx) throw new Error('2D canvas unavailable.')
+  const img = ctx.getImageData(0, 0, w, h)
+  const data = img.data
+  const m = Float32Array.from(mask)
+
+  for (let pass = 0; pass < passes; pass++) {
+    let changed = 0
+    const next = new Float32Array(m)
+    for (let y = 1; y < h - 1; y++) {
+      for (let x = 1; x < w - 1; x++) {
+        const i = y * w + x
+        if (m[i] < 0.5) continue
+        let r = 0
+        let g = 0
+        let b = 0
+        let n = 0
+        for (let dy = -1; dy <= 1; dy++) {
+          for (let dx = -1; dx <= 1; dx++) {
+            if (dx === 0 && dy === 0) continue
+            const j = (y + dy) * w + (x + dx)
+            if (m[j] < 0.5) {
+              const p = j * 4
+              r += data[p]
+              g += data[p + 1]
+              b += data[p + 2]
+              n++
+            }
+          }
+        }
+        if (n > 0) {
+          const p = i * 4
+          data[p] = Math.round(r / n)
+          data[p + 1] = Math.round(g / n)
+          data[p + 2] = Math.round(b / n)
+          next[i] = 0
+          changed++
+        }
+      }
+    }
+    m.set(next)
+    if (changed === 0) break
+  }
+  ctx.putImageData(img, 0, 0)
+  return canvas
+}
+
+/** Inpaint depth holes: replace FG / fill regions with farther neighboring depth. */
+export function inpaintDepthBackground(
+  depth: Float32Array,
+  width: number,
+  height: number,
+  fillMask: Float32Array,
+): Float32Array {
+  const out = new Float32Array(depth)
+  const hole = Float32Array.from(fillMask)
+  for (let pass = 0; pass < 64; pass++) {
+    let changed = 0
+    const nextHole = new Float32Array(hole)
+    for (let y = 1; y < height - 1; y++) {
+      for (let x = 1; x < width - 1; x++) {
+        const i = y * width + x
+        if (hole[i] < 0.5) continue
+        let sum = 0
+        let n = 0
+        for (let dy = -1; dy <= 1; dy++) {
+          for (let dx = -1; dx <= 1; dx++) {
+            const j = (y + dy) * width + (x + dx)
+            if (hole[j] < 0.5) {
+              sum += out[j]
+              n++
+            }
+          }
+        }
+        if (n > 0) {
+          // Bias toward farther (lower disparity)
+          out[i] = Math.min(...[sum / n, out[i]]) * 0.35 + (sum / n) * 0.65
+          // Prefer background: pull toward min of neighbors
+          let minD = 1
+          for (let dy = -1; dy <= 1; dy++) {
+            for (let dx = -1; dx <= 1; dx++) {
+              const j = (y + dy) * width + (x + dx)
+              if (hole[j] < 0.5) minD = Math.min(minD, out[j])
+            }
+          }
+          out[i] = minD * 0.85 + (sum / n) * 0.15
+          nextHole[i] = 0
+          changed++
+        }
+      }
+    }
+    hole.set(nextHole)
+    if (changed === 0) break
+  }
+  // Soften remaining holes toward global far percentile
+  let far = 0
+  const sorted = Float32Array.from(depth)
+  sorted.sort()
+  far = sorted[Math.floor(sorted.length * 0.15)] ?? 0.2
+  for (let i = 0; i < out.length; i++) {
+    if (fillMask[i] > 0.5) {
+      out[i] = Math.min(out[i], far + 0.05)
+    }
+  }
+  return out
+}
+
+/** Upsample / resize a float mask to target size (nearest). */
+export function resizeMaskNearest(
+  mask: Float32Array,
+  srcW: number,
+  srcH: number,
+  dstW: number,
+  dstH: number,
+): Float32Array {
+  const out = new Float32Array(dstW * dstH)
+  for (let y = 0; y < dstH; y++) {
+    const sy = Math.min(srcH - 1, Math.floor((y / dstH) * srcH))
+    for (let x = 0; x < dstW; x++) {
+      const sx = Math.min(srcW - 1, Math.floor((x / dstW) * srcW))
+      out[y * dstW + x] = mask[sy * srcW + sx]
+    }
+  }
+  return out
+}
+
+/** Debug preview of fill mask over image. */
+export function maskPreviewCanvas(
+  source: HTMLCanvasElement,
+  mask: Float32Array,
+  maskW: number,
+  maskH: number,
+): HTMLCanvasElement {
+  const c = document.createElement('canvas')
+  c.width = source.width
+  c.height = source.height
+  const ctx = c.getContext('2d')
+  if (!ctx) return c
+  ctx.drawImage(source, 0, 0)
+  const img = ctx.getImageData(0, 0, c.width, c.height)
+  for (let y = 0; y < c.height; y++) {
+    for (let x = 0; x < c.width; x++) {
+      const mx = Math.min(maskW - 1, Math.floor((x / c.width) * maskW))
+      const my = Math.min(maskH - 1, Math.floor((y / c.height) * maskH))
+      if (mask[my * maskW + mx] > 0.5) {
+        const i = (y * c.width + x) * 4
+        img.data[i] = Math.min(255, img.data[i] * 0.45 + 61)
+        img.data[i + 1] = Math.min(255, img.data[i + 1] * 0.45 + 255)
+        img.data[i + 2] = Math.min(255, img.data[i + 2] * 0.45 + 192)
+      }
+    }
+  }
+  ctx.putImageData(img, 0, 0)
+  return c
+}

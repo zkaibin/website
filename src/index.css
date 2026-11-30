@@ -267,6 +267,13 @@ input {
   font-size: 0.9rem;
 }
 
+.process-privacy {
+  margin: -0.5rem 0 1.1rem;
+  font-size: 0.8rem;
+  color: var(--mint);
+  opacity: 0.9;
+}
+
 .error-panel p {
   color: var(--muted);
   line-height: 1.5;
@@ -353,6 +360,57 @@ input {
 .attribution {
   margin-top: 0.35rem !important;
   opacity: 0.75;
+}
+
+.fill-pref label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  cursor: pointer;
+  pointer-events: auto;
+}
+
+.fill-pref input {
+  accent-color: var(--mint);
+}
+
+.fill-toast {
+  position: absolute;
+  top: 4.5rem;
+  left: 50%;
+  z-index: 3;
+  transform: translateX(-50%);
+  max-width: min(28rem, calc(100% - 2rem));
+  padding: 0.65rem 1rem;
+  border-radius: 3px;
+  background: rgba(8, 18, 24, 0.88);
+  border: 1px solid rgba(61, 255, 192, 0.35);
+  color: var(--ink);
+  font-size: 0.85rem;
+  text-align: center;
+  backdrop-filter: blur(10px);
+  pointer-events: none;
+  animation: rise 0.4s ease both;
+}
+
+.mask-debug {
+  position: absolute;
+  right: 0.9rem;
+  bottom: 5.5rem;
+  z-index: 3;
+  width: min(11rem, 36vw);
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  overflow: hidden;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  pointer-events: none;
+  opacity: 0.92;
+}
+
+.mask-debug img {
+  display: block;
+  width: 100%;
+  height: auto;
 }
 
 /* ——— Buttons ——— */
