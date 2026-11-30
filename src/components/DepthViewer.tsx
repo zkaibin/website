@@ -176,11 +176,15 @@ const DepthViewer = forwardRef<DepthViewerHandle, Props>(function DepthViewer(
         grid: mesh.meshGrid,
         depthScale: 0.62,
         worldWidth: 2.6,
+        // Rely on silhouette dropMask for clean holes; high tear threshold
+        // avoids sawtooth from noisy internal depth jumps (windows / panels).
         tearSteep: true,
-        tearThreshold: 0.34,
+        tearThreshold: 0.55,
         dropMask: L.foregroundDrop,
         dropMaskWidth: L.dropWidth,
         dropMaskHeight: L.dropHeight,
+        // Prefer corner-aware drop so coarse grids don't leave jagged stubs.
+        dropSampleCorners: true,
       })
       const fgMat = new THREE.MeshBasicMaterial({
         map: fgTex,

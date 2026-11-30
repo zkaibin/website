@@ -8,7 +8,9 @@ import { disposeDepth } from './depth'
 import {
   buildOcclusionMasks,
   dilateBinary,
+  erodeBinary,
   expandForSideFill,
+  featherInpaintSeams,
   heuristicInpaint,
   inpaintDepthBackground,
   maskPreviewCanvas,
@@ -131,8 +133,10 @@ export async function runOcclusionFill(options: {
     depthWidth,
     depthHeight,
     profile,
+    // Slightly tighter pad on iOS keeps a single 512 tile while allowing a
+    // higher work resolution (see device.fillMaxEdge).
     padFraction = profile.isIOS
-      ? 0.08
+      ? 0.07
       : profile.isMobile
         ? 0.12
         : 0.22,
@@ -164,15 +168,18 @@ export async function runOcclusionFill(options: {
   }
 
   const dilate = Math.max(
-    profile.isIOS ? 6 : 10,
+    profile.isIOS ? 8 : 10,
     Math.round(
       Math.min(depthWidth, depthHeight) *
-        (profile.isIOS ? 0.035 : profile.isMobile ? 0.05 : 0.07),
+        (profile.isIOS ? 0.042 : profile.isMobile ? 0.055 : 0.07),
     ),
   )
+  // Smooth depth before edges: kills panel/window noise that punched
+  // sawtooth holes through the car body on iPhone small-depth runs.
   const masks = buildOcclusionMasks(depth, depthWidth, depthHeight, {
-    edgeThreshold: 0.08,
+    edgeThreshold: profile.isIOS ? 0.09 : 0.08,
     dilateRadius: dilate,
+    smoothRadius: profile.isIOS ? 2 : 1,
   })
 
   onProgress?.({
@@ -202,11 +209,12 @@ export async function runOcclusionFill(options: {
   }
 
   // Seed FG regions in place on expanded canvas (no second full-res clone).
+  // Extra heuristic passes on iOS improve the LaMa seed at low res (CPU-cheap).
   const work = expanded.canvas
   heuristicInpaint(
     work,
     expanded.mask,
-    profile.isIOS ? 16 : profile.isMobile ? 24 : 40,
+    profile.isIOS ? 28 : profile.isMobile ? 28 : 40,
   )
   throwIfAborted()
   await yieldToBrowser(profile.isIOS ? 32 : 0)
@@ -232,6 +240,12 @@ export async function runOcclusionFill(options: {
         },
       )
       bgTexture = result.canvas
+      // Soften hard mask edges — int4 @ ~450px otherwise looks blocky at seams.
+      featherInpaintSeams(
+        bgTexture,
+        expanded.mask,
+        profile.isIOS ? 2 : profile.isMobile ? 2 : 3,
+      )
       modelId = result.modelId
       modelLabel = result.label
       approxMb = result.approxMb
@@ -250,7 +264,10 @@ export async function runOcclusionFill(options: {
       } catch {
         /* ignore */
       }
+      featherInpaintSeams(bgTexture, expanded.mask, 2)
     }
+  } else {
+    featherInpaintSeams(bgTexture, expanded.mask, 2)
   }
 
   throwIfAborted()
@@ -291,21 +308,22 @@ export async function runOcclusionFill(options: {
     }
   }
 
-  // FG mesh must keep the subject at the default view. Only open a thin band
-  // along depth discontinuities so orbit reveals the inpainted background —
-  // never drop the whole dilated fill region (that punched holes in the subject).
-  const edgeBinary = new Float32Array(masks.edge.length)
-  for (let i = 0; i < masks.edge.length; i++) {
-    edgeBinary[i] = masks.edge[i] > 0.2 ? 1 : 0
-  }
-  const edgeBand = dilateBinary(
-    edgeBinary,
+  // FG mesh keeps the subject solid. Drop only a smooth silhouette band
+  // (not every internal depth edge — those caused vertical seams on the car).
+  const sil = masks.silhouette
+  // Morph-close the band so coarse meshes tear as smooth curves, not sawteeth.
+  const closeR = Math.max(
+    1,
+    Math.round(Math.min(masks.width, masks.height) * 0.006),
+  )
+  const smoothSil = erodeBinary(
+    dilateBinary(sil, masks.width, masks.height, closeR + 1),
     masks.width,
     masks.height,
-    Math.max(2, Math.round(Math.min(masks.width, masks.height) * 0.012)),
+    closeR,
   )
   const foregroundDrop = resizeMaskNearest(
-    edgeBand,
+    smoothSil,
     masks.width,
     masks.height,
     depthWidth,
