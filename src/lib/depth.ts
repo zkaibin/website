@@ -57,7 +57,9 @@ let cached:
   | null = null
 
 function pickDevice(profile: DeviceProfile): 'webgpu' | 'wasm' {
-  return profile.hasWebGPU ? 'webgpu' : 'wasm'
+  // Software WebGPU (SwiftShader) often lacks shader-f16 — force WASM there.
+  if (!profile.hasWebGPU || profile.webgpuSoftware) return 'wasm'
+  return 'webgpu'
 }
 
 function normalizeDepth(

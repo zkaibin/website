@@ -1,4 +1,5 @@
 import * as THREE from 'three'
+import { sampleDepth } from './occlusion'
 
 export interface DepthMeshOptions {
   depth: Float32Array
@@ -10,6 +11,19 @@ export interface DepthMeshOptions {
   depthScale?: number
   /** Grid resolution for triangulation (independent of depth map) */
   grid?: number
+  /**
+   * When true, discard triangles that cross steep depth jumps (holes instead of stretch).
+   * When false, keep all triangles (legacy MVP rubber-sheet).
+   */
+  tearSteep?: boolean
+  /** Max Z jump as fraction of depthScale to keep a triangle (tear mode) */
+  tearThreshold?: number
+  /** Optional per-grid mask: if center sample > 0.5, drop triangle (FG-only holes) */
+  dropMask?: Float32Array
+  dropMaskWidth?: number
+  dropMaskHeight?: number
+  /** Z bias added to all vertices (background layer sits farther) */
+  zBias?: number
 }
 
 /**
@@ -24,6 +38,12 @@ export function buildDepthGeometry(options: DepthMeshOptions): THREE.BufferGeome
     worldWidth = 2.4,
     depthScale = 0.55,
     grid = 192,
+    tearSteep = false,
+    tearThreshold = 0.38,
+    dropMask,
+    dropMaskWidth,
+    dropMaskHeight,
+    zBias = 0,
   } = options
 
   const aspect = depthWidth / Math.max(1, depthHeight)
@@ -35,33 +55,15 @@ export function buildDepthGeometry(options: DepthMeshOptions): THREE.BufferGeome
   const uvs = new Float32Array((gw + 1) * (gh + 1) * 2)
   const indices: number[] = []
 
-  const sampleDepth = (u: number, v: number): number => {
-    const x = Math.min(depthWidth - 1, Math.max(0, u * (depthWidth - 1)))
-    const y = Math.min(depthHeight - 1, Math.max(0, v * (depthHeight - 1)))
-    const x0 = Math.floor(x)
-    const y0 = Math.floor(y)
-    const x1 = Math.min(depthWidth - 1, x0 + 1)
-    const y1 = Math.min(depthHeight - 1, y0 + 1)
-    const tx = x - x0
-    const ty = y - y0
-    const d00 = depth[y0 * depthWidth + x0]
-    const d10 = depth[y0 * depthWidth + x1]
-    const d01 = depth[y1 * depthWidth + x0]
-    const d11 = depth[y1 * depthWidth + x1]
-    const d0 = d00 * (1 - tx) + d10 * tx
-    const d1 = d01 * (1 - tx) + d11 * tx
-    return d0 * (1 - ty) + d1 * ty
-  }
-
   let i = 0
   let ui = 0
   for (let gy = 0; gy <= gh; gy++) {
     const v = gy / gh
     for (let gx = 0; gx <= gw; gx++) {
       const u = gx / gw
-      const d = sampleDepth(u, v)
+      const d = sampleDepth(depth, depthWidth, depthHeight, u, v)
       // Closer (high d) → positive Z toward camera (camera looks from +Z)
-      const z = (d - 0.5) * depthScale
+      const z = (d - 0.5) * depthScale + zBias
       positions[i++] = (u - 0.5) * worldWidth
       positions[i++] = (0.5 - v) * worldHeight
       positions[i++] = z
@@ -70,29 +72,51 @@ export function buildDepthGeometry(options: DepthMeshOptions): THREE.BufferGeome
     }
   }
 
+  const maxJump = depthScale * tearThreshold
+
+  const sampleDrop = (u: number, v: number): number => {
+    if (!dropMask || !dropMaskWidth || !dropMaskHeight) return 0
+    const x = Math.min(
+      dropMaskWidth - 1,
+      Math.max(0, Math.round(u * (dropMaskWidth - 1))),
+    )
+    const y = Math.min(
+      dropMaskHeight - 1,
+      Math.max(0, Math.round(v * (dropMaskHeight - 1))),
+    )
+    return dropMask[y * dropMaskWidth + x]
+  }
+
   for (let gy = 0; gy < gh; gy++) {
     for (let gx = 0; gx < gw; gx++) {
       const a = gy * (gw + 1) + gx
       const b = a + 1
       const c = a + (gw + 1)
       const d = c + 1
-      // Skip very steep triangles (occlusion stretch) lightly
+
+      const uMid = (gx + 0.5) / gw
+      const vMid = (gy + 0.5) / gh
+      if (sampleDrop(uMid, vMid) > 0.55) {
+        // Intentionally omit — show layer behind
+        continue
+      }
+
       const za = positions[a * 3 + 2]
       const zb = positions[b * 3 + 2]
       const zc = positions[c * 3 + 2]
       const zd = positions[d * 3 + 2]
-      const maxJump = depthScale * 0.45
-      if (
-        Math.abs(za - zb) < maxJump &&
-        Math.abs(za - zc) < maxJump &&
-        Math.abs(zb - zd) < maxJump &&
-        Math.abs(zc - zd) < maxJump
-      ) {
-        indices.push(a, c, b, b, c, d)
-      } else {
-        // Keep connectivity but accept stretch — still better than holes for MVP
-        indices.push(a, c, b, b, c, d)
+      const steep =
+        Math.abs(za - zb) >= maxJump ||
+        Math.abs(za - zc) >= maxJump ||
+        Math.abs(zb - zd) >= maxJump ||
+        Math.abs(zc - zd) >= maxJump
+
+      if (tearSteep && steep) {
+        // F0+: discard bridging triangles (clean hole / reveal BG)
+        continue
       }
+
+      indices.push(a, c, b, b, c, d)
     }
   }
 
@@ -102,6 +126,21 @@ export function buildDepthGeometry(options: DepthMeshOptions): THREE.BufferGeome
   geometry.setIndex(indices)
   geometry.computeVertexNormals()
   return geometry
+}
+
+/**
+ * Flat-ish background card using filled texture (slight depth for parallax).
+ * worldWidth should account for side padding (larger than FG).
+ */
+export function buildBackgroundGeometry(options: DepthMeshOptions): THREE.BufferGeometry {
+  // Flatter card reduces rubber-sheet on invented side/behind pixels
+  return buildDepthGeometry({
+    ...options,
+    tearSteep: true,
+    tearThreshold: 0.55,
+    depthScale: (options.depthScale ?? 0.55) * 0.45,
+    zBias: (options.zBias ?? 0) - 0.12,
+  })
 }
 
 export function createPhotoTexture(

@@ -1,10 +1,10 @@
 # Photo3D
 
-Client-only SPA: upload a photo → on-device monocular depth → textured parallax mesh → orbit → save a PNG from a new angle.
+Client-only SPA: upload a photo → on-device monocular depth → textured parallax mesh → optional **occlusion / side fill** (layered mesh + LaMa inpaint) → orbit → save a PNG from a new angle.
 
 **Live:** [https://zkaibin.github.io/website/](https://zkaibin.github.io/website/) (project site — Vite `base` is `/website/`)
 
-**Privacy:** inference never leaves the browser. Photos are not uploaded for processing.
+**Privacy:** inference never leaves the browser. Photos are not uploaded for processing (depth or fill).
 
 ## Deploy (GitHub Pages)
 
@@ -17,8 +17,9 @@ No custom domain. Project site URL: https://zkaibin.github.io/website/ (not `zka
 ## Stack
 
 - Vite + React + TypeScript
-- Three.js (OrbitControls + depth mesh)
+- Three.js (OrbitControls + layered depth mesh)
 - Transformers.js + ONNX Runtime Web (WebGPU when available, WASM fallback)
+- LaMa ONNX for client-side occlusion / side inpaint
 
 ## Depth models
 
@@ -27,9 +28,18 @@ No custom domain. Project site URL: https://zkaibin.github.io/website/ (not `zka
 | **Quality (default)** | Depth Anything V2 **Base** (`onnx-community/depth-anything-v2-base-ONNX`, q8) | ~103 MB | Desktop / higher-memory devices |
 | **Fallback** | Depth Anything V2 **Small** (`onnx-community/depth-anything-v2-small-ONNX`, fp16) | ~50 MB | Mobile, low memory, or if Base fails (OOM / unsupported ops) |
 
-Weights download from Hugging Face on first visit and are cached by the browser (`env.useBrowserCache`). Subsequent visits reuse the cache.
+## Occlusion fill models (on-device)
 
-Attribution: [Depth Anything V2](https://github.com/DepthAnything/Depth-Anything-V2) (Apache-2.0), ONNX exports by onnx-community.
+| Tier | Model | Approx. download | When used |
+|---|---|---|---|
+| **Quality (default)** | LaMa big-lama WebGPU fp32 (`toolsmonk/lama-webgpu` → `lama_webgpu.onnx`) | ~209 MB | Desktop / higher-memory |
+| **Fallback** | LaMa int4/int8 rank≤4 (`othytenk/lama-int4-int8` → `lama_int4_int8_r4.onnx`) | ~37 MB | Mobile, low memory, or if fp32 fails |
+
+Fill pipeline: depth-edge tear → dilated occlusion mask → **side pad (~14–22%)** for larger invent → heuristic seed → LaMa tiles (512²) → foreground + background layered meshes. Cancel keeps the MVP single mesh.
+
+Weights download from Hugging Face on first use and are cached by the browser. Subsequent visits reuse the cache.
+
+Attribution: [Depth Anything V2](https://github.com/DepthAnything/Depth-Anything-V2) (Apache-2.0); [LaMa](https://github.com/advimman/lama) (Apache-2.0); ONNX ports by onnx-community / toolsmonk / othytenk / Carve.
 
 ## Run locally
 
@@ -38,7 +48,7 @@ npm install
 npm run dev
 ```
 
-Open the printed local URL (default `http://localhost:5173`).
+Open the printed local URL (default `http://localhost:5173/website/`).
 
 Production build:
 
@@ -49,9 +59,10 @@ npm run preview
 
 ### Notes
 
-- First run downloads the depth model (~50–103 MB). Progress is shown in the UI.
-- Chrome / Edge / Firefox desktop recommended; tablets/phones use the fallback path automatically.
-- This is **parallax / depth-mesh exploration** from a single photo — not multi-view reconstruction. Occlusions can stretch when you orbit far.
+- First depth run downloads ~50–103 MB; first **Fill occlusions** downloads ~37–209 MB more. Progress + cancel are shown in the UI.
+- Slow fill is expected (quality-first). WebGPU is much faster than WASM.
+- Chrome / Edge / Firefox desktop recommended; tablets/phones use fallback models automatically.
+- This is **parallax / layered depth-mesh** from a single photo — not multi-view reconstruction. Large orbits still invent content (artifacts possible).
 
 ## Scripts
 

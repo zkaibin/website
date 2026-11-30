@@ -37,8 +37,8 @@ export default function UploadHero({ disabled, onFile }: Props) {
         <p className="hero-kicker">On-device parallax</p>
         <h1 className="brand">Photo3D</h1>
         <p className="hero-lede">
-          Drop a photo. Depth runs in your browser. Orbit a new angle — nothing
-          leaves your device.
+          Drop a photo. Depth and optional occlusion fill run in your browser.
+          Orbit past edges — invented side content stays on-device.
         </p>
 
         <div

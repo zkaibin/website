@@ -7,7 +7,7 @@ export default defineConfig({
   base: '/website/',
   plugins: [react()],
   optimizeDeps: {
-    exclude: ['@huggingface/transformers'],
+    exclude: ['@huggingface/transformers', 'onnxruntime-web'],
   },
   server: {
     headers: {
@@ -22,4 +22,5 @@ export default defineConfig({
       'Cross-Origin-Embedder-Policy': 'credentialless',
     },
   },
+  assetsInclude: ['**/*.onnx', '**/*.wasm'],
 })
