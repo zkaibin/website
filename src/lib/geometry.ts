@@ -145,12 +145,20 @@ export function buildBackgroundGeometry(options: DepthMeshOptions): THREE.Buffer
 
 export function createPhotoTexture(
   source: HTMLCanvasElement | ImageBitmap | HTMLImageElement,
+  options?: { mipmaps?: boolean },
 ): THREE.Texture {
   const texture = new THREE.Texture(source as HTMLCanvasElement)
   texture.colorSpace = THREE.SRGBColorSpace
-  texture.minFilter = THREE.LinearMipmapLinearFilter
+  const mipmaps = options?.mipmaps !== false
+  if (mipmaps) {
+    texture.minFilter = THREE.LinearMipmapLinearFilter
+    texture.generateMipmaps = true
+  } else {
+    // iOS: mip chain ≈ +33% GPU memory per layer texture — skip on mobile fill.
+    texture.minFilter = THREE.LinearFilter
+    texture.generateMipmaps = false
+  }
   texture.magFilter = THREE.LinearFilter
-  texture.generateMipmaps = true
   texture.needsUpdate = true
   return texture
 }

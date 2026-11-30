@@ -2,12 +2,20 @@ export type QualityTier = 'quality' | 'fallback'
 
 export interface DeviceProfile {
   isMobile: boolean
+  /** iPhone / iPad / iPod (incl. iPadOS desktop UA) */
+  isIOS: boolean
+  /** Safari browser (incl. iOS WebKit shells) */
+  isSafari: boolean
   hasWebGPU: boolean
   /** True when adapter is software / SwiftShader / forced fallback */
   webgpuSoftware: boolean
   /** Prefer lower-res / smaller models on constrained devices */
   preferFallback: boolean
+  /** Force WASM for inpaint (Safari/iOS WebGPU ORT spikes RAM) */
+  forceWasmInpaint: boolean
   maxTextureEdge: number
+  /** Longest edge for the fill working canvas (before side pad) */
+  fillMaxEdge: number
   inferenceLongEdge: number
   meshGrid: number
 }
@@ -28,6 +36,28 @@ type LooseAdapter = {
 function estimateDeviceMemoryGb(): number | null {
   const nav = navigator as Navigator & { deviceMemory?: number }
   return typeof nav.deviceMemory === 'number' ? nav.deviceMemory : null
+}
+
+function detectIOS(): boolean {
+  const ua = navigator.userAgent
+  if (/iPhone|iPad|iPod/i.test(ua)) return true
+  // iPadOS 13+ can report as Macintosh with touch
+  if (
+    /Macintosh/i.test(ua) &&
+    typeof navigator.maxTouchPoints === 'number' &&
+    navigator.maxTouchPoints > 1
+  ) {
+    return true
+  }
+  return false
+}
+
+function detectSafari(): boolean {
+  const ua = navigator.userAgent
+  // Chrome/Chromium/Edge/Firefox/Android WebView on iOS still use WebKit but
+  // include CriOS/FxiOS/EdgiOS — treat all iOS as Safari-memory-class.
+  if (detectIOS()) return true
+  return /Safari/i.test(ua) && !/Chrome|Chromium|Edg|OPR|Firefox/i.test(ua)
 }
 
 function looksLikeSoftwareGpu(info: {
@@ -53,8 +83,11 @@ function looksLikeSoftwareGpu(info: {
 }
 
 export async function detectDevice(): Promise<DeviceProfile> {
+  const isIOS = detectIOS()
+  const isSafari = detectSafari()
   const isMobile =
-    /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) ||
+    isIOS ||
+    /Android|Mobile/i.test(navigator.userAgent) ||
     (navigator.maxTouchPoints > 1 && window.innerWidth < 900)
 
   let hasWebGPU = false
@@ -101,16 +134,41 @@ export async function detectDevice(): Promise<DeviceProfile> {
 
   const mem = estimateDeviceMemoryGb()
   // Quality-first: only force Small on phones, very low memory, or software GPU.
+  // iOS Safari: always constrained — tab is jetsammed around ~1–1.5 GB.
   const preferFallback =
-    isMobile || (mem !== null && mem < 4) || webgpuSoftware
+    isMobile || isIOS || (mem !== null && mem < 4) || webgpuSoftware
+
+  // Safari/iOS WebGPU + ORT peaks hard during tile infer; WASM is steadier.
+  const forceWasmInpaint = isIOS || isSafari
+
+  if (isIOS) {
+    return {
+      isMobile: true,
+      isIOS,
+      isSafari,
+      hasWebGPU,
+      webgpuSoftware,
+      preferFallback: true,
+      forceWasmInpaint: true,
+      // Keep display texture modest; fill ≤ ~420 so +8% pad still fits one 512 tile.
+      maxTextureEdge: 1024,
+      fillMaxEdge: 420,
+      inferenceLongEdge: 364,
+      meshGrid: 128,
+    }
+  }
 
   if (preferFallback) {
     return {
       isMobile,
+      isIOS,
+      isSafari,
       hasWebGPU,
       webgpuSoftware,
       preferFallback: true,
-      maxTextureEdge: isMobile ? 1536 : 2048,
+      forceWasmInpaint,
+      maxTextureEdge: isMobile ? 1280 : 2048,
+      fillMaxEdge: isMobile ? 640 : 1024,
       inferenceLongEdge: 392,
       meshGrid: 160,
     }
@@ -118,10 +176,14 @@ export async function detectDevice(): Promise<DeviceProfile> {
 
   return {
     isMobile,
+    isIOS,
+    isSafari,
     hasWebGPU,
     webgpuSoftware,
     preferFallback: false,
+    forceWasmInpaint: false,
     maxTextureEdge: 3072,
+    fillMaxEdge: 1536,
     inferenceLongEdge: 518,
     meshGrid: 256,
   }

@@ -235,15 +235,18 @@ export function heuristicInpaint(
 ): HTMLCanvasElement {
   const w = canvas.width
   const h = canvas.height
-  const ctx = canvas.getContext('2d')
+  const ctx = canvas.getContext('2d', { willReadFrequently: true })
   if (!ctx) throw new Error('2D canvas unavailable.')
   const img = ctx.getImageData(0, 0, w, h)
   const data = img.data
-  const m = Float32Array.from(mask)
+  // Two reusable hole buffers — avoid allocating a new Float32Array every pass.
+  let m = new Float32Array(mask)
+  let next = new Float32Array(mask.length)
+  next.set(m)
 
   for (let pass = 0; pass < passes; pass++) {
     let changed = 0
-    const next = new Float32Array(m)
+    next.set(m)
     for (let y = 1; y < h - 1; y++) {
       for (let x = 1; x < w - 1; x++) {
         const i = y * w + x
@@ -275,7 +278,9 @@ export function heuristicInpaint(
         }
       }
     }
-    m.set(next)
+    const swap = m
+    m = next
+    next = swap
     if (changed === 0) break
   }
   ctx.putImageData(img, 0, 0)

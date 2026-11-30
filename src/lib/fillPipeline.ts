@@ -1,8 +1,10 @@
 /**
  * Client-only occlusion / side-content fill pipeline (F0 → F1 → F2).
+ * iOS/Safari: downscale work canvas, reuse buffers, drop depth model before LaMa.
  */
 
 import type { DeviceProfile } from './device'
+import { disposeDepth } from './depth'
 import {
   buildOcclusionMasks,
   dilateBinary,
@@ -13,8 +15,10 @@ import {
   resizeMaskNearest,
 } from './occlusion'
 import {
+  disposeInpaint,
   inpaintCanvas,
   pickInpaintTier,
+  yieldToBrowser,
   type InpaintProgress,
 } from './inpaint'
 
@@ -36,11 +40,11 @@ export interface LayeredFillResult {
   foregroundTexture: HTMLCanvasElement
   /** Expanded + inpainted BG texture */
   backgroundTexture: HTMLCanvasElement
-  /** Softened / BG depth at original depth map resolution */
+  /** Softened / BG depth at padded depth-map resolution (not full texture res) */
   backgroundDepth: Float32Array
   depthWidth: number
   depthHeight: number
-  /** Fill mask at expanded resolution (for debug) */
+  /** Fill mask at expanded work resolution (for debug) */
   fillMask: Float32Array
   fillMaskWidth: number
   fillMaskHeight: number
@@ -73,6 +77,37 @@ function mapInpaintProgress(p: InpaintProgress): FillProgress {
   }
 }
 
+/** Shrink canvas so longest edge ≤ maxEdge (returns same canvas if already small). */
+function downscaleCanvas(
+  source: HTMLCanvasElement,
+  maxEdge: number,
+): HTMLCanvasElement {
+  const long = Math.max(source.width, source.height)
+  if (long <= maxEdge) return source
+  const scale = maxEdge / long
+  const w = Math.max(1, Math.round(source.width * scale))
+  const h = Math.max(1, Math.round(source.height * scale))
+  const c = document.createElement('canvas')
+  c.width = w
+  c.height = h
+  const ctx = c.getContext('2d')
+  if (!ctx) throw new Error('2D canvas unavailable for fill downscale.')
+  ctx.imageSmoothingEnabled = true
+  ctx.imageSmoothingQuality = 'high'
+  ctx.drawImage(source, 0, 0, w, h)
+  return c
+}
+
+function freeCanvas(c: HTMLCanvasElement | null | undefined): void {
+  if (!c) return
+  try {
+    c.width = 0
+    c.height = 0
+  } catch {
+    /* ignore */
+  }
+}
+
 /**
  * Run layered occlusion fill. Cancel via AbortSignal → throw AbortError;
  * caller keeps MVP mesh.
@@ -83,7 +118,7 @@ export async function runOcclusionFill(options: {
   depthWidth: number
   depthHeight: number
   profile: DeviceProfile
-  /** Prefer larger side invent (default 0.2) */
+  /** Prefer larger side invent (default depends on device) */
   padFraction?: number
   /** Skip LaMa and only do heuristic (F0) */
   heuristicOnly?: boolean
@@ -96,7 +131,11 @@ export async function runOcclusionFill(options: {
     depthWidth,
     depthHeight,
     profile,
-    padFraction = profile.isMobile ? 0.14 : 0.22,
+    padFraction = profile.isIOS
+      ? 0.08
+      : profile.isMobile
+        ? 0.12
+        : 0.22,
     heuristicOnly = false,
     signal,
     onProgress,
@@ -111,12 +150,25 @@ export async function runOcclusionFill(options: {
     progress: 4,
     label: 'Detecting edges / layers…',
   })
-  await new Promise((r) => setTimeout(r, 16))
+  await yieldToBrowser(profile.isIOS ? 24 : 16)
   throwIfAborted()
 
+  // Free depth ORT/transformers weights before allocating LaMa — biggest win on iPhone.
+  if (!heuristicOnly) {
+    try {
+      await disposeDepth()
+    } catch {
+      /* ignore */
+    }
+    await yieldToBrowser(profile.isIOS ? 48 : 0)
+  }
+
   const dilate = Math.max(
-    10,
-    Math.round(Math.min(depthWidth, depthHeight) * (profile.isMobile ? 0.05 : 0.07)),
+    profile.isIOS ? 6 : 10,
+    Math.round(
+      Math.min(depthWidth, depthHeight) *
+        (profile.isIOS ? 0.035 : profile.isMobile ? 0.05 : 0.07),
+    ),
   )
   const masks = buildOcclusionMasks(depth, depthWidth, depthHeight, {
     edgeThreshold: 0.08,
@@ -128,28 +180,38 @@ export async function runOcclusionFill(options: {
     progress: 12,
     label: 'Preparing fill mask (side expand)…',
   })
-  await new Promise((r) => setTimeout(r, 16))
+  await yieldToBrowser(profile.isIOS ? 24 : 16)
   throwIfAborted()
 
+  // Cap work edge so expanded canvas (with pad) prefers a single 512 LaMa tile on iOS.
+  const tileFitEdge = Math.floor(512 / (1 + 2 * padFraction))
+  const workEdge = profile.isIOS
+    ? Math.min(profile.fillMaxEdge, tileFitEdge)
+    : profile.fillMaxEdge
+  const workSource = downscaleCanvas(textureSource, workEdge)
   const expanded = expandForSideFill(
-    textureSource,
+    workSource,
     masks.fill,
     masks.width,
     masks.height,
     padFraction,
   )
+  // Drop the intermediate downscale if it isn't the original texture.
+  if (workSource !== textureSource && workSource !== expanded.canvas) {
+    freeCanvas(workSource)
+  }
 
-  // Seed FG regions with edge-bleed before ML so holes aren't raw subject pixels
-  const seed = document.createElement('canvas')
-  seed.width = expanded.canvas.width
-  seed.height = expanded.canvas.height
-  const sctx = seed.getContext('2d')
-  if (!sctx) throw new Error('2D canvas unavailable.')
-  sctx.drawImage(expanded.canvas, 0, 0)
-  heuristicInpaint(seed, expanded.mask, profile.isMobile ? 28 : 40)
+  // Seed FG regions in place on expanded canvas (no second full-res clone).
+  const work = expanded.canvas
+  heuristicInpaint(
+    work,
+    expanded.mask,
+    profile.isIOS ? 16 : profile.isMobile ? 24 : 40,
+  )
   throwIfAborted()
+  await yieldToBrowser(profile.isIOS ? 32 : 0)
 
-  let bgTexture = seed
+  let bgTexture = work
   let modelId = 'heuristic-push-pull'
   let modelLabel = 'Heuristic edge fill'
   let approxMb = 0
@@ -160,7 +222,7 @@ export async function runOcclusionFill(options: {
     const tier = pickInpaintTier(profile)
     try {
       const result = await inpaintCanvas(
-        seed,
+        work,
         expanded.mask,
         profile,
         tier,
@@ -183,6 +245,11 @@ export async function runOcclusionFill(options: {
         progress: 88,
         label: 'Local model failed — using soft fill…',
       })
+      try {
+        await disposeInpaint()
+      } catch {
+        /* ignore */
+      }
     }
   }
 
@@ -192,6 +259,7 @@ export async function runOcclusionFill(options: {
     progress: 94,
     label: 'Building layered scene…',
   })
+  await yieldToBrowser(profile.isIOS ? 32 : 0)
 
   const bgDepth = inpaintDepthBackground(
     depth,
@@ -200,34 +268,25 @@ export async function runOcclusionFill(options: {
     masks.fill,
   )
 
-  // Expand depth map conceptually: BG mesh uses expanded UVs over softened depth.
-  // For simplicity we keep depth at original resolution and sample it across the
-  // padded UV space (edges clamp) — side pads sit at far depth.
-  const padPx = expanded.offsetX
-  const ew = expanded.canvas.width
-  const eh = expanded.canvas.height
-  const expandedDepth = new Float32Array(ew * eh)
-  for (let y = 0; y < eh; y++) {
-    for (let x = 0; x < ew; x++) {
+  // Expand depth at depth-map resolution (not texture pixels) — same pad
+  // fraction as the BG texture so UVs stay aligned without a multi-MB buffer.
+  const depthPad = Math.round(Math.min(depthWidth, depthHeight) * padFraction)
+  const edw = depthWidth + depthPad * 2
+  const edh = depthHeight + depthPad * 2
+  const expandedDepth = new Float32Array(edw * edh)
+  for (let y = 0; y < edh; y++) {
+    for (let x = 0; x < edw; x++) {
       const inOrig =
-        x >= padPx &&
-        x < padPx + expanded.origWidth &&
-        y >= padPx &&
-        y < padPx + expanded.origHeight
+        x >= depthPad &&
+        x < depthPad + depthWidth &&
+        y >= depthPad &&
+        y < depthPad + depthHeight
       if (!inOrig) {
-        expandedDepth[y * ew + x] = 0.12
+        expandedDepth[y * edw + x] = 0.12
       } else {
-        const u = (x - padPx) / Math.max(1, expanded.origWidth - 1)
-        const v = (y - padPx) / Math.max(1, expanded.origHeight - 1)
-        const dx = Math.min(
-          depthWidth - 1,
-          Math.max(0, Math.round(u * (depthWidth - 1))),
-        )
-        const dy = Math.min(
-          depthHeight - 1,
-          Math.max(0, Math.round(v * (depthHeight - 1))),
-        )
-        expandedDepth[y * ew + x] = bgDepth[dy * depthWidth + dx]
+        const dx = x - depthPad
+        const dy = y - depthPad
+        expandedDepth[y * edw + x] = bgDepth[dy * depthWidth + dx]
       }
     }
   }
@@ -253,12 +312,23 @@ export async function runOcclusionFill(options: {
     depthHeight,
   )
 
-  const maskPreview = maskPreviewCanvas(
-    bgTexture,
-    expanded.mask,
-    ew,
-    eh,
-  )
+  const ew = bgTexture.width
+  const eh = bgTexture.height
+
+  // Skip full-res mask preview on iOS — another full canvas + ImageData spike.
+  let maskPreview: HTMLCanvasElement
+  if (profile.isIOS) {
+    maskPreview = document.createElement('canvas')
+    maskPreview.width = 1
+    maskPreview.height = 1
+  } else {
+    maskPreview = maskPreviewCanvas(
+      bgTexture,
+      expanded.mask,
+      ew,
+      eh,
+    )
+  }
 
   const backgroundWorldScale =
     expanded.origWidth > 0 ? ew / expanded.origWidth : 1 + 2 * padFraction
@@ -273,8 +343,8 @@ export async function runOcclusionFill(options: {
     foregroundTexture: textureSource,
     backgroundTexture: bgTexture,
     backgroundDepth: expandedDepth,
-    depthWidth: ew,
-    depthHeight: eh,
+    depthWidth: edw,
+    depthHeight: edh,
     fillMask: expanded.mask,
     fillMaskWidth: ew,
     fillMaskHeight: eh,

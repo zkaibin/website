@@ -33,9 +33,22 @@ No custom domain. Project site URL: https://zkaibin.github.io/website/ (not `zka
 | Tier | Model | Approx. download | When used |
 |---|---|---|---|
 | **Quality (default)** | LaMa big-lama WebGPU fp32 (`toolsmonk/lama-webgpu` → `lama_webgpu.onnx`) | ~209 MB | Desktop / higher-memory |
-| **Fallback** | LaMa int4/int8 rank≤4 (`othytenk/lama-int4-int8` → `lama_int4_int8_r4.onnx`) | ~37 MB | Mobile, low memory, or if fp32 fails |
+| **Fallback** | LaMa int4/int8 rank≤4 (`othytenk/lama-int4-int8` → `lama_int4_int8_r4.onnx`) | ~37 MB | Mobile, **iPhone/iPad Safari**, low memory, or if fp32 fails |
 
-Fill pipeline: depth-edge tear → dilated occlusion mask → **side pad (~14–22%)** for larger invent → heuristic seed → LaMa tiles (512²) → foreground + background layered meshes. Cancel keeps the MVP single mesh.
+Fill pipeline: depth-edge tear → dilated occlusion mask → **side pad** → heuristic seed → LaMa tiles (512²) → foreground + background layered meshes. Cancel keeps the MVP single mesh.
+
+### iPhone / Safari memory path
+
+Safari jetsams tabs near ~1–1.5 GB. Fill used to reset around ~90% progress when peak RAM spiked (depth weights + multiple full-res canvases + LaMa activations). The mobile path now:
+
+- Forces the **37 MB** int4/int8 model and **WASM** (not WebGPU) on iOS/Safari
+- Caps display texture (~1024) and **fill work canvas (~448 + small pad)** so LaMa often runs as a **single 512 tile**
+- Disposes the depth pipeline **before** loading LaMa
+- Reuses tile NCHW / ImageData buffers, disposes ORT tensors each tile, yields between chunks
+- Keeps background depth at **depth-map** resolution (not full texture pixels)
+- Skips mipmaps + full-res mask preview on touch devices
+
+Desktop quality path is unchanged (fp32 WebGPU when available, larger pad / resolution).
 
 Weights download from Hugging Face on first use and are cached by the browser. Subsequent visits reuse the cache.
 
@@ -61,7 +74,7 @@ npm run preview
 
 - First depth run downloads ~50–103 MB; first **Fill occlusions** downloads ~37–209 MB more. Progress + cancel are shown in the UI.
 - Slow fill is expected (quality-first). WebGPU is much faster than WASM.
-- Chrome / Edge / Firefox desktop recommended; tablets/phones use fallback models automatically.
+- Chrome / Edge / Firefox desktop recommended; tablets/phones (especially **iPhone Safari**) use the lighter fill path automatically.
 - This is **parallax / layered depth-mesh** from a single photo — not multi-view reconstruction. Large orbits still invent content (artifacts possible).
 
 ## Scripts
