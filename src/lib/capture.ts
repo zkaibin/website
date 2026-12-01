@@ -14,6 +14,14 @@ export async function downloadCanvasPng(
     return
   }
 
+  await downloadBlob(blob, fileName)
+}
+
+/** Trigger a browser download for any Blob (PNG, GLB, …). */
+export async function downloadBlob(
+  blob: Blob,
+  fileName: string,
+): Promise<void> {
   const url = URL.createObjectURL(blob)
   triggerDownload(url, fileName)
   setTimeout(() => URL.revokeObjectURL(url), 4_000)

@@ -7,7 +7,8 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "lint": "oxlint",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "api": "cd server && python -m photo3d_api"
   },
   "dependencies": {
     "@huggingface/transformers": "^4.3.2",

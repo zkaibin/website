@@ -1,6 +1,8 @@
 # Photo3D
 
-Client-only SPA: upload a photo → on-device monocular depth → textured parallax mesh → optional **occlusion fill** (G0–G2 universal, or **Hybrid H1** person path) → optional **TripoSR solid mesh** (on-device) or **Cloud GLB** via Hunyuan3D-2 on Hugging Face (free Space, photo uploaded) → full 360° orbit → save a PNG / download GLB.
+Client-only SPA: upload a photo → on-device monocular depth → textured parallax mesh → optional **occlusion fill** (G0–G2 universal, or **Hybrid H1** person path) → optional **TripoSR solid mesh** (on-device) or **Cloud GLB** via Hunyuan3D-2 on Hugging Face (free Space, photo uploaded) → full 360° orbit → save a PNG / **Download GLB**.
+
+Optional **local GLB API** (`server/`) runs the same TripoSR ONNX path on a Mac Mini / LAN host (`POST /v1/image-to-glb`) so phones and other devices can convert without uploading to HF.
 
 **Live:** [https://zkaibin.github.io/website/](https://zkaibin.github.io/website/) (project site — Vite `base` is `/website/`)
 
@@ -121,9 +123,23 @@ Privacy: this path leaves the browser. HF Space queues / ZeroGPU limits apply. H
 1. After depth (and optional fill), click **On-device 3D**.
 2. Subject matte → mid-grey 0.85 framing → triplane encode (~485 MB first visit) → **tiled** density decode → marching cubes → vertex colour.
 3. Orbit freely (full 360°). Toggle **Use parallax view** to compare.
-4. Cancel anytime keeps the parallax / fill view.
+4. **Download GLB** exports the on-device mesh (vertex colours) for Quick Look / Blender / AR.
+5. Cancel anytime keeps the parallax / fill view.
 
 **Not on iPhone Safari** (model + densify peak exceeds the ~1.1 GB jetsam budget). Prefer desktop Chrome/Edge with WebGPU. Unseen sides are **generative**, not measured.
+
+### Local GLB API (Mac Mini / LAN)
+
+Run TripoSR ONNX on a always-on machine (Apple Silicon uses CoreML via onnxruntime — **not** CUDA):
+
+```bash
+cd server
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+python -m photo3d_api   # http://127.0.0.1:8787
+```
+
+`POST /v1/image-to-glb` with multipart `image` → binary `.glb`. Full setup, LAN bind, and optional token: see [`server/README.md`](server/README.md).
 
 ### Notes
 
@@ -140,3 +156,4 @@ Privacy: this path leaves the browser. HF Space queues / ZeroGPU limits apply. H
 | `npm run build` | Typecheck + production bundle |
 | `npm run preview` | Serve the production build |
 | `npm run lint` | Oxlint |
+| `npm run api` | Local image→GLB API (requires `server/.venv` + deps) |
