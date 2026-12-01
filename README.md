@@ -1,6 +1,6 @@
 # Photo3D
 
-Client-only SPA: upload a photo → on-device monocular depth → textured parallax mesh → optional **occlusion fill** (G0–G2 universal, or **Hybrid H1** person path) → orbit → save a PNG from a new angle.
+Client-only SPA: upload a photo → on-device monocular depth → textured parallax mesh → optional **occlusion fill** (G0–G2 universal, or **Hybrid H1** person path) → optional **TripoSR solid mesh** (full 360° orbit, generative unseen sides) → save a PNG from a new angle.
 
 **Live:** [https://zkaibin.github.io/website/](https://zkaibin.github.io/website/) (project site — Vite `base` is `/website/`)
 
@@ -17,9 +17,10 @@ No custom domain. Project site URL: https://zkaibin.github.io/website/ (not `zka
 ## Stack
 
 - Vite + React + TypeScript
-- Three.js (OrbitControls + layered depth mesh)
+- Three.js (OrbitControls + layered depth mesh + solid TripoSR mesh)
 - Transformers.js + ONNX Runtime Web (WebGPU when available, WASM fallback)
 - U²-Net-p / BiRefNet Lite ONNX for soft subject matte; LaMa ONNX for on-device occlusion / side inpaint
+- TripoSR ONNX (`cgb/triposr-onnx-webgpu`, ~485 MB int8) for client-side image→mesh with tiled densify + marching cubes
 
 ## Depth models
 
@@ -77,7 +78,7 @@ Desktop quality path keeps BiRefNet + fp32 WebGPU when available, larger pad, an
 
 Weights download from Hugging Face on first use and are cached by the browser. Subsequent visits reuse the cache.
 
-Attribution: [Depth Anything V2](https://github.com/DepthAnything/Depth-Anything-V2) (Apache-2.0); [U²-Net](https://github.com/xuebinqin/U-2-Net) (Apache-2.0); [BiRefNet](https://github.com/ZhengPeng7/BiRefNet) (MIT); [LaMa](https://github.com/advimman/lama) (Apache-2.0); ONNX ports by onnx-community / edgetools / studioludens / toolsmonk / othytenk.
+Attribution: [Depth Anything V2](https://github.com/DepthAnything/Depth-Anything-V2) (Apache-2.0); [U²-Net](https://github.com/xuebinqin/U-2-Net) (Apache-2.0); [BiRefNet](https://github.com/ZhengPeng7/BiRefNet) (MIT); [LaMa](https://github.com/advimman/lama) (Apache-2.0); [TripoSR](https://github.com/VAST-AI-Research/TripoSR) / [cgb/triposr-onnx-webgpu](https://huggingface.co/cgb/triposr-onnx-webgpu) (MIT / Apache-2.0); ONNX ports by onnx-community / edgetools / studioludens / toolsmonk / othytenk / cgb.
 
 ## Run locally
 
@@ -106,12 +107,21 @@ npm run preview
 
 Footer shows matte id, fill tier, `person-gate`, `one-tile`, and `h1-person` / `g0-g2` when a fill completes.
 
+### Generate 3D model (TripoSR, desktop)
+
+1. After depth (and optional fill), click **Generate 3D model**.
+2. Subject matte → mid-grey 0.85 framing → triplane encode (~485 MB first visit) → **tiled** density decode → marching cubes → vertex colour.
+3. Orbit freely (full 360°). Toggle **Use parallax view** to compare.
+4. Cancel anytime keeps the parallax / fill view.
+
+**Not on iPhone Safari** (model + densify peak exceeds the ~1.1 GB jetsam budget). Prefer desktop Chrome/Edge with WebGPU. Unseen sides are **generative**, not measured.
+
 ### Notes
 
-- First depth run downloads ~50–103 MB; first fill downloads ~4.4 MB matte (or ~94 MB BiRefNet on person) + ~37–209 MB LaMa. Progress + cancel are shown in the UI.
-- Slow fill is expected (quality-first). Multi-minute phone fills are OK.
-- Chrome / Edge / Firefox desktop recommended; tablets/phones (especially **iPhone Safari**) use the lighter fill path automatically.
-- This is **parallax / layered depth-mesh** from a single photo — not multi-view reconstruction. Large orbits still invent content (artifacts possible).
+- First depth run downloads ~50–103 MB; first fill downloads ~4.4 MB matte (or ~94 MB BiRefNet on person) + ~37–209 MB LaMa; first TripoSR download ~485 MB. Progress + cancel are shown in the UI.
+- Slow fill / mesh densify is expected (quality-first, sequential tiles). Multi-minute runs are OK.
+- Chrome / Edge / Firefox desktop recommended; tablets/phones (especially **iPhone Safari**) use the lighter fill path automatically and cannot run TripoSR.
+- Parallax / layered depth-mesh is **not** multi-view reconstruction. TripoSR produces a closed mesh with invented backs — useful for 360° viewing, not photogrammetry accuracy.
 
 ## Scripts
 

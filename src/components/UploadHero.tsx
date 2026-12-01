@@ -34,11 +34,11 @@ export default function UploadHero({ disabled, onFile }: Props) {
       <div className="hero-grain" aria-hidden="true" />
 
       <div className="hero-content">
-        <p className="hero-kicker">On-device parallax</p>
+        <p className="hero-kicker">On-device 3D</p>
         <h1 className="brand">Photo3D</h1>
         <p className="hero-lede">
-          Drop a photo. Depth and optional occlusion fill run in your browser.
-          Orbit past edges — invented side content stays on-device.
+          Drop a photo. Parallax depth, occlusion fill, or a generative 360°
+          mesh — all run in your browser. Nothing is uploaded for inference.
         </p>
 
         <div
