@@ -308,13 +308,24 @@ export function buildMatteOcclusionMasks(
     fgThreshold?: number
     /** Soft band width for mesh drop (fraction of short side) */
     silhouetteFrac?: number
+    /**
+     * H1 clean-hole: stronger morph-close + invent dilate so LaMa sees a
+     * solid person hole (not a noisy depth flood / speckled torso).
+     */
+    cleanHole?: boolean
   },
 ): OcclusionMasks {
+  const cleanHole = Boolean(options?.cleanHole)
   const dilateRadius =
     options?.dilateRadius ??
     Math.max(8, Math.round(Math.min(width, height) * 0.045))
-  const fgThreshold = options?.fgThreshold ?? 0.42
-  const silhouetteFrac = options?.silhouetteFrac ?? 0.016
+  const inventDilate = cleanHole
+    ? Math.max(dilateRadius, Math.round(dilateRadius * 1.15))
+    : dilateRadius
+  const fgThreshold =
+    options?.fgThreshold ?? (cleanHole ? 0.38 : 0.42)
+  const silhouetteFrac =
+    options?.silhouetteFrac ?? (cleanHole ? 0.018 : 0.016)
   const n = width * height
 
   // Depth-only edge map (secondary tear hint / mid clustering helper).
@@ -333,12 +344,18 @@ export function buildMatteOcclusionMasks(
     foreground[i] = softAlpha[i] >= fgThreshold ? 1 : 0
   }
   // Morph-close so hair/fur speckles don't punch holes in the invent body.
-  const closeR = Math.max(2, Math.round(Math.min(width, height) * 0.014))
+  // H1 clean-hole: stronger close so torso invent is a solid plate.
+  const closeR = Math.max(
+    2,
+    Math.round(
+      Math.min(width, height) * (cleanHole ? 0.022 : 0.014),
+    ),
+  )
   const foregroundSolid = erodeBinary(
     dilateBinary(foreground, width, height, closeR),
     width,
     height,
-    Math.max(1, closeR - 1),
+    Math.max(1, closeR - (cleanHole ? 1 : 1)),
   )
 
   // Soft silhouette band from matte gradient + morph ring.
@@ -365,7 +382,8 @@ export function buildMatteOcclusionMasks(
   )
 
   // Fuller body invent: dilated matte subject (most of silhouette).
-  const fill = dilateBinary(foregroundSolid, width, height, dilateRadius)
+  // Clean-hole path invents from matte body only — no depth-flood OR into fill.
+  const fill = dilateBinary(foregroundSolid, width, height, inventDilate)
 
   return {
     edge: depthMasks.edge,
