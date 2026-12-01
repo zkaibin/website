@@ -67,7 +67,10 @@ async function getOrt(): Promise<OrtModule> {
     ortPromise = (async () => {
       const ort = await import('onnxruntime-web/webgpu')
       try {
+        // Keep the UI thread free during multi-minute triplane encode /
+        // densify on WASM (otherwise Chrome shows "Page Unresponsive").
         ort.env.wasm.numThreads = 1
+        ort.env.wasm.proxy = true
       } catch {
         /* ignore */
       }
@@ -159,14 +162,16 @@ export function canRunTripoSR(profile: DeviceProfile): boolean {
 }
 
 export function tripoResolutionFor(profile: DeviceProfile, higherQuality: boolean): number {
-  if (higherQuality && !profile.preferFallback) return 160
-  if (profile.preferFallback || profile.isMobile) return 96
-  return 128
+  // Keep defaults modest — densify is O(res³) and intentionally tiled/slow.
+  if (higherQuality && !profile.preferFallback) return 128
+  if (profile.preferFallback || profile.isMobile) return 80
+  return 96
 }
 
 export function tripoBatchSizeFor(profile: DeviceProfile): number {
-  if (profile.preferFallback || profile.isMobile) return 2048
-  return 4096
+  // Smaller batches → more yields → UI stays responsive on WASM.
+  if (profile.preferFallback || profile.isMobile) return 1024
+  return 2048
 }
 
 /**
@@ -496,9 +501,12 @@ export async function generateTripoMesh(
   onProgress?.({
     stage: 'encode',
     progress: 86,
-    label: 'Encoding triplane features…',
+    label: 'Encoding triplane features (may take a few minutes)…',
   })
-  await yieldToBrowser(8)
+  // Paint the overlay before the long encode; with wasm.proxy the run
+  // still yields to the worker event loop between ORT internal steps.
+  await yieldToBrowser(48)
+  await yieldToBrowser(48)
 
   const ort = await getOrt()
   const inputName = triplaneSession.inputNames[0] ?? 'image'
@@ -519,7 +527,7 @@ export async function generateTripoMesh(
   } finally {
     disposeTensor(imageTensor)
     await releaseSession(triplaneSession)
-    await yieldToBrowser(48)
+    await yieldToBrowser(64)
   }
 
   const planes = splitTriplane(triplaneData)
