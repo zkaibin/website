@@ -17,6 +17,7 @@ import type { FillProgress } from './lib/fillPipeline'
 import {
   canRunTripoSR,
   generateTripoMesh,
+  tripoIosExperimentalHint,
   tripoModelApproxMb,
   type TripoProgress,
 } from './lib/tripoSR'
@@ -24,6 +25,12 @@ import {
   generateCloudGlb,
   type CloudGlbProgress,
 } from './lib/cloudGlb'
+import {
+  generateLocalGlb,
+  normalizeLocalApiBase,
+  probeLocalApi,
+  type LocalGlbProgress,
+} from './lib/localGlb'
 import { solidMeshToGlbBlob } from './lib/glbExport'
 import { downloadBlob } from './lib/capture'
 import { evaluatePersonGate } from './lib/personGate'
@@ -36,17 +43,23 @@ type AppPhase =
   | 'filling'
   | 'meshing'
   | 'clouding'
+  | 'localing'
   | 'error'
 
 const FILL_PREF_KEY = 'photo3d-auto-fill'
 const HQ_FILL_PREF_KEY = 'photo3d-hq-fill'
 const PORTRAIT_FILL_PREF_KEY = 'photo3d-portrait-fill'
+const LOCAL_API_PREF_KEY = 'photo3d-local-api-url'
 
 export default function App() {
   const [phase, setPhase] = useState<AppPhase>('landing')
   const [profile, setProfile] = useState<DeviceProfile | null>(null)
   const [progress, setProgress] = useState<
-    DepthProgress | FillProgress | TripoProgress | CloudGlbProgress
+    | DepthProgress
+    | FillProgress
+    | TripoProgress
+    | CloudGlbProgress
+    | LocalGlbProgress
   >({
     stage: 'download',
     progress: 0,
@@ -129,12 +142,21 @@ export default function App() {
       return 'auto'
     },
   )
+  const [localApiUrl, setLocalApiUrl] = useState(() => {
+    try {
+      return localStorage.getItem(LOCAL_API_PREF_KEY) || ''
+    } catch {
+      return ''
+    }
+  })
+  const [localApiOk, setLocalApiOk] = useState(false)
 
   const imageRef = useRef<IngestedImage | null>(null)
   const cancelRef = useRef(false)
   const fillAbortRef = useRef<AbortController | null>(null)
   const meshAbortRef = useRef<AbortController | null>(null)
   const cloudAbortRef = useRef<AbortController | null>(null)
+  const localAbortRef = useRef<AbortController | null>(null)
   const viewerRef = useRef<DepthViewerHandle>(null)
   const baseMeshRef = useRef<ViewerMeshData | null>(null)
 
@@ -147,6 +169,24 @@ export default function App() {
     const t = window.setTimeout(() => setFillToast(null), 4200)
     return () => window.clearTimeout(t)
   }, [fillToast])
+
+  useEffect(() => {
+    const base = normalizeLocalApiBase(localApiUrl)
+    const ac = new AbortController()
+    const t = window.setTimeout(() => {
+      if (!base) {
+        setLocalApiOk(false)
+        return
+      }
+      void probeLocalApi(base, ac.signal).then((r) => {
+        if (!ac.signal.aborted) setLocalApiOk(r.ok)
+      })
+    }, 300)
+    return () => {
+      ac.abort()
+      window.clearTimeout(t)
+    }
+  }, [localApiUrl])
 
   /** Dev-only: `?demoSolid=1` injects a tiny solid so Download GLB can be exercised. */
   useEffect(() => {
@@ -221,6 +261,8 @@ export default function App() {
     meshAbortRef.current = null
     cloudAbortRef.current?.abort()
     cloudAbortRef.current = null
+    localAbortRef.current?.abort()
+    localAbortRef.current = null
     disposeIngested(imageRef.current)
     imageRef.current = null
     baseMeshRef.current = null
@@ -382,11 +424,16 @@ export default function App() {
 
   const runSolidMesh = useCallback(async () => {
     if (!profile || !mesh) return
-    if (!canRunTripoSR(profile)) {
-      setFillToast(
-        'Full 3D mesh needs a desktop browser with enough RAM (not iPhone Safari).',
-      )
+    const iosExperimental = profile.isIOS
+    if (!canRunTripoSR(profile, { allowIosExperimental: iosExperimental })) {
+      setFillToast(tripoIosExperimentalHint())
       return
+    }
+    if (iosExperimental) {
+      const ok = window.confirm(
+        `${tripoIosExperimentalHint()}\n\nTry in-tab anyway? (Often reloads the page.) Prefer Local server 3D if your Mac Mini API is running.`,
+      )
+      if (!ok) return
     }
 
     meshAbortRef.current?.abort()
@@ -415,6 +462,7 @@ export default function App() {
         signal: ac.signal,
         higherQuality,
         matteKind,
+        allowIosExperimental: iosExperimental,
         onProgress: (p) => {
           if (!ac.signal.aborted) setProgress(p)
         },
@@ -555,6 +603,88 @@ export default function App() {
       if (cloudAbortRef.current === ac) cloudAbortRef.current = null
     }
   }, [mesh, higherQuality])
+
+  const runLocalGlb = useCallback(async () => {
+    if (!mesh) return
+    const base = normalizeLocalApiBase(localApiUrl)
+    if (!base) {
+      setFillToast(
+        'Set Local API URL below (Mac Mini LAN IP, e.g. http://192.168.1.20:8787).',
+      )
+      return
+    }
+
+    localAbortRef.current?.abort()
+    const ac = new AbortController()
+    localAbortRef.current = ac
+    setPhase('localing')
+    setProgress({
+      stage: 'probe',
+      progress: 1,
+      label: 'Connecting to local TripoSR API…',
+    })
+    setFillToast(null)
+
+    try {
+      const result = await generateLocalGlb(mesh.textureSource, base, {
+        signal: ac.signal,
+        resolution: higherQuality ? 128 : profile?.isMobile ? 72 : 96,
+        onProgress: (prog) => {
+          if (!ac.signal.aborted) setProgress(prog)
+        },
+      })
+      if (ac.signal.aborted) {
+        URL.revokeObjectURL(result.objectUrl)
+        return
+      }
+
+      setCloudMeta((prev) => {
+        if (prev?.objectUrl) URL.revokeObjectURL(prev.objectUrl)
+        return {
+          providerId: result.providerId,
+          providerLabel: result.providerLabel,
+          byteLength: result.byteLength,
+          objectUrl: result.objectUrl,
+        }
+      })
+      setMesh((prev) =>
+        prev
+          ? {
+              ...prev,
+              glb: {
+                objectUrl: result.objectUrl,
+                providerLabel: result.providerLabel,
+                providerId: result.providerId,
+                byteLength: result.byteLength,
+              },
+            }
+          : prev,
+      )
+      setUseGlb(true)
+      setPhase('explore')
+      const secs =
+        result.seconds !== undefined ? ` · ${result.seconds.toFixed(0)}s` : ''
+      setFillToast(
+        `Local TripoSR GLB ready${secs} — same ONNX model as desktop. Photo stayed on your LAN.`,
+      )
+    } catch (err) {
+      if (
+        ac.signal.aborted ||
+        (err instanceof DOMException && err.name === 'AbortError')
+      ) {
+        setPhase('explore')
+        setFillToast('Local 3D cancelled — view kept.')
+        return
+      }
+      console.error(err)
+      setPhase('explore')
+      setFillToast(
+        err instanceof Error ? err.message : 'Local 3D failed — view kept.',
+      )
+    } finally {
+      if (localAbortRef.current === ac) localAbortRef.current = null
+    }
+  }, [mesh, localApiUrl, higherQuality, profile])
 
   const runPipeline = useCallback(
     async (file: File) => {
@@ -697,9 +827,22 @@ export default function App() {
     cloudAbortRef.current?.abort()
   }
 
+  const cancelLocaling = () => {
+    localAbortRef.current?.abort()
+  }
+
   const cancelProcessing = () => {
     cancelRef.current = true
     resetToLanding()
+  }
+
+  const onLocalApiUrlChange = (value: string) => {
+    setLocalApiUrl(value)
+    try {
+      localStorage.setItem(LOCAL_API_PREF_KEY, value)
+    } catch {
+      /* ignore */
+    }
   }
 
   const toggleAutoFill = () => {
@@ -743,7 +886,11 @@ export default function App() {
   const hasGlb = Boolean(mesh?.glb)
   const showGlb = hasGlb && useGlb
   const showSolid = !showGlb && hasSolid && useSolid
-  const canMesh = Boolean(profile && canRunTripoSR(profile))
+  const canMesh = Boolean(
+    profile &&
+      canRunTripoSR(profile, { allowIosExperimental: profile.isIOS }),
+  )
+  const showLocalApi = Boolean(normalizeLocalApiBase(localApiUrl))
   const maskPreview = (
     mesh as (ViewerMeshData & { maskPreview?: HTMLCanvasElement }) | null
   )?.maskPreview
@@ -757,7 +904,8 @@ export default function App() {
       {(phase === 'processing' ||
         phase === 'filling' ||
         phase === 'meshing' ||
-        phase === 'clouding') && (
+        phase === 'clouding' ||
+        phase === 'localing') && (
         <ProcessOverlay
           label={progress.label}
           progress={progress.progress}
@@ -768,18 +916,24 @@ export default function App() {
                 ? 'Building 3D model'
                 : phase === 'clouding'
                   ? 'Cloud GLB conversion'
-                  : 'Building your space'
+                  : phase === 'localing'
+                    ? 'Local TripoSR (Mac Mini)'
+                    : 'Building your space'
           }
           privacyNote={
             phase === 'clouding'
               ? 'Uploads your photo to the public Hunyuan3D-2 Hugging Face Space (free, no API key). Not private. Cancel keeps the local view.'
-              : phase === 'meshing'
-                ? 'On-device TripoSR — first run ~485 MB, then tiled densify (slow). Cancel keeps the parallax view. Photo never leaves this browser.'
-                : phase === 'filling'
-                  ? higherQuality
-                    ? 'On-device only — higher quality may take several minutes. Cancel keeps the original mesh.'
-                    : 'On-device only — your photo is never uploaded.'
-                  : undefined
+              : phase === 'localing'
+                ? 'Same TripoSR ONNX as desktop — runs on your local API (LAN). Photo does not go to Hugging Face.'
+                : phase === 'meshing'
+                  ? profile?.isIOS
+                    ? 'Experimental iPhone path — same ~485 MB TripoSR encoder; Safari often kills the tab while loading. Prefer Local server 3D.'
+                    : 'On-device TripoSR — first run ~485 MB, then tiled densify (slow on mobile). Cancel keeps the parallax view.'
+                  : phase === 'filling'
+                    ? higherQuality
+                      ? 'On-device only — higher quality may take several minutes. Cancel keeps the original mesh.'
+                      : 'On-device only — your photo is never uploaded.'
+                    : undefined
           }
           onCancel={
             phase === 'filling'
@@ -788,7 +942,9 @@ export default function App() {
                 ? cancelMeshing
                 : phase === 'clouding'
                   ? cancelClouding
-                  : cancelProcessing
+                  : phase === 'localing'
+                    ? cancelLocaling
+                    : cancelProcessing
           }
         />
       )}
@@ -828,17 +984,33 @@ export default function App() {
               <span className="explore-logo">Photo3D</span>
               <span className="explore-hint">
                 {showGlb
-                  ? 'Drag for full 360° · cloud GLB from Hunyuan3D-2'
+                  ? cloudMeta?.providerId === 'photo3d-local-api'
+                    ? 'Drag for full 360° · local TripoSR (same model as desktop)'
+                    : 'Drag for full 360° · cloud GLB from Hunyuan3D-2'
                   : showSolid
                     ? 'Drag for full 360° · scroll to dolly · generative mesh stays on-device'
-                    : 'Drag to orbit · Cloud GLB (free) or on-device 3D for full 360°'}
+                    : 'Drag to orbit · Local server / Cloud GLB / on-device 3D for full 360°'}
               </span>
             </div>
             <div className="explore-actions">
-              {!hasGlb && (
+              {!hasGlb && showLocalApi && (
                 <button
                   type="button"
                   className="btn primary"
+                  onClick={() => void runLocalGlb()}
+                  title={
+                    localApiOk
+                      ? 'Same TripoSR ONNX as desktop, on your Mac Mini'
+                      : 'API URL set — will probe on click'
+                  }
+                >
+                  Local server 3D
+                </button>
+              )}
+              {!hasGlb && (
+                <button
+                  type="button"
+                  className={showLocalApi ? 'btn ghost' : 'btn primary'}
                   onClick={() => void runCloudGlb()}
                 >
                   Cloud GLB (free)
@@ -850,7 +1022,7 @@ export default function App() {
                   className="btn ghost"
                   onClick={() => setUseGlb((v) => !v)}
                 >
-                  {useGlb ? 'Hide cloud GLB' : 'Use cloud GLB'}
+                  {useGlb ? 'Hide GLB' : 'Use GLB'}
                 </button>
               )}
               {hasGlb && cloudMeta && (
@@ -878,7 +1050,7 @@ export default function App() {
                   className="btn ghost"
                   onClick={() => void runSolidMesh()}
                 >
-                  On-device 3D
+                  {profile?.isIOS ? 'On-device 3D (risky)' : 'On-device 3D'}
                 </button>
               )}
               {hasSolid && !showGlb && (
@@ -951,7 +1123,9 @@ export default function App() {
           <footer className="explore-footer">
             <p>
               {showGlb
-                ? 'Cloud GLB via Hunyuan3D-2 on Hugging Face — photo was uploaded to a public Space. Free, no API key; HF queues/GPU limits apply. Not measured photogrammetry.'
+                ? cloudMeta?.providerId === 'photo3d-local-api'
+                  ? 'Local TripoSR ONNX (same model as desktop) via your Mac Mini / LAN API. Photo stayed on your network.'
+                  : 'Cloud GLB via Hunyuan3D-2 on Hugging Face — photo was uploaded to a public Space. Free, no API key; HF queues/GPU limits apply. Not measured photogrammetry.'
                 : showSolid
                 ? 'Generative solid mesh (TripoSR) from one photo — invented unseen sides, full 360° orbit, all on-device. Download GLB for Quick Look / Blender. Not measured photogrammetry.'
                 : hasLayers && useLayers
@@ -962,8 +1136,28 @@ export default function App() {
                     : fillMeta?.hasMid
                       ? 'Three-layer fill: soft matte FG, optional mid plane, and fuller body invent on the background — all on-device.'
                       : 'Fuller occlusion fill: soft subject matte + invented background across most of the silhouette. Photos never leave this browser.'
-                  : 'Parallax 3D from one photo. Use Cloud GLB (free HF Space) or on-device 3D for a rotatable mesh — or Fill occlusions locally.'}
+                  : profile?.isIOS
+                    ? 'Parallax preview on iPhone. For desktop-quality TripoSR, set Local API URL (Mac Mini) below — Safari cannot hold the ~485 MB encoder reliably.'
+                    : 'Parallax 3D from one photo. Use Local server 3D (same TripoSR), Cloud GLB, or on-device 3D — or Fill occlusions locally.'}
             </p>
+            <label className="fill-pref local-api-pref">
+              <span>Local API URL</span>
+              <input
+                type="url"
+                inputMode="url"
+                placeholder="http://192.168.x.x:8787"
+                value={localApiUrl}
+                onChange={(e) => onLocalApiUrlChange(e.target.value)}
+                aria-label="Local Photo3D API base URL"
+              />
+              <span className="local-api-status" data-ok={localApiOk ? '1' : '0'}>
+                {normalizeLocalApiBase(localApiUrl)
+                  ? localApiOk
+                    ? 'reachable'
+                    : 'not reachable'
+                  : 'optional'}
+              </span>
+            </label>
             {meta && (
               <p className="attribution">
                 Depth: {meta.model.split('/').pop()} · {meta.dtype} · {meta.device}{' '}
@@ -981,15 +1175,18 @@ export default function App() {
             )}
             {cloudMeta && (
               <p className="attribution">
-                Cloud GLB: {cloudMeta.providerLabel} ·{' '}
+                {cloudMeta.providerId === 'photo3d-local-api' ? 'Local' : 'Cloud'}{' '}
+                GLB: {cloudMeta.providerLabel} ·{' '}
                 {(cloudMeta.byteLength / (1024 * 1024)).toFixed(1)} MB
                 {cloudMeta.vertexCount
                   ? ` · ${cloudMeta.vertexCount.toLocaleString()} verts`
                   : ''}
                 {cloudMeta.faceCount
                   ? ` · ${cloudMeta.faceCount.toLocaleString()} faces`
-                  : ''}{' '}
-                · photo uploaded to HF Space · Hunyuan community license
+                  : ''}
+                {cloudMeta.providerId === 'photo3d-local-api'
+                  ? ' · same TripoSR ONNX as desktop · LAN only'
+                  : ' · photo uploaded to HF Space · Hunyuan community license'}
               </p>
             )}
             {fillMeta && (

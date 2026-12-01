@@ -375,6 +375,38 @@ input {
   accent-color: var(--mint);
 }
 
+.local-api-pref {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem 0.65rem;
+  margin-top: 0.55rem;
+  pointer-events: auto;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+
+.local-api-pref input[type='url'] {
+  flex: 1 1 12rem;
+  min-width: 10rem;
+  max-width: 22rem;
+  padding: 0.35rem 0.55rem;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  background: rgba(0, 0, 0, 0.35);
+  color: var(--ink);
+  font: inherit;
+}
+
+.local-api-status {
+  opacity: 0.8;
+}
+
+.local-api-status[data-ok='1'] {
+  color: var(--mint);
+  opacity: 1;
+}
+
 .fill-toast {
   position: absolute;
   top: 4.5rem;
