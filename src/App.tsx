@@ -19,6 +19,7 @@ type AppPhase = 'landing' | 'processing' | 'explore' | 'filling' | 'error'
 
 const FILL_PREF_KEY = 'photo3d-auto-fill'
 const HQ_FILL_PREF_KEY = 'photo3d-hq-fill'
+const PORTRAIT_FILL_PREF_KEY = 'photo3d-portrait-fill'
 
 export default function App() {
   const [phase, setPhase] = useState<AppPhase>('landing')
@@ -46,6 +47,10 @@ export default function App() {
     matteApproxMb: number
     hasMid: boolean
     higherQuality: boolean
+    personPath: boolean
+    oneTile: boolean
+    fillPath: string
+    personGateReason: string
   } | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
@@ -66,6 +71,18 @@ export default function App() {
       return false
     }
   })
+  /** Manual portrait override: auto | force | off */
+  const [portraitFill, setPortraitFill] = useState<'auto' | 'force' | 'off'>(
+    () => {
+      try {
+        const v = localStorage.getItem(PORTRAIT_FILL_PREF_KEY)
+        if (v === 'force' || v === 'off' || v === 'auto') return v
+      } catch {
+        /* ignore */
+      }
+      return 'auto'
+    },
+  )
 
   const imageRef = useRef<IngestedImage | null>(null)
   const cancelRef = useRef(false)
@@ -159,6 +176,10 @@ export default function App() {
         matteApproxMb: fill.matteApproxMb,
         hasMid: Boolean(fill.midLayer),
         higherQuality: fill.higherQuality,
+        personPath: fill.personPath,
+        oneTile: fill.oneTile,
+        fillPath: fill.fillPath,
+        personGateReason: fill.personGate.reason,
       })
       setUseLayers(true)
     },
@@ -195,6 +216,7 @@ export default function App() {
           depthHeight: source.fgDepthHeight ?? source.depthHeight,
           profile,
           higherQuality,
+          personGateMode: portraitFill,
           signal: ac.signal,
           onProgress: (p) => {
             if (!ac.signal.aborted) setProgress(p)
@@ -204,9 +226,12 @@ export default function App() {
         applyFillResult(source, fill)
         setPhase('explore')
         const midNote = fill.midLayer ? ' Mid-layer enabled.' : ''
+        const pathNote = fill.personPath
+          ? ' Person path (H1).'
+          : ''
         setFillToast(
           fill.generative
-            ? `Fuller occlusion fill ready — orbit to reveal behind/side content.${midNote}`
+            ? `Occlusion fill ready — orbit to reveal behind/side content.${pathNote}${midNote}`
             : 'Soft fill ready (heuristic). Local model unavailable.',
         )
       } catch (err) {
@@ -226,7 +251,7 @@ export default function App() {
         if (fillAbortRef.current === ac) fillAbortRef.current = null
       }
     },
-    [profile, mesh, applyFillResult, higherQuality],
+    [profile, mesh, applyFillResult, higherQuality, portraitFill],
   )
 
   const runPipeline = useCallback(
@@ -366,6 +391,18 @@ export default function App() {
     })
   }
 
+  const cyclePortraitFill = () => {
+    setPortraitFill((v) => {
+      const next = v === 'auto' ? 'force' : v === 'force' ? 'off' : 'auto'
+      try {
+        localStorage.setItem(PORTRAIT_FILL_PREF_KEY, next)
+      } catch {
+        /* ignore */
+      }
+      return next
+    })
+  }
+
   const hasLayers = Boolean(mesh?.layers)
   const maskPreview = (
     mesh as (ViewerMeshData & { maskPreview?: HTMLCanvasElement }) | null
@@ -493,9 +530,13 @@ export default function App() {
           <footer className="explore-footer">
             <p>
               {hasLayers && useLayers
-                ? fillMeta?.hasMid
-                  ? 'Three-layer fill: soft matte FG, optional mid plane, and fuller body invent on the background — all on-device.'
-                  : 'Fuller occlusion fill: soft subject matte + invented background across most of the silhouette. Photos never leave this browser.'
+                ? fillMeta?.personPath
+                  ? fillMeta.hasMid
+                    ? 'H1 person fill: BiRefNet matte, clean hole, one-tile invent, optional mid plane — all on-device.'
+                    : 'H1 person fill: stronger matte + clean hole + one-tile invent across the silhouette. Photos never leave this browser.'
+                  : fillMeta?.hasMid
+                    ? 'Three-layer fill: soft matte FG, optional mid plane, and fuller body invent on the background — all on-device.'
+                    : 'Fuller occlusion fill: soft subject matte + invented background across most of the silhouette. Photos never leave this browser.'
                 : 'Parallax 3D from one photo — not a full scene rebuild. Use Fill occlusions for fuller behind/side invent on-device.'}
             </p>
             {meta && (
@@ -514,8 +555,11 @@ export default function App() {
                 {fillMeta.approxMb > 0 ? ` (~${fillMeta.approxMb} MB)` : ''} ·{' '}
                 {fillMeta.device}
                 {fillMeta.generative ? ' · LaMa (Apache-2.0)' : ''}
+                {fillMeta.personPath ? ' · person-gate' : ''}
+                {fillMeta.oneTile ? ' · one-tile' : ''}
                 {fillMeta.hasMid ? ' · mid-layer' : ''}
-                {fillMeta.higherQuality ? ' · higher quality' : ''} · on-device
+                {fillMeta.higherQuality ? ' · higher quality' : ''} ·{' '}
+                {fillMeta.fillPath} · on-device
               </p>
             )}
             <p className="attribution fill-pref">
@@ -537,6 +581,24 @@ export default function App() {
                 />{' '}
                 Higher quality fill (slower; sequential multi-tile on phone)
               </label>
+            </p>
+            <p className="attribution fill-pref">
+              <button
+                type="button"
+                className="btn ghost"
+                onClick={cyclePortraitFill}
+              >
+                Portrait fill:{' '}
+                {portraitFill === 'auto'
+                  ? 'auto'
+                  : portraitFill === 'force'
+                    ? 'force on'
+                    : 'off'}
+              </button>
+              <span>
+                {' '}
+                (auto gate → BiRefNet H1; force/off override)
+              </span>
             </p>
           </footer>
         </section>

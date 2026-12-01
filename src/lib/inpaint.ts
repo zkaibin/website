@@ -105,6 +105,36 @@ export function pickInpaintTier(profile: DeviceProfile): InpaintTier {
   return 'quality'
 }
 
+/**
+ * H1: after dispose + forced one-tile, try the strongest fill that fits.
+ * iPhone stays int4 (209 MB fp32 + WASM activations break ~1.1 GB).
+ * Desktop / high-RAM: prefer fp32; inpaintCanvas already falls back.
+ */
+export function pickStrongestInpaintTier(
+  profile: DeviceProfile,
+  options?: { forceOneTile?: boolean; personPath?: boolean },
+): InpaintTier {
+  const forceOneTile = Boolean(options?.forceOneTile)
+  if (profile.isIOS) {
+    return 'fallback'
+  }
+  // One-tile + person path on non-iOS: try fp32 when WebGPU is real.
+  if (
+    forceOneTile &&
+    options?.personPath &&
+    profile.hasWebGPU &&
+    !profile.webgpuSoftware &&
+    !profile.forceWasmInpaint
+  ) {
+    const nav = navigator as Navigator & { deviceMemory?: number }
+    if (typeof nav.deviceMemory === 'number' && nav.deviceMemory > 0 && nav.deviceMemory < 4) {
+      return 'fallback'
+    }
+    return 'quality'
+  }
+  return pickInpaintTier(profile)
+}
+
 /** Yield so Safari can reclaim GC / paint progress (~90% OOM window). */
 export function yieldToBrowser(ms = 0): Promise<void> {
   return new Promise((resolve) => {

@@ -1,11 +1,22 @@
 /**
- * Client-only fuller occlusion fill (G0 → G1 → G2).
+ * Client-only occlusion fill.
+ * G0→G1→G2 for non-person; Hybrid H1 for person-preferred path.
  * Unload order: depth → matte → LaMa → meshes. One 512² tile active at a time.
  */
 
 import type { DeviceProfile } from './device'
 import { disposeDepth } from './depth'
-import { disposeMatte, estimateSubjectMatte } from './matte'
+import {
+  canUseBiRefNet,
+  disposeMatte,
+  estimateSubjectMatte,
+  type MatteKind,
+} from './matte'
+import {
+  evaluatePersonGate,
+  type PersonGateMode,
+  type PersonGateResult,
+} from './personGate'
 import {
   buildMatteOcclusionMasks,
   buildOcclusionMasks,
@@ -23,8 +34,10 @@ import {
   disposeInpaint,
   inpaintCanvas,
   pickInpaintTier,
+  pickStrongestInpaintTier,
   yieldToBrowser,
   type InpaintProgress,
+  type InpaintTier,
 } from './inpaint'
 
 export interface FillProgress {
@@ -87,6 +100,12 @@ export interface LayeredFillResult {
   /** G2 mid layer when clustering found a meaningful plane */
   midLayer: MidLayerResult | null
   higherQuality: boolean
+  /** H1 person-aware path active */
+  personPath: boolean
+  personGate: PersonGateResult
+  /** Work image forced to fit one 512² LaMa tile (after pad) */
+  oneTile: boolean
+  fillPath: 'h1-person' | 'g0-g2'
 }
 
 function mapInpaintProgress(p: InpaintProgress): FillProgress {
@@ -166,7 +185,9 @@ function expandDepthMap(
 }
 
 /**
- * Run layered occlusion fill (G0 matte → G1 body invent → G2 mid).
+ * Run layered occlusion fill.
+ * Person gate → H1 (BiRefNet + clean hole + one-tile strong fill);
+ * else G0–G2 (U²-Net-p + body invent + mid-layer).
  * Cancel via AbortSignal → throw AbortError; caller keeps MVP mesh.
  */
 export async function runOcclusionFill(options: {
@@ -182,8 +203,13 @@ export async function runOcclusionFill(options: {
   /**
    * Opt-in sequential multi-tile / larger work edge on phone
    * ("Higher quality (slower)"). Desktop already multi-tiles.
+   * On H1 person path, iPhone still forces one-tile.
    */
   higherQuality?: boolean
+  /**
+   * Person gate: auto (default), force portrait path, or off (always G0–G2).
+   */
+  personGateMode?: PersonGateMode
   signal?: AbortSignal
   onProgress?: (p: FillProgress) => void
 }): Promise<LayeredFillResult> {
@@ -195,19 +221,35 @@ export async function runOcclusionFill(options: {
     profile,
     heuristicOnly = false,
     higherQuality = false,
+    personGateMode = 'auto',
     signal,
     onProgress,
   } = options
 
+  const personGate = evaluatePersonGate(
+    depth,
+    depthWidth,
+    depthHeight,
+    textureSource,
+    personGateMode,
+  )
+  const personPath = personGate.isPerson
+
   const padFraction =
     options.padFraction ??
-    (profile.isIOS
-      ? higherQuality
-        ? 0.1
-        : 0.07
-      : profile.isMobile
-        ? 0.14
-        : 0.24)
+    (personPath
+      ? profile.isIOS
+        ? 0.06
+        : profile.isMobile
+          ? 0.1
+          : 0.18
+      : profile.isIOS
+        ? higherQuality
+          ? 0.1
+          : 0.07
+        : profile.isMobile
+          ? 0.14
+          : 0.24)
 
   const throwIfAborted = () => {
     if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
@@ -216,7 +258,9 @@ export async function runOcclusionFill(options: {
   onProgress?.({
     stage: 'edges',
     progress: 3,
-    label: 'Detecting edges / layers…',
+    label: personPath
+      ? `Person path (H1) — ${personGate.reason}…`
+      : 'Detecting edges / layers…',
   })
   await yieldToBrowser(profile.isIOS ? 24 : 16)
   throwIfAborted()
@@ -235,11 +279,19 @@ export async function runOcclusionFill(options: {
     profile.isIOS ? 8 : 10,
     Math.round(
       Math.min(depthWidth, depthHeight) *
-        (profile.isIOS ? 0.048 : profile.isMobile ? 0.06 : 0.075),
+        (personPath
+          ? profile.isIOS
+            ? 0.055
+            : 0.07
+          : profile.isIOS
+            ? 0.048
+            : profile.isMobile
+              ? 0.06
+              : 0.075),
     ),
   )
 
-  // ——— G0: soft subject matte (U²-Net-p) ———
+  // ——— Matte: BiRefNet Lite on person path; U²-Net-p otherwise (G0) ———
   let matteId = 'depth-flood'
   let matteLabel = 'Depth flood silhouette'
   let matteApproxMb = 0
@@ -250,50 +302,86 @@ export async function runOcclusionFill(options: {
   })
 
   if (!heuristicOnly) {
+    const wantBiRef =
+      personPath && canUseBiRefNet(profile)
+    const matteKinds: MatteKind[] = wantBiRef
+      ? ['birefnet-lite', 'u2netp']
+      : ['u2netp']
+
     onProgress?.({
       stage: 'matte',
       progress: 8,
-      label: 'Estimating soft subject matte (U²-Net-p)…',
+      label: wantBiRef
+        ? 'Estimating person matte (BiRefNet Lite)…'
+        : 'Estimating soft subject matte (U²-Net-p)…',
     })
-    // Matte at a modest edge — depth res is enough; avoid full texture decode.
-    const matteEdge = profile.isIOS ? 384 : profile.isMobile ? 448 : 512
+
+    const matteEdge = wantBiRef
+      ? profile.isIOS
+        ? 512
+        : 640
+      : profile.isIOS
+        ? 384
+        : profile.isMobile
+          ? 448
+          : 512
     const matteSource = downscaleCanvas(textureSource, matteEdge)
+
+    let matteOk = false
     try {
-      const matte = await estimateSubjectMatte(
-        matteSource,
-        depthWidth,
-        depthHeight,
-        profile,
-        {
-          signal,
-          onProgress: (p) => {
-            onProgress?.({
-              stage: 'matte',
-              progress: 8 + Math.round(p.progress * 0.12),
-              label: p.label,
-            })
-          },
-        },
-      )
-      throwIfAborted()
-      masks = buildMatteOcclusionMasks(
-        depth,
-        depthWidth,
-        depthHeight,
-        matte.alpha,
-        { dilateRadius: dilate },
-      )
-      matteId = matte.modelId
-      matteLabel = matte.label
-      matteApproxMb = matte.approxMb
-    } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') throw err
-      console.warn('Matte failed; falling back to depth silhouette.', err)
-      onProgress?.({
-        stage: 'matte',
-        progress: 18,
-        label: 'Matte unavailable — using depth silhouette…',
-      })
+      for (const kind of matteKinds) {
+        try {
+          const matte = await estimateSubjectMatte(
+            matteSource,
+            depthWidth,
+            depthHeight,
+            profile,
+            {
+              kind,
+              signal,
+              onProgress: (p) => {
+                onProgress?.({
+                  stage: 'matte',
+                  progress: 8 + Math.round(p.progress * 0.12),
+                  label: p.label,
+                })
+              },
+            },
+          )
+          throwIfAborted()
+          masks = buildMatteOcclusionMasks(
+            depth,
+            depthWidth,
+            depthHeight,
+            matte.alpha,
+            {
+              dilateRadius: dilate,
+              cleanHole: personPath,
+            },
+          )
+          matteId = matte.modelId
+          matteLabel = matte.label
+          matteApproxMb = matte.approxMb
+          matteOk = true
+          break
+        } catch (err) {
+          if (err instanceof DOMException && err.name === 'AbortError') throw err
+          console.warn(`Matte ${kind} failed; trying next…`, err)
+          try {
+            await disposeMatte()
+          } catch {
+            /* ignore */
+          }
+          await yieldToBrowser(profile.isIOS ? 64 : 24)
+        }
+      }
+      if (!matteOk) {
+        onProgress?.({
+          stage: 'matte',
+          progress: 18,
+          label: 'Matte unavailable — using depth silhouette…',
+        })
+      }
     } finally {
       if (matteSource !== textureSource) freeCanvas(matteSource)
       try {
@@ -306,20 +394,38 @@ export async function runOcclusionFill(options: {
   }
 
   throwIfAborted()
+
+  // H1 / iPhone person: always force one 512² tile after pad.
+  // Non-person iOS HQ may still sequential multi-tile (G0–G2).
+  const tileFitEdge = Math.floor(512 / (1 + 2 * padFraction))
+  const forceOneTile =
+    personPath || (profile.isIOS && !higherQuality)
+
   onProgress?.({
     stage: 'mask',
     progress: 22,
-    label: higherQuality
-      ? 'Preparing fuller fill mask (higher quality)…'
-      : 'Preparing fuller fill mask (side expand)…',
+    label: personPath
+      ? forceOneTile
+        ? 'Preparing clean-hole fill (one-tile)…'
+        : 'Preparing clean-hole fill…'
+      : higherQuality
+        ? 'Preparing fuller fill mask (higher quality)…'
+        : 'Preparing fuller fill mask (side expand)…',
   })
   await yieldToBrowser(profile.isIOS ? 24 : 16)
   throwIfAborted()
 
-  // Cap work edge: default iOS stays single-tile; HQ opt-in allows multi-tile stream.
-  const tileFitEdge = Math.floor(512 / (1 + 2 * padFraction))
   let workEdge: number
-  if (profile.isIOS) {
+  if (forceOneTile) {
+    workEdge = Math.min(
+      profile.isIOS ? profile.fillMaxEdge : profile.fillMaxEdge,
+      tileFitEdge,
+    )
+    // Person desktop: still one-tile for strongest sequential fill under peak.
+    if (personPath) {
+      workEdge = Math.min(workEdge, tileFitEdge)
+    }
+  } else if (profile.isIOS) {
     workEdge = higherQuality
       ? Math.min(profile.fillMaxEdgeHQ ?? 704, Math.max(tileFitEdge, 640))
       : Math.min(profile.fillMaxEdge, tileFitEdge)
@@ -327,6 +433,11 @@ export async function runOcclusionFill(options: {
     workEdge = Math.min(profile.fillMaxEdgeHQ ?? 896, profile.fillMaxEdge + 128)
   } else {
     workEdge = profile.fillMaxEdge
+  }
+
+  // Ensure padded canvas still fits one tile when forced.
+  if (forceOneTile) {
+    workEdge = Math.min(workEdge, tileFitEdge)
   }
 
   const workSource = downscaleCanvas(textureSource, workEdge)
@@ -341,11 +452,47 @@ export async function runOcclusionFill(options: {
     freeCanvas(workSource)
   }
 
-  const work = expanded.canvas
+  // Verify one-tile: if pad pushed over 512, downscale again (rare).
+  let work = expanded.canvas
+  let workMask = expanded.mask
+  let oneTile =
+    forceOneTile ||
+    (Math.max(work.width, work.height) <= 512 &&
+      Math.min(work.width, work.height) <= 512)
+
+  if (forceOneTile && Math.max(work.width, work.height) > 512) {
+    const shrink = 512 / Math.max(work.width, work.height)
+    const nw = Math.max(1, Math.round(work.width * shrink))
+    const nh = Math.max(1, Math.round(work.height * shrink))
+    const shrunk = document.createElement('canvas')
+    shrunk.width = nw
+    shrunk.height = nh
+    const sctx = shrunk.getContext('2d')
+    if (!sctx) throw new Error('2D canvas unavailable for one-tile shrink.')
+    sctx.imageSmoothingEnabled = true
+    sctx.imageSmoothingQuality = 'high'
+    sctx.drawImage(work, 0, 0, nw, nh)
+    workMask = resizeMaskNearest(workMask, work.width, work.height, nw, nh)
+    if (work !== textureSource) freeCanvas(work)
+    work = shrunk
+    oneTile = true
+  } else {
+    oneTile =
+      Math.max(work.width, work.height) <= 512 || forceOneTile
+  }
+
   heuristicInpaint(
     work,
-    expanded.mask,
-    profile.isIOS ? (higherQuality ? 36 : 28) : profile.isMobile ? 32 : 44,
+    workMask,
+    profile.isIOS
+      ? personPath
+        ? 32
+        : higherQuality
+          ? 36
+          : 28
+      : profile.isMobile
+        ? 32
+        : 44,
   )
   throwIfAborted()
   await yieldToBrowser(profile.isIOS ? 32 : 0)
@@ -358,31 +505,29 @@ export async function runOcclusionFill(options: {
   let generative = false
 
   if (!heuristicOnly) {
-    const tier = pickInpaintTier(profile)
+    const tier: InpaintTier = personPath
+      ? pickStrongestInpaintTier(profile, {
+          forceOneTile: oneTile || forceOneTile,
+          personPath: true,
+        })
+      : pickInpaintTier(profile)
     try {
-      const result = await inpaintCanvas(
-        work,
-        expanded.mask,
-        profile,
-        tier,
-        {
-          signal,
-          onProgress: (p) => {
-            // Remap infer progress into mid-pipeline band (keeps room for mid + layers).
-            const mapped: FillProgress = mapInpaintProgress(p)
-            if (mapped.stage === 'infer') {
-              mapped.progress = 40 + Math.round((p.progress / 100) * 40)
-            } else if (mapped.stage === 'download' || mapped.stage === 'load') {
-              mapped.progress = 24 + Math.round((p.progress / 100) * 14)
-            }
-            onProgress?.(mapped)
-          },
+      const result = await inpaintCanvas(work, workMask, profile, tier, {
+        signal,
+        onProgress: (p) => {
+          const mapped: FillProgress = mapInpaintProgress(p)
+          if (mapped.stage === 'infer') {
+            mapped.progress = 40 + Math.round((p.progress / 100) * 40)
+          } else if (mapped.stage === 'download' || mapped.stage === 'load') {
+            mapped.progress = 24 + Math.round((p.progress / 100) * 14)
+          }
+          onProgress?.(mapped)
         },
-      )
+      })
       bgTexture = result.canvas
       featherInpaintSeams(
         bgTexture,
-        expanded.mask,
+        workMask,
         profile.isIOS ? 2 : profile.isMobile ? 2 : 3,
       )
       modelId = result.modelId
@@ -403,15 +548,16 @@ export async function runOcclusionFill(options: {
       } catch {
         /* ignore */
       }
-      featherInpaintSeams(bgTexture, expanded.mask, 2)
+      featherInpaintSeams(bgTexture, workMask, 2)
     }
   } else {
-    featherInpaintSeams(bgTexture, expanded.mask, 2)
+    featherInpaintSeams(bgTexture, workMask, 2)
   }
 
   throwIfAborted()
 
   // ——— G2 mid-layer (reuse LaMa session if still resident) ———
+  // Keep on environment branch for both H1 and G0–G2.
   let midLayer: MidLayerResult | null = null
   const midCluster = clusterMidLayer(
     depth,
@@ -441,20 +587,48 @@ export async function runOcclusionFill(options: {
       if (midSource !== textureSource && midSource !== midExpanded.canvas) {
         freeCanvas(midSource)
       }
-      heuristicInpaint(
-        midExpanded.canvas,
-        midExpanded.mask,
-        profile.isIOS ? 20 : 28,
-      )
 
-      let midTexture = midExpanded.canvas
+      let midWork = midExpanded.canvas
+      let midMask = midExpanded.mask
+      if (forceOneTile && Math.max(midWork.width, midWork.height) > 512) {
+        const shrink = 512 / Math.max(midWork.width, midWork.height)
+        const nw = Math.max(1, Math.round(midWork.width * shrink))
+        const nh = Math.max(1, Math.round(midWork.height * shrink))
+        const shrunk = document.createElement('canvas')
+        shrunk.width = nw
+        shrunk.height = nh
+        const sctx = shrunk.getContext('2d')
+        if (sctx) {
+          sctx.imageSmoothingEnabled = true
+          sctx.imageSmoothingQuality = 'high'
+          sctx.drawImage(midWork, 0, 0, nw, nh)
+          midMask = resizeMaskNearest(
+            midMask,
+            midWork.width,
+            midWork.height,
+            nw,
+            nh,
+          )
+          if (midWork !== textureSource) freeCanvas(midWork)
+          midWork = shrunk
+        }
+      }
+
+      heuristicInpaint(midWork, midMask, profile.isIOS ? 20 : 28)
+
+      let midTexture = midWork
       if (generative) {
         try {
           const midResult = await inpaintCanvas(
-            midExpanded.canvas,
-            midExpanded.mask,
+            midWork,
+            midMask,
             profile,
-            pickInpaintTier(profile),
+            personPath
+              ? pickStrongestInpaintTier(profile, {
+                  forceOneTile: true,
+                  personPath: true,
+                })
+              : pickInpaintTier(profile),
             {
               signal,
               onProgress: (p) => {
@@ -469,14 +643,14 @@ export async function runOcclusionFill(options: {
             },
           )
           midTexture = midResult.canvas
-          featherInpaintSeams(midTexture, midExpanded.mask, 2)
+          featherInpaintSeams(midTexture, midMask, 2)
         } catch (err) {
           if (err instanceof DOMException && err.name === 'AbortError') throw err
           console.warn('Mid-layer LaMa failed; using heuristic mid.', err)
-          featherInpaintSeams(midTexture, midExpanded.mask, 2)
+          featherInpaintSeams(midTexture, midMask, 2)
         }
       } else {
-        featherInpaintSeams(midTexture, midExpanded.mask, 2)
+        featherInpaintSeams(midTexture, midMask, 2)
       }
 
       const midDepthFilled = midCluster.midDepth
@@ -488,7 +662,6 @@ export async function runOcclusionFill(options: {
         0.28,
       )
 
-      // Mid mesh drops FG body so orbit reveals BG through mid holes.
       const midDrop = resizeMaskNearest(
         masks.foreground,
         masks.width,
@@ -531,8 +704,12 @@ export async function runOcclusionFill(options: {
     stage: 'layers',
     progress: 94,
     label: midLayer
-      ? 'Building three-layer scene…'
-      : 'Building layered scene…',
+      ? personPath
+        ? 'Building H1 person layers…'
+        : 'Building three-layer scene…'
+      : personPath
+        ? 'Building H1 person scene…'
+        : 'Building layered scene…',
   })
   await yieldToBrowser(profile.isIOS ? 32 : 0)
 
@@ -586,7 +763,7 @@ export async function runOcclusionFill(options: {
     maskPreview.width = 1
     maskPreview.height = 1
   } else {
-    maskPreview = maskPreviewCanvas(bgTexture, expanded.mask, ew, eh)
+    maskPreview = maskPreviewCanvas(bgTexture, workMask, ew, eh)
   }
 
   const backgroundWorldScale =
@@ -595,9 +772,13 @@ export async function runOcclusionFill(options: {
   onProgress?.({
     stage: 'done',
     progress: 100,
-    label: midLayer
-      ? 'Ready — fuller fill + mid-layer'
-      : 'Ready — fuller occlusion fill',
+    label: personPath
+      ? midLayer
+        ? 'Ready — H1 person fill + mid-layer'
+        : 'Ready — H1 person occlusion fill'
+      : midLayer
+        ? 'Ready — fuller fill + mid-layer'
+        : 'Ready — fuller occlusion fill',
   })
 
   return {
@@ -606,7 +787,7 @@ export async function runOcclusionFill(options: {
     backgroundDepth: expandedDepth.depth,
     depthWidth: expandedDepth.width,
     depthHeight: expandedDepth.height,
-    fillMask: expanded.mask,
+    fillMask: workMask,
     fillMaskWidth: ew,
     fillMaskHeight: eh,
     foregroundDrop,
@@ -624,5 +805,9 @@ export async function runOcclusionFill(options: {
     matteApproxMb,
     midLayer,
     higherQuality,
+    personPath,
+    personGate,
+    oneTile: Boolean(oneTile || forceOneTile),
+    fillPath: personPath ? 'h1-person' : 'g0-g2',
   }
 }

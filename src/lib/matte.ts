@@ -1,6 +1,7 @@
 /**
- * G0 soft subject matte — U²-Net-p (~4.4 MB) via onnxruntime-web.
- * Always-on; dispose session before LaMa to keep iPhone peak RAM capped.
+ * Soft subject matte via onnxruntime-web.
+ * G0 default: U²-Net-p (~4.4 MB).
+ * H1 person path: BiRefNet Lite 512 fp16 (~94 MB), sequential after depth dispose.
  */
 
 import type { DeviceProfile } from './device'
@@ -19,6 +20,8 @@ function yieldToBrowser(ms = 0): Promise<void> {
   })
 }
 
+export type MatteKind = 'u2netp' | 'birefnet-lite'
+
 export interface MatteProgress {
   stage: 'download' | 'load' | 'infer' | 'done'
   progress: number
@@ -34,16 +37,41 @@ export interface MatteResult {
   label: string
   approxMb: number
   device: string
+  kind: MatteKind
 }
 
 const HF = 'https://huggingface.co'
-const MODEL = {
-  id: 'edgetools/u2netp',
-  file: 'u2netp.onnx',
-  label: 'U²-Net-p',
-  approxMb: 4.4,
+
+const MODELS: Record<
+  MatteKind,
+  {
+    id: string
+    file: string
+    label: string
+    approxMb: number
+    size: number
+    /** logits need sigmoid; U²-Net uses min-max */
+    logits: boolean
+  }
+> = {
+  u2netp: {
+    id: 'edgetools/u2netp',
+    file: 'u2netp.onnx',
+    label: 'U²-Net-p',
+    approxMb: 4.4,
+    size: 320,
+    logits: false,
+  },
+  'birefnet-lite': {
+    id: 'studioludens/birefnet-lite-512',
+    file: 'onnx/model_fp16.onnx',
+    label: 'BiRefNet Lite',
+    approxMb: 94,
+    size: 512,
+    logits: true,
+  },
 }
-const SIZE = 320
+
 const MEAN = [0.485, 0.456, 0.406]
 const STD = [0.229, 0.224, 0.225]
 
@@ -55,6 +83,7 @@ let ortPromise: Promise<OrtModule> | null = null
 let cached:
   | {
       key: string
+      kind: MatteKind
       session: InferenceSession
       device: string
     }
@@ -75,8 +104,9 @@ async function getOrt(): Promise<OrtModule> {
   return ortPromise
 }
 
-function modelUrl(): string {
-  return `${HF}/${MODEL.id}/resolve/main/${MODEL.file}`
+function modelUrl(kind: MatteKind): string {
+  const m = MODELS[kind]
+  return `${HF}/${m.id}/resolve/main/${m.file}`
 }
 
 function disposeTensor(t: OrtTensor | null | undefined): void {
@@ -90,16 +120,18 @@ function disposeTensor(t: OrtTensor | null | undefined): void {
 }
 
 async function fetchModelBytes(
+  kind: MatteKind,
   signal: AbortSignal | undefined,
   onProgress?: (p: MatteProgress) => void,
 ): Promise<ArrayBuffer> {
+  const m = MODELS[kind]
   onProgress?.({
     stage: 'download',
     progress: 2,
-    label: `Downloading ${MODEL.label} (~${MODEL.approxMb} MB, first visit)…`,
+    label: `Downloading ${m.label} (~${m.approxMb} MB, first visit)…`,
   })
 
-  const res = await fetch(modelUrl(), { signal })
+  const res = await fetch(modelUrl(kind), { signal })
   if (!res.ok) {
     throw new Error(`Failed to download matte model (${res.status}).`)
   }
@@ -110,7 +142,7 @@ async function fetchModelBytes(
     onProgress?.({
       stage: 'download',
       progress: 90,
-      label: `Downloaded ${MODEL.label}`,
+      label: `Downloaded ${m.label}`,
     })
     return buf
   }
@@ -128,7 +160,7 @@ async function fetchModelBytes(
       onProgress?.({
         stage: 'download',
         progress: Math.max(3, pct),
-        label: `Downloading ${MODEL.label}… ${Math.round((received / total) * 100)}%`,
+        label: `Downloading ${m.label}… ${Math.round((received / total) * 100)}%`,
       })
     }
   }
@@ -143,12 +175,29 @@ async function fetchModelBytes(
   return out.buffer
 }
 
+/**
+ * BiRefNet Lite (~94 MB) after depth dispose. Prefer WebGPU desktop;
+ * iOS/Safari use WASM. Caller should catch OOM → U²-Net-p.
+ */
+export function canUseBiRefNet(profile: DeviceProfile): boolean {
+  // Person-preferred: allow on every device class; unload spine keeps peak capped.
+  // Very low reported RAM (<2 GB) → skip heavier matte.
+  const nav = navigator as Navigator & { deviceMemory?: number }
+  if (typeof nav.deviceMemory === 'number' && nav.deviceMemory > 0 && nav.deviceMemory < 2) {
+    return false
+  }
+  void profile
+  return true
+}
+
 async function loadSession(
+  kind: MatteKind,
   profile: DeviceProfile,
   signal: AbortSignal | undefined,
   onProgress?: (p: MatteProgress) => void,
 ): Promise<{ session: InferenceSession; device: string }> {
-  const key = `${MODEL.id}/${MODEL.file}`
+  const m = MODELS[kind]
+  const key = `${m.id}/${m.file}`
   if (cached?.key === key) {
     return { session: cached.session, device: cached.device }
   }
@@ -162,23 +211,29 @@ async function loadSession(
     cached = null
   }
 
-  let bytes: ArrayBuffer | null = await fetchModelBytes(signal, onProgress)
+  let bytes: ArrayBuffer | null = await fetchModelBytes(kind, signal, onProgress)
   if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
 
   onProgress?.({
     stage: 'load',
     progress: 92,
-    label: 'Loading matte model into memory…',
+    label: `Loading ${m.label} into memory…`,
   })
   await yieldToBrowser(profile.isIOS ? 32 : 0)
 
   const ort = await getOrt()
-  // Matte is tiny — prefer WASM on iOS/Safari for steadier RAM; WebGPU elsewhere.
+  // Tiny U²-Net: WASM on iOS. BiRefNet: WebGPU when available (non-iOS), else WASM.
   const preferWebGpu =
-    !profile.isIOS &&
-    !profile.forceWasmInpaint &&
-    profile.hasWebGPU &&
-    !profile.webgpuSoftware
+    kind === 'birefnet-lite'
+      ? !profile.isIOS &&
+        !profile.forceWasmInpaint &&
+        profile.hasWebGPU &&
+        !profile.webgpuSoftware
+      : !profile.isIOS &&
+        !profile.forceWasmInpaint &&
+        profile.hasWebGPU &&
+        !profile.webgpuSoftware
+
   const providers = preferWebGpu ? ['webgpu', 'wasm'] : ['wasm']
 
   let session: InferenceSession
@@ -201,30 +256,31 @@ async function loadSession(
   }
   bytes = null
 
-  cached = { key, session, device }
+  cached = { key, kind, session, device }
   await yieldToBrowser(profile.isIOS ? 48 : 0)
   return { session, device }
 }
 
-/** Squash to 320², ImageNet-normalize into reusable NCHW buffer. */
-function canvasToU2NetInput(
+/** Squash to model size, ImageNet-normalize into NCHW. */
+function canvasToMatteInput(
   source: HTMLCanvasElement,
+  size: number,
   out?: Float32Array,
 ): Float32Array {
   const scratch = document.createElement('canvas')
-  scratch.width = SIZE
-  scratch.height = SIZE
+  scratch.width = size
+  scratch.height = size
   const ctx = scratch.getContext('2d', { willReadFrequently: true })
   if (!ctx) throw new Error('2D canvas unavailable for matte.')
-  // rembg / edgetools contract: squash without preserving aspect.
-  ctx.drawImage(source, 0, 0, SIZE, SIZE)
-  const img = ctx.getImageData(0, 0, SIZE, SIZE)
+  // Contract: squash without preserving aspect (matches rembg / BiRefNet ports).
+  ctx.drawImage(source, 0, 0, size, size)
+  const img = ctx.getImageData(0, 0, size, size)
   const data = img.data
   const tensor =
-    out && out.length >= 3 * SIZE * SIZE
+    out && out.length >= 3 * size * size
       ? out
-      : new Float32Array(3 * SIZE * SIZE)
-  const plane = SIZE * SIZE
+      : new Float32Array(3 * size * size)
+  const plane = size * size
   for (let i = 0; i < plane; i++) {
     const p = i * 4
     const r = data[p] / 255
@@ -255,7 +311,23 @@ function minMaxNormalize(src: Float32Array): Float32Array {
   return out
 }
 
-/** Bilinear upsample 320² saliency → target W×H. */
+function sigmoidInPlace(src: Float32Array): Float32Array {
+  const out = new Float32Array(src.length)
+  for (let i = 0; i < src.length; i++) {
+    const v = src[i]
+    // Stable sigmoid
+    if (v >= 0) {
+      const z = Math.exp(-v)
+      out[i] = 1 / (1 + z)
+    } else {
+      const z = Math.exp(v)
+      out[i] = z / (1 + z)
+    }
+  }
+  return out
+}
+
+/** Bilinear upsample model saliency → target W×H. */
 function upsampleAlpha(
   src: Float32Array,
   srcW: number,
@@ -299,9 +371,14 @@ export async function estimateSubjectMatte(
   options?: {
     signal?: AbortSignal
     onProgress?: (p: MatteProgress) => void
+    /** Default u2netp; H1 person path uses birefnet-lite */
+    kind?: MatteKind
   },
 ): Promise<MatteResult> {
+  const kind = options?.kind ?? 'u2netp'
+  const m = MODELS[kind]
   const { session, device } = await loadSession(
+    kind,
     profile,
     options?.signal,
     options?.onProgress,
@@ -313,14 +390,18 @@ export async function estimateSubjectMatte(
   options?.onProgress?.({
     stage: 'infer',
     progress: 94,
-    label: 'Estimating soft subject matte…',
+    label:
+      kind === 'birefnet-lite'
+        ? 'Estimating person matte (BiRefNet Lite)…'
+        : 'Estimating soft subject matte…',
   })
   await yieldToBrowser(profile.isIOS ? 24 : 0)
 
   const ort = await getOrt()
-  const inputData = canvasToU2NetInput(source)
-  const inputName = session.inputNames[0] ?? 'input.1'
-  const inputFeed = new ort.Tensor('float32', inputData, [1, 3, SIZE, SIZE])
+  const size = m.size
+  const inputData = canvasToMatteInput(source, size)
+  const inputName = session.inputNames[0] ?? 'input'
+  const inputFeed = new ort.Tensor('float32', inputData, [1, 3, size, size])
 
   let result: Awaited<ReturnType<InferenceSession['run']>>
   try {
@@ -332,11 +413,25 @@ export async function estimateSubjectMatte(
   const outName = session.outputNames[0]
   const tensor = result[outName]
   if (!tensor) throw new Error('Matte model returned no output.')
+  const dims = (tensor as OrtTensor & { dims?: number[] }).dims
   const raw = Float32Array.from(tensor.data as Float32Array)
   disposeTensor(tensor)
 
-  const normalized = minMaxNormalize(raw)
-  const alpha = upsampleAlpha(normalized, SIZE, SIZE, outWidth, outHeight)
+  let srcW = size
+  let srcH = size
+  if (dims && dims.length >= 2) {
+    srcH = dims[dims.length - 2] ?? size
+    srcW = dims[dims.length - 1] ?? size
+  } else if (raw.length !== size * size) {
+    const side = Math.round(Math.sqrt(raw.length))
+    if (side * side === raw.length) {
+      srcW = side
+      srcH = side
+    }
+  }
+
+  const normalized = m.logits ? sigmoidInPlace(raw) : minMaxNormalize(raw)
+  const alpha = upsampleAlpha(normalized, srcW, srcH, outWidth, outHeight)
 
   options?.onProgress?.({
     stage: 'done',
@@ -348,19 +443,20 @@ export async function estimateSubjectMatte(
     alpha,
     width: outWidth,
     height: outHeight,
-    modelId: `${MODEL.id}/${MODEL.file}`,
-    label: MODEL.label,
-    approxMb: MODEL.approxMb,
+    modelId: `${m.id}/${m.file}`,
+    label: m.label,
+    approxMb: m.approxMb,
     device,
+    kind,
   }
 }
 
-export function matteModelLabel(): string {
-  return MODEL.label
+export function matteModelLabel(kind: MatteKind = 'u2netp'): string {
+  return MODELS[kind].label
 }
 
-export function matteModelApproxMb(): number {
-  return MODEL.approxMb
+export function matteModelApproxMb(kind: MatteKind = 'u2netp'): number {
+  return MODELS[kind].approxMb
 }
 
 /** Release cached matte session (call before loading LaMa). */
