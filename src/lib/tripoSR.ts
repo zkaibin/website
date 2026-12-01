@@ -21,7 +21,7 @@ import {
 } from './matte'
 import { marchingCubes } from './marchingCubes'
 import { prepareTripoInput } from './tripoPreprocess'
-import { yieldToBrowser } from './inpaint'
+import { settleMemory, yieldToBrowser } from './inpaint'
 
 const HF = 'https://huggingface.co'
 const MODEL_ID = 'cgb/triposr-onnx-webgpu'
@@ -149,29 +149,59 @@ function preferWebGpu(profile: DeviceProfile): boolean {
 }
 
 /**
- * Mesh reconstruction is heavy (~485 MB + density grid). Allow on
- * non-iOS devices; iPhone Safari is very likely to jetsam.
+ * Same TripoSR ONNX as desktop (~485 MB encoder). Peak RAM is dominated by
+ * loading the encoder — slowing densify does not shrink that peak.
+ *
+ * - Desktop / Android: allowed (mobile uses a constrained slow path).
+ * - iPhone Safari: blocked by default (tab jetsam ~1–1.5 GB). Prefer the
+ *   Mac Mini local API (`localGlb.ts`) for the same model. Experimental
+ *   in-tab attempts are opt-in via `allowIosExperimental`.
  */
-export function canRunTripoSR(profile: DeviceProfile): boolean {
-  if (profile.isIOS) return false
+export function canRunTripoSR(
+  profile: DeviceProfile,
+  options?: { allowIosExperimental?: boolean },
+): boolean {
+  if (profile.isIOS) return Boolean(options?.allowIosExperimental)
   const nav = navigator as Navigator & { deviceMemory?: number }
-  if (typeof nav.deviceMemory === 'number' && nav.deviceMemory > 0 && nav.deviceMemory < 4) {
+  // Android Chrome sometimes reports 2; still allow constrained path.
+  if (
+    typeof nav.deviceMemory === 'number' &&
+    nav.deviceMemory > 0 &&
+    nav.deviceMemory < 2
+  ) {
     return false
   }
   return true
 }
 
+/** True when we use the memory-tight / slower densify path. */
+export function tripoConstrainedPath(profile: DeviceProfile): boolean {
+  return profile.isIOS || profile.isMobile || profile.preferFallback
+}
+
 export function tripoResolutionFor(profile: DeviceProfile, higherQuality: boolean): number {
-  // Keep defaults modest — densify is O(res³) and intentionally tiled/slow.
-  if (higherQuality && !profile.preferFallback) return 128
-  if (profile.preferFallback || profile.isMobile) return 80
+  // Densify is O(res³). Constrained devices stay low so WASM stays alive longer;
+  // the encoder weight peak is unchanged.
+  if (profile.isIOS) return higherQuality ? 56 : 48
+  if (profile.isMobile || profile.preferFallback) {
+    return higherQuality ? 72 : 56
+  }
+  if (higherQuality) return 128
   return 96
 }
 
 export function tripoBatchSizeFor(profile: DeviceProfile): number {
-  // Smaller batches → more yields → UI stays responsive on WASM.
-  if (profile.preferFallback || profile.isMobile) return 1024
+  // Tiny batches → more yields → UI stays responsive; slightly lower peak temps.
+  if (profile.isIOS) return 256
+  if (profile.preferFallback || profile.isMobile) return 512
   return 2048
+}
+
+export function tripoIosExperimentalHint(): string {
+  return (
+    'iPhone Safari often kills the tab while loading the ~485 MB TripoSR encoder ' +
+    '(not because densify is slow). Prefer Local server 3D on a Mac Mini for the same model.'
+  )
 }
 
 /**
@@ -303,6 +333,20 @@ async function createTriplaneSession(
 
   const ort = await getOrt()
   const useGpu = preferWebGpu(profile)
+  const constrained = tripoConstrainedPath(profile)
+  try {
+    // Lower peak on Safari / Android WebView between download and session create.
+    ort.env.wasm.numThreads = 1
+    if (constrained) {
+      // Prefer proxy worker so the tab can paint during multi-minute densify.
+      ort.env.wasm.proxy = true
+    }
+  } catch {
+    /* ignore */
+  }
+
+  await settleMemory(profile, constrained ? 120 : 0)
+
   const options: Record<string, unknown> = {
     executionProviders: useGpu ? ['webgpu', 'wasm'] : ['wasm'],
     // int8 weight-only MatMulNBits graph
@@ -333,7 +377,7 @@ async function createTriplaneSession(
       throw err
     }
   }
-  await yieldToBrowser(profile.isMobile ? 48 : 8)
+  await settleMemory(profile, constrained ? 160 : 8)
   return { session, device }
 }
 
@@ -423,27 +467,38 @@ export async function generateTripoMesh(
     /** Prefer BiRefNet for people when available */
     matteKind?: MatteKind
     higherQuality?: boolean
+    /**
+     * Opt-in iPhone Safari attempt. Same ONNX weights; often jetsams while
+     * loading the encoder. Prefer local Mac Mini API instead.
+     */
+    allowIosExperimental?: boolean
   },
 ): Promise<SolidMeshData> {
   const signal = options?.signal
   const onProgress = options?.onProgress
   const resolution = tripoResolutionFor(profile, Boolean(options?.higherQuality))
   const batchSize = tripoBatchSizeFor(profile)
+  const constrained = tripoConstrainedPath(profile)
+  const allowIos = Boolean(options?.allowIosExperimental)
 
-  if (!canRunTripoSR(profile)) {
+  if (!canRunTripoSR(profile, { allowIosExperimental: allowIos })) {
     throw new Error(
-      'Full 3D mesh needs a desktop/laptop browser with enough memory (not iPhone Safari).',
+      profile.isIOS
+        ? tripoIosExperimentalHint()
+        : 'Full 3D mesh needs more memory on this device. Try the local Mac Mini API.',
     )
   }
 
   onProgress?.({
     stage: 'matte',
     progress: 1,
-    label: 'Freeing prior models…',
+    label: constrained
+      ? 'Freeing memory for TripoSR (slow path)…'
+      : 'Freeing prior models…',
   })
   await disposeDepth()
   await disposeMatte()
-  await yieldToBrowser(16)
+  await settleMemory(profile, constrained ? 140 : 16)
 
   const matteKind = options?.matteKind ?? 'u2netp'
   onProgress?.({
@@ -527,7 +582,7 @@ export async function generateTripoMesh(
   } finally {
     disposeTensor(imageTensor)
     await releaseSession(triplaneSession)
-    await yieldToBrowser(64)
+    await settleMemory(profile, constrained ? 180 : 64)
   }
 
   const planes = splitTriplane(triplaneData)
@@ -575,9 +630,12 @@ export async function generateTripoMesh(
     onProgress?.({
       stage: 'densify',
       progress: Math.min(82, 52 + Math.round((decoded / totalPoints) * 30)),
-      label: `Densifying… ${Math.round((decoded / totalPoints) * 100)}%`,
+      label: constrained
+        ? `Densifying (slow)… ${Math.round((decoded / totalPoints) * 100)}%`
+        : `Densifying… ${Math.round((decoded / totalPoints) * 100)}%`,
     })
-    await yieldToBrowser(0)
+    if (constrained) await settleMemory(profile, profile.isIOS ? 48 : 12)
+    else await yieldToBrowser(0)
   }
 
   onProgress?.({

@@ -118,15 +118,22 @@ Footer shows matte id, fill tier, `person-gate`, `one-tile`, and `h1-person` / `
 
 Privacy: this path leaves the browser. HF Space queues / ZeroGPU limits apply. Hunyuan community license — check before commercial use.
 
-### On-device 3D model (TripoSR, desktop)
+### On-device 3D model (TripoSR)
 
-1. After depth (and optional fill), click **On-device 3D**.
-2. Subject matte → mid-grey 0.85 framing → triplane encode (~485 MB first visit) → **tiled** density decode → marching cubes → vertex colour.
-3. Orbit freely (full 360°). Toggle **Use parallax view** to compare.
-4. **Download GLB** exports the on-device mesh (vertex colours) for Quick Look / Blender / AR.
-5. Cancel anytime keeps the parallax / fill view.
+Same ONNX weights everywhere (`cgb/triposr-onnx-webgpu`, ~485 MB):
 
-**Not on iPhone Safari** (model + densify peak exceeds the ~1.1 GB jetsam budget). Prefer desktop Chrome/Edge with WebGPU. Unseen sides are **generative**, not measured.
+1. After depth (and optional fill), click **On-device 3D** (desktop / Android).
+2. Subject matte → mid-grey 0.85 framing → triplane encode → **tiled** density decode → marching cubes → vertex colour.
+3. Orbit freely (full 360°). **Download GLB** exports the mesh.
+4. Mobile (non-iPhone) uses a **slower constrained path** (lower resolution, tiny batches) — same model, not a lighter substitute.
+
+**iPhone Safari:** loading the ~485 MB encoder usually exceeds the ~1.1–1.5 GB tab jetsam limit. **Slowing densify does not help** — peak RAM is the encoder. Use **Local server 3D** (Mac Mini API, same ONNX) or experimental **On-device 3D (risky)** which often reloads the tab.
+
+### Local server 3D (same model on Mac Mini)
+
+1. Run `server/` on the Mini (`PHOTO3D_HOST=0.0.0.0` for LAN).
+2. On the phone, open Photo3D, set **Local API URL** in the footer to `http://<mini-lan-ip>:8787`.
+3. Tap **Local server 3D** — photo stays on your LAN; mesh uses the same TripoSR ONNX as desktop.
 
 ### Local GLB API (Mac Mini / LAN)
 
