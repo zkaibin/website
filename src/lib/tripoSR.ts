@@ -67,10 +67,12 @@ async function getOrt(): Promise<OrtModule> {
     ortPromise = (async () => {
       const ort = await import('onnxruntime-web/webgpu')
       try {
-        // Keep the UI thread free during multi-minute triplane encode /
-        // densify on WASM (otherwise Chrome shows "Page Unresponsive").
+        // Single-thread WASM. Do NOT enable wasm.proxy here: matte/inpaint may
+        // already have initialized ORT without a proxy worker. Flipping
+        // proxy=true afterward throws "worker not ready" and On-device 3D
+        // silently falls back to the same parallax view as Fill.
         ort.env.wasm.numThreads = 1
-        ort.env.wasm.proxy = true
+        ort.env.wasm.proxy = false
       } catch {
         /* ignore */
       }
@@ -78,6 +80,17 @@ async function getOrt(): Promise<OrtModule> {
     })()
   }
   return ortPromise
+}
+
+function mapOrtError(err: unknown): Error {
+  const raw = err instanceof Error ? err.message : String(err)
+  if (/worker not ready/i.test(raw)) {
+    return new Error(
+      'ONNX Runtime was already started without a proxy worker (matte/depth). Refresh the page and try On-device 3D again — or use Local server 3D / Cloud GLB for a full 360° mesh.',
+    )
+  }
+  if (err instanceof Error) return err
+  return new Error(raw || 'TripoSR failed.')
 }
 
 function disposeTensor(t: OrtTensor | null | undefined): void {
@@ -335,12 +348,9 @@ async function createTriplaneSession(
   const useGpu = preferWebGpu(profile)
   const constrained = tripoConstrainedPath(profile)
   try {
-    // Lower peak on Safari / Android WebView between download and session create.
     ort.env.wasm.numThreads = 1
-    if (constrained) {
-      // Prefer proxy worker so the tab can paint during multi-minute densify.
-      ort.env.wasm.proxy = true
-    }
+    // Keep proxy off — see getOrt() comment (matte may have inited first).
+    ort.env.wasm.proxy = false
   } catch {
     /* ignore */
   }
@@ -367,14 +377,18 @@ async function createTriplaneSession(
   } catch (err) {
     if (useGpu) {
       console.warn('WebGPU TripoSR failed, retrying WASM…', err)
-      session = await ort.InferenceSession.create(onnxBuf, {
-        executionProviders: ['wasm'],
-        extra: { session: { disable_quant_qdq: '1' } },
-        externalData: [{ path: TRIPLANE_DATA, data: dataBuf }],
-      })
-      device = 'wasm'
+      try {
+        session = await ort.InferenceSession.create(onnxBuf, {
+          executionProviders: ['wasm'],
+          extra: { session: { disable_quant_qdq: '1' } },
+          externalData: [{ path: TRIPLANE_DATA, data: dataBuf }],
+        })
+        device = 'wasm'
+      } catch (err2) {
+        throw mapOrtError(err2)
+      }
     } else {
-      throw err
+      throw mapOrtError(err)
     }
   }
   await settleMemory(profile, constrained ? 160 : 8)
@@ -496,6 +510,8 @@ export async function generateTripoMesh(
       ? 'Freeing memory for TripoSR (slow path)…'
       : 'Freeing prior models…',
   })
+  // Pin wasm.proxy=false before matte touches ORT (shared env singleton).
+  await getOrt()
   await disposeDepth()
   await disposeMatte()
   await settleMemory(profile, constrained ? 140 : 16)
@@ -558,8 +574,7 @@ export async function generateTripoMesh(
     progress: 86,
     label: 'Encoding triplane features (may take a few minutes)…',
   })
-  // Paint the overlay before the long encode; with wasm.proxy the run
-  // still yields to the worker event loop between ORT internal steps.
+  // Paint the overlay before the long encode (main-thread WASM may hitch).
   await yieldToBrowser(48)
   await yieldToBrowser(48)
 
@@ -579,6 +594,8 @@ export async function generateTripoMesh(
     const out = result[outName]!
     triplaneData = Float32Array.from(out.data as Float32Array)
     disposeTensor(out)
+  } catch (err) {
+    throw mapOrtError(err)
   } finally {
     disposeTensor(imageTensor)
     await releaseSession(triplaneSession)

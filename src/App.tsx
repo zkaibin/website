@@ -513,10 +513,14 @@ export default function App() {
       }
       console.error(err)
       setPhase('explore')
-      setFillToast(
+      const detail =
         err instanceof Error
           ? err.message
-          : '3D mesh failed — parallax view kept.',
+          : '3D mesh failed — parallax / fill view kept (not a 360° model).'
+      setFillToast(
+        /parallax|Local server|Cloud GLB|refresh/i.test(detail)
+          ? detail
+          : `${detail} — still showing parallax/fill (not a full 360° model).`,
       )
     } finally {
       if (meshAbortRef.current === ac) meshAbortRef.current = null

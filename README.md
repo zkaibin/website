@@ -129,6 +129,8 @@ Same ONNX weights everywhere (`cgb/triposr-onnx-webgpu`, ~485 MB):
 
 **iPhone Safari:** loading the ~485 MB encoder usually exceeds the ~1.1–1.5 GB tab jetsam limit. **Slowing densify does not help** — peak RAM is the encoder. Use **Local server 3D** (Mac Mini API, same ONNX) or experimental **On-device 3D (risky)** which often reloads the tab.
 
+**Fill occlusions ≠ 360° mesh.** Fill invents behind/side pixels on a parallax depth mesh (limited orbit). **On-device 3D** / **Local server 3D** / **Cloud GLB** are what produce a closed mesh you can spin fully. If On-device fails, the app keeps the parallax/fill view — that is not a successful 360° result.
+
 ### Local server 3D (same model on Mac Mini)
 
 1. Run `server/` on the Mini (`PHOTO3D_HOST=0.0.0.0` for LAN).
