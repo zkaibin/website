@@ -176,17 +176,19 @@ async function fetchModelBytes(
 }
 
 /**
- * BiRefNet Lite (~94 MB) after depth dispose. Prefer WebGPU desktop;
- * iOS/Safari use WASM. Caller should catch OOM → U²-Net-p.
+ * BiRefNet Lite (~94 MB) after depth dispose. Prefer WebGPU desktop.
+ * iOS/Safari: skip — WASM heap for BiRefNet 512 fp16 + later LaMa jetsams
+ * near ~1.1 GB almost always; H1 on iPhone keeps clean-hole + U²-Net-p.
  */
 export function canUseBiRefNet(profile: DeviceProfile): boolean {
-  // Person-preferred: allow on every device class; unload spine keeps peak capped.
+  if (profile.isIOS || profile.forceWasmInpaint) {
+    return false
+  }
   // Very low reported RAM (<2 GB) → skip heavier matte.
   const nav = navigator as Navigator & { deviceMemory?: number }
   if (typeof nav.deviceMemory === 'number' && nav.deviceMemory > 0 && nav.deviceMemory < 2) {
     return false
   }
-  void profile
   return true
 }
 
@@ -224,31 +226,37 @@ async function loadSession(
   const ort = await getOrt()
   // Tiny U²-Net: WASM on iOS. BiRefNet: WebGPU when available (non-iOS), else WASM.
   const preferWebGpu =
-    kind === 'birefnet-lite'
-      ? !profile.isIOS &&
-        !profile.forceWasmInpaint &&
-        profile.hasWebGPU &&
-        !profile.webgpuSoftware
-      : !profile.isIOS &&
-        !profile.forceWasmInpaint &&
-        profile.hasWebGPU &&
-        !profile.webgpuSoftware
+    !profile.isIOS &&
+    !profile.forceWasmInpaint &&
+    profile.hasWebGPU &&
+    !profile.webgpuSoftware
 
   const providers = preferWebGpu ? ['webgpu', 'wasm'] : ['wasm']
+  const lowPeak = profile.isIOS || profile.forceWasmInpaint
+  const baseOpts: Record<string, unknown> = {
+    executionProviders: providers,
+  }
+  if (lowPeak) {
+    baseOpts.enableCpuMemArena = false
+    baseOpts.enableMemPattern = false
+  }
 
   let session: InferenceSession
   let device: string
   try {
-    session = await ort.InferenceSession.create(bytes, {
-      executionProviders: providers,
-    })
+    session = await ort.InferenceSession.create(bytes, baseOpts)
     device = preferWebGpu ? 'webgpu|wasm' : 'wasm'
   } catch (err) {
     if (preferWebGpu) {
       console.warn('WebGPU matte session failed, retrying WASM…', err)
-      session = await ort.InferenceSession.create(bytes, {
+      const wasmOpts: Record<string, unknown> = {
         executionProviders: ['wasm'],
-      })
+      }
+      if (lowPeak) {
+        wasmOpts.enableCpuMemArena = false
+        wasmOpts.enableMemPattern = false
+      }
+      session = await ort.InferenceSession.create(bytes, wasmOpts)
       device = 'wasm'
     } else {
       throw err

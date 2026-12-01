@@ -21,6 +21,12 @@ export interface DeviceProfile {
    * multi-tile on phone; still one 512² tensor at a time.
    */
   fillMaxEdgeHQ: number
+  /**
+   * Max content edge per sequential inpaint tile on this device.
+   * LaMa ONNX is fixed 512²; iOS uses smaller content windows letterboxed
+   * into 512 so large images stream as more, lighter sequential tiles.
+   */
+  inpaintTileContent: number
   inferenceLongEdge: number
   meshGrid: number
 }
@@ -155,13 +161,14 @@ export async function detectDevice(): Promise<DeviceProfile> {
       webgpuSoftware,
       preferFallback: true,
       forceWasmInpaint: true,
-      // Keep display texture modest; fill ≤ ~448 + 7% pad still fits one 512 tile.
-      // HQ opt-in raises work edge for sequential multi-tile (peak still ~1.1 GB).
-      maxTextureEdge: 1024,
-      fillMaxEdge: 448,
-      fillMaxEdgeHQ: 704,
-      inferenceLongEdge: 392,
-      meshGrid: 160,
+      // Peak under ~1.1 GB: smaller display + fill work; HQ streams sequential
+      // micro-tiles (256 content → 512 LaMa) instead of one large canvas.
+      maxTextureEdge: 768,
+      fillMaxEdge: 384,
+      fillMaxEdgeHQ: 560,
+      inpaintTileContent: 256,
+      inferenceLongEdge: 336,
+      meshGrid: 128,
     }
   }
 
@@ -177,6 +184,7 @@ export async function detectDevice(): Promise<DeviceProfile> {
       maxTextureEdge: isMobile ? 1280 : 2048,
       fillMaxEdge: isMobile ? 640 : 1024,
       fillMaxEdgeHQ: isMobile ? 896 : 1280,
+      inpaintTileContent: isMobile ? 384 : 512,
       inferenceLongEdge: 392,
       meshGrid: 160,
     }
@@ -193,6 +201,7 @@ export async function detectDevice(): Promise<DeviceProfile> {
     maxTextureEdge: 3072,
     fillMaxEdge: 1536,
     fillMaxEdgeHQ: 1792,
+    inpaintTileContent: 512,
     inferenceLongEdge: 518,
     meshGrid: 256,
   }

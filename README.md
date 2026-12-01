@@ -49,29 +49,31 @@ No custom domain. Project site URL: https://zkaibin.github.io/website/ (not `zka
 **Hybrid H1** (person preferred):
 
 1. Person gate (auto heuristic, or footer **Portrait fill** force/off)  
-2. Dispose depth → **BiRefNet Lite** matte (fallback U²-Net-p) → dispose  
+2. Dispose depth → matte (**BiRefNet Lite** on desktop; **U²-Net-p** on iPhone) → dispose  
 3. **Clean dilated hole** invent mask from matte (not noisy depth flood)  
-4. **Force one-tile** work image (pad included ≤ 512²)  
+4. Desktop: force one-tile work; **iPhone: sequential 256px content tiles** letterboxed into fixed 512² LaMa  
 5. Strongest sequential LaMa that fits (~1.1 GB peak; iPhone stays int4)  
-6. Full-res FG + soft alpha; BG invent at one-tile; G2 mid-layer kept on env branch  
+6. Full-res FG + soft alpha; iPhone skips generative mid-layer to protect peak RAM  
 
 Full virtual clean-stage (Option B) is **not** shipped. Cancel / OOM keeps the MVP single mesh.
 
-Opt-in **Higher quality fill (slower)** raises work resolution / multi-tile on the **non-person** phone path. On H1 person path, iPhone still forces one-tile.
+Opt-in **Higher quality fill (slower)** raises work resolution and streams more sequential micro-tiles on iPhone.
 
 ### iPhone / Safari memory path (~1.1 GB peak target)
 
 Safari jetsams tabs near ~1–1.5 GB. The mobile path:
 
 - Forces the **37 MB** int4/int8 LaMa and **WASM** (not WebGPU) on iOS/Safari
-- Caps display texture (~1024) and **default fill work (~448 + pad)** so LaMa runs as a **single 512 tile** (H1 always one-tile)
-- **Unload order:** depth → matte (U²-Net-p ~4.4 MB or BiRefNet Lite ~94 MB) → dispose → LaMa → dispose → build meshes
-- Reuses tile NCHW / ImageData buffers, disposes ORT tensors each tile, yields between chunks
-- Keeps background / mid depth at **depth-map** resolution (not full texture pixels)
-- Skips mipmaps + full-res mask preview on touch devices
-- Never loads depth + matte + LaMa concurrently; never BiRefNet + fp32 LaMa together
+- Caps display texture (~768) and **default fill work (~384)**; HQ up to ~560 with **sequential 256px tiles** (LaMa graph stays 512²)
+- **Skips BiRefNet Lite on iOS** (WASM heap + 94 MB + later LaMa jetsams); clean-hole H1 still runs with U²-Net-p
+- **Skips generative mid-layer on iOS**; disables ORT CPU mem arena; `forceContextLoss` on viewer unmount
+- **Unload order:** depth → matte → dispose/settle → LaMa (one content tile at a time) → dispose/settle → build meshes
+- Reuses tile NCHW / ImageData buffers, disposes ORT tensors each tile, settles between tiles
+- Keeps background depth at **depth-map** resolution (not full texture pixels)
+- Skips mipmaps + full-res mask preview; drops ImageBitmap after texture canvas is built
+- Never loads depth + matte + LaMa concurrently; never two heavy models at once
 
-Desktop quality path keeps fp32 WebGPU when available, larger pad, and (non-person) higher resolution / multi-tile.
+Desktop quality path keeps BiRefNet + fp32 WebGPU when available, larger pad, and higher resolution / multi-tile.
 
 Weights download from Hugging Face on first use and are cached by the browser. Subsequent visits reuse the cache.
 

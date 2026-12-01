@@ -49,6 +49,8 @@ export default function App() {
     higherQuality: boolean
     personPath: boolean
     oneTile: boolean
+    tileContent: number
+    tileCount: number
     fillPath: string
     personGateReason: string
   } | null>(null)
@@ -178,6 +180,8 @@ export default function App() {
         higherQuality: fill.higherQuality,
         personPath: fill.personPath,
         oneTile: fill.oneTile,
+        tileContent: fill.tileContent,
+        tileCount: fill.tileCount,
         fillPath: fill.fillPath,
         personGateReason: fill.personGate.reason,
       })
@@ -309,6 +313,11 @@ export default function App() {
         })
 
         const textureSource = bitmapToCanvas(ingested.bitmap)
+        const fileName = ingested.fileName
+        // Drop ImageBitmap ASAP — textureSource owns pixels; keeps fill peak lower.
+        disposeIngested(ingested)
+        imageRef.current = null
+
         const nextMesh: ViewerMeshData = {
           depth: depth.depth,
           depthWidth: depth.width,
@@ -326,7 +335,7 @@ export default function App() {
           model: depth.modelId,
           device: depth.device,
           dtype: depth.dtype,
-          fileName: ingested.fileName,
+          fileName,
         })
         setPhase('explore')
 
@@ -532,8 +541,8 @@ export default function App() {
               {hasLayers && useLayers
                 ? fillMeta?.personPath
                   ? fillMeta.hasMid
-                    ? 'H1 person fill: BiRefNet matte, clean hole, one-tile invent, optional mid plane — all on-device.'
-                    : 'H1 person fill: stronger matte + clean hole + one-tile invent across the silhouette. Photos never leave this browser.'
+                    ? 'H1 person fill: stronger matte, clean hole, sequential invent, optional mid plane — all on-device.'
+                    : 'H1 person fill: clean hole + sequential micro-tile invent across the silhouette. Photos never leave this browser.'
                   : fillMeta?.hasMid
                     ? 'Three-layer fill: soft matte FG, optional mid plane, and fuller body invent on the background — all on-device.'
                     : 'Fuller occlusion fill: soft subject matte + invented background across most of the silhouette. Photos never leave this browser.'
@@ -556,7 +565,13 @@ export default function App() {
                 {fillMeta.device}
                 {fillMeta.generative ? ' · LaMa (Apache-2.0)' : ''}
                 {fillMeta.personPath ? ' · person-gate' : ''}
-                {fillMeta.oneTile ? ' · one-tile' : ''}
+                {fillMeta.oneTile
+                  ? ' · one-tile'
+                  : fillMeta.tileCount > 1
+                    ? ` · seq-tiles ${fillMeta.tileContent}px×${fillMeta.tileCount}`
+                    : fillMeta.tileContent > 0
+                      ? ` · tile ${fillMeta.tileContent}px`
+                      : ''}
                 {fillMeta.hasMid ? ' · mid-layer' : ''}
                 {fillMeta.higherQuality ? ' · higher quality' : ''} ·{' '}
                 {fillMeta.fillPath} · on-device
@@ -579,7 +594,7 @@ export default function App() {
                   checked={higherQuality}
                   onChange={toggleHigherQuality}
                 />{' '}
-                Higher quality fill (slower; sequential multi-tile on phone)
+                Higher quality fill (slower; more sequential micro-tiles on phone)
               </label>
             </p>
             <p className="attribution fill-pref">
