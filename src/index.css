@@ -424,6 +424,10 @@ input {
   cursor: pointer;
   font-weight: 600;
   font-size: 0.9rem;
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   transition:
     background 0.2s ease,
     border-color 0.2s ease,

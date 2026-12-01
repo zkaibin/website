@@ -1,6 +1,7 @@
 import { useEffect, useRef, useImperativeHandle, forwardRef } from 'react'
 import * as THREE from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 import {
   buildDepthGeometry,
   buildBackgroundGeometry,
@@ -61,6 +62,16 @@ export interface SolidMeshViewData {
   triangleCount: number
 }
 
+/** Cloud / downloaded GLB (object URL). */
+export interface GlbMeshViewData {
+  objectUrl: string
+  providerLabel: string
+  providerId: string
+  byteLength: number
+  faceCount?: number
+  vertexCount?: number
+}
+
 export interface ViewerMeshData {
   depth: Float32Array
   depthWidth: number
@@ -75,6 +86,8 @@ export interface ViewerMeshData {
   fgDepthHeight?: number
   /** When set, prefer solid mesh over parallax / layers */
   solid?: SolidMeshViewData
+  /** Cloud GLB — preferred over solid when useGlb */
+  glb?: GlbMeshViewData
 }
 
 export interface DepthViewerHandle {
@@ -90,6 +103,8 @@ interface Props {
   enhancedOrbit?: boolean
   /** Prefer TripoSR solid mesh when present */
   useSolid?: boolean
+  /** Prefer cloud/local GLB when present */
+  useGlb?: boolean
   onReady?: () => void
 }
 
@@ -103,7 +118,14 @@ interface ViewerApi {
 }
 
 const DepthViewer = forwardRef<DepthViewerHandle, Props>(function DepthViewer(
-  { mesh, useLayers = true, enhancedOrbit = false, useSolid = true, onReady },
+  {
+    mesh,
+    useLayers = true,
+    enhancedOrbit = false,
+    useSolid = true,
+    useGlb = true,
+    onReady,
+  },
   ref,
 ) {
   const mountRef = useRef<HTMLDivElement>(null)
@@ -135,9 +157,15 @@ const DepthViewer = forwardRef<DepthViewerHandle, Props>(function DepthViewer(
     const scene = new THREE.Scene()
     scene.background = new THREE.Color(0x05080c)
 
-    const solid = useSolid && mesh.solid ? mesh.solid : null
+    const glb = useGlb && mesh.glb ? mesh.glb : null
+    const solid = !glb && useSolid && mesh.solid ? mesh.solid : null
+    const fullOrbit = Boolean(glb || solid)
     const camera = new THREE.PerspectiveCamera(42, width / height, 0.05, 40)
-    const defaultPos = new THREE.Vector3(0, solid ? 0.15 : 0, solid ? 2.6 : 2.35)
+    const defaultPos = new THREE.Vector3(
+      0,
+      fullOrbit ? 0.15 : 0,
+      fullOrbit ? 2.6 : 2.35,
+    )
     const defaultTarget = new THREE.Vector3(0, 0, 0)
     camera.position.copy(defaultPos)
 
@@ -156,7 +184,11 @@ const DepthViewer = forwardRef<DepthViewerHandle, Props>(function DepthViewer(
     renderer.domElement.style.display = 'block'
     renderer.domElement.setAttribute(
       'aria-label',
-      solid ? 'Photo3D solid mesh viewer' : 'Photo3D parallax viewer',
+      glb
+        ? 'Photo3D GLB viewer'
+        : solid
+          ? 'Photo3D solid mesh viewer'
+          : 'Photo3D parallax viewer',
     )
 
     const controls = new OrbitControls(camera, renderer.domElement)
@@ -164,12 +196,12 @@ const DepthViewer = forwardRef<DepthViewerHandle, Props>(function DepthViewer(
     controls.dampingFactor = 0.08
     controls.enablePan = true
     controls.screenSpacePanning = true
-    controls.rotateSpeed = solid ? 0.7 : 0.55
+    controls.rotateSpeed = fullOrbit ? 0.7 : 0.55
     controls.zoomSpeed = 0.7
     controls.panSpeed = 0.45
 
-    if (solid) {
-      // Full 360° — generative mesh has a closed surface.
+    if (fullOrbit) {
+      // Full 360° — generative / cloud mesh has a closed surface.
       controls.minDistance = 1.1
       controls.maxDistance = 5.5
       controls.minPolarAngle = 0.05
@@ -189,6 +221,19 @@ const DepthViewer = forwardRef<DepthViewerHandle, Props>(function DepthViewer(
     controls.update()
 
     const disposables: Array<{ dispose: () => void }> = []
+    let glbRoot: THREE.Object3D | null = null
+    let glbCancelled = false
+
+    const addStudioLights = () => {
+      const hemi = new THREE.HemisphereLight(0xf2f6ff, 0x1a1c22, 1.05)
+      scene.add(hemi)
+      const key = new THREE.DirectionalLight(0xffffff, 0.85)
+      key.position.set(2.2, 3.4, 2.8)
+      scene.add(key)
+      const fill = new THREE.DirectionalLight(0xc9d7ff, 0.35)
+      fill.position.set(-2.4, 1.2, -1.6)
+      scene.add(fill)
+    }
 
     // Layered fill already holds extra canvases; skip mip chains on touch /
     // iOS-class devices to keep GPU memory under Safari's jetsam threshold.
@@ -198,7 +243,30 @@ const DepthViewer = forwardRef<DepthViewerHandle, Props>(function DepthViewer(
         (navigator.maxTouchPoints > 1 && window.innerWidth < 900))
     const texOpts = saveGpuMem ? { mipmaps: false } : undefined
 
-    if (solid) {
+    if (glb) {
+      addStudioLights()
+      const loader = new GLTFLoader()
+      loader.load(
+        glb.objectUrl,
+        (gltf) => {
+          if (glbCancelled) return
+          const root = gltf.scene
+          // Center + normalize to ~1.6 units tall for orbit framing.
+          const box = new THREE.Box3().setFromObject(root)
+          const size = box.getSize(new THREE.Vector3())
+          const center = box.getCenter(new THREE.Vector3())
+          root.position.sub(center)
+          const maxDim = Math.max(size.x, size.y, size.z, 1e-6)
+          root.scale.multiplyScalar(1.6 / maxDim)
+          scene.add(root)
+          glbRoot = root
+        },
+        undefined,
+        (err) => {
+          console.error('GLB load failed', err)
+        },
+      )
+    } else if (solid) {
       const geometry = new THREE.BufferGeometry()
       geometry.setAttribute(
         'position',
@@ -219,18 +287,10 @@ const DepthViewer = forwardRef<DepthViewerHandle, Props>(function DepthViewer(
       solidMesh.rotation.x = Math.PI
       scene.add(solidMesh)
       disposables.push(geometry, material)
-
-      const hemi = new THREE.HemisphereLight(0xf2f6ff, 0x1a1c22, 1.05)
-      scene.add(hemi)
-      const key = new THREE.DirectionalLight(0xffffff, 0.85)
-      key.position.set(2.2, 3.4, 2.8)
-      scene.add(key)
-      const fill = new THREE.DirectionalLight(0xc9d7ff, 0.35)
-      fill.position.set(-2.4, 1.2, -1.6)
-      scene.add(fill)
+      addStudioLights()
     }
 
-    const layered = !solid && useLayers && mesh.layers
+    const layered = !glb && !solid && useLayers && mesh.layers
     if (layered && mesh.layers) {
       const L = mesh.layers
       const bgTex = createPhotoTexture(L.backgroundTexture, texOpts)
@@ -335,7 +395,7 @@ const DepthViewer = forwardRef<DepthViewerHandle, Props>(function DepthViewer(
       const fgMesh = new THREE.Mesh(fgGeo, fgMat)
       scene.add(fgMesh)
       disposables.push(fgTex, fgGeo, fgMat)
-    } else if (!solid) {
+    } else if (!glb && !solid) {
       const texture = createPhotoTexture(mesh.textureSource, texOpts)
       const geometry = buildDepthGeometry({
         depth: mesh.depth,
@@ -401,9 +461,20 @@ const DepthViewer = forwardRef<DepthViewerHandle, Props>(function DepthViewer(
 
     return () => {
       alive = false
+      glbCancelled = true
       cancelAnimationFrame(frame)
       ro.disconnect()
       controls.dispose()
+      if (glbRoot) {
+        scene.remove(glbRoot)
+        glbRoot.traverse((obj) => {
+          const meshObj = obj as THREE.Mesh
+          if (meshObj.geometry) meshObj.geometry.dispose()
+          const mat = meshObj.material
+          if (Array.isArray(mat)) mat.forEach((m) => m.dispose())
+          else if (mat) mat.dispose()
+        })
+      }
       for (const d of disposables) d.dispose()
       // Safari often keeps GPU memory after dispose(); force context loss
       // before fill so peak stays under ~1.1 GB with ORT WASM.
@@ -418,7 +489,7 @@ const DepthViewer = forwardRef<DepthViewerHandle, Props>(function DepthViewer(
       }
       apiRef.current = null
     }
-  }, [mesh, useLayers, enhancedOrbit, useSolid, onReady])
+  }, [mesh, useLayers, enhancedOrbit, useSolid, useGlb, onReady])
 
   return <div className="viewer-mount" ref={mountRef} />
 })

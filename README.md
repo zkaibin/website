@@ -1,6 +1,6 @@
 # Photo3D
 
-Client-only SPA: upload a photo → on-device monocular depth → textured parallax mesh → optional **occlusion fill** (G0–G2 universal, or **Hybrid H1** person path) → optional **TripoSR solid mesh** (full 360° orbit, generative unseen sides) → save a PNG from a new angle.
+Client-only SPA: upload a photo → on-device monocular depth → textured parallax mesh → optional **occlusion fill** (G0–G2 universal, or **Hybrid H1** person path) → optional **TripoSR solid mesh** (on-device) or **Cloud GLB** via Hunyuan3D-2 on Hugging Face (free Space, photo uploaded) → full 360° orbit → save a PNG / download GLB.
 
 **Live:** [https://zkaibin.github.io/website/](https://zkaibin.github.io/website/) (project site — Vite `base` is `/website/`)
 
@@ -107,9 +107,18 @@ npm run preview
 
 Footer shows matte id, fill tier, `person-gate`, `one-tile`, and `h1-person` / `g0-g2` when a fill completes.
 
-### Generate 3D model (TripoSR, desktop)
+### Cloud GLB (free Hugging Face Space)
 
-1. After depth (and optional fill), click **Generate 3D model**.
+1. After depth, click **Cloud GLB (free)**.
+2. Photo is **uploaded** to the public [`tencent/Hunyuan3D-2`](https://huggingface.co/spaces/tencent/Hunyuan3D-2) Space (Gradio queue, no API key).
+3. When done, orbit the GLB full 360°; **Download GLB** saves the file locally.
+4. Cancel anytime keeps the local parallax / fill / on-device mesh.
+
+Privacy: this path leaves the browser. HF Space queues / ZeroGPU limits apply. Hunyuan community license — check before commercial use.
+
+### On-device 3D model (TripoSR, desktop)
+
+1. After depth (and optional fill), click **On-device 3D**.
 2. Subject matte → mid-grey 0.85 framing → triplane encode (~485 MB first visit) → **tiled** density decode → marching cubes → vertex colour.
 3. Orbit freely (full 360°). Toggle **Use parallax view** to compare.
 4. Cancel anytime keeps the parallax / fill view.
