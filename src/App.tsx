@@ -20,6 +20,10 @@ import {
   tripoModelApproxMb,
   type TripoProgress,
 } from './lib/tripoSR'
+import {
+  generateCloudGlb,
+  type CloudGlbProgress,
+} from './lib/cloudGlb'
 import { evaluatePersonGate } from './lib/personGate'
 import { canUseBiRefNet } from './lib/matte'
 
@@ -29,6 +33,7 @@ type AppPhase =
   | 'explore'
   | 'filling'
   | 'meshing'
+  | 'clouding'
   | 'error'
 
 const FILL_PREF_KEY = 'photo3d-auto-fill'
@@ -39,7 +44,7 @@ export default function App() {
   const [phase, setPhase] = useState<AppPhase>('landing')
   const [profile, setProfile] = useState<DeviceProfile | null>(null)
   const [progress, setProgress] = useState<
-    DepthProgress | FillProgress | TripoProgress
+    DepthProgress | FillProgress | TripoProgress | CloudGlbProgress
   >({
     stage: 'download',
     progress: 0,
@@ -56,6 +61,15 @@ export default function App() {
     resolution: number
     vertexCount: number
     triangleCount: number
+  } | null>(null)
+  const [useGlb, setUseGlb] = useState(true)
+  const [cloudMeta, setCloudMeta] = useState<{
+    providerId: string
+    providerLabel: string
+    byteLength: number
+    faceCount?: number
+    vertexCount?: number
+    objectUrl: string
   } | null>(null)
   const [meta, setMeta] = useState<{
     model: string
@@ -117,6 +131,7 @@ export default function App() {
   const cancelRef = useRef(false)
   const fillAbortRef = useRef<AbortController | null>(null)
   const meshAbortRef = useRef<AbortController | null>(null)
+  const cloudAbortRef = useRef<AbortController | null>(null)
   const viewerRef = useRef<DepthViewerHandle>(null)
   const baseMeshRef = useRef<ViewerMeshData | null>(null)
 
@@ -136,6 +151,8 @@ export default function App() {
     fillAbortRef.current = null
     meshAbortRef.current?.abort()
     meshAbortRef.current = null
+    cloudAbortRef.current?.abort()
+    cloudAbortRef.current = null
     disposeIngested(imageRef.current)
     imageRef.current = null
     baseMeshRef.current = null
@@ -143,9 +160,14 @@ export default function App() {
     setMeta(null)
     setFillMeta(null)
     setSolidMeta(null)
+    setCloudMeta((prev) => {
+      if (prev?.objectUrl) URL.revokeObjectURL(prev.objectUrl)
+      return null
+    })
     setError(null)
     setUseLayers(true)
     setUseSolid(true)
+    setUseGlb(true)
     setShowMask(false)
     setPhase('landing')
   }, [])
@@ -385,6 +407,87 @@ export default function App() {
     }
   }, [profile, mesh, higherQuality, portraitFill])
 
+  const runCloudGlb = useCallback(async () => {
+    if (!mesh) return
+    cloudAbortRef.current?.abort()
+    const ac = new AbortController()
+    cloudAbortRef.current = ac
+    setPhase('clouding')
+    setProgress({
+      stage: 'upload',
+      progress: 1,
+      label: 'Preparing cloud GLB (Hunyuan3D-2 on Hugging Face)…',
+    })
+    setFillToast(null)
+
+    try {
+      const result = await generateCloudGlb(mesh.textureSource, {
+        signal: ac.signal,
+        higherQuality,
+        onProgress: (prog) => {
+          if (!ac.signal.aborted) setProgress(prog)
+        },
+      })
+      if (ac.signal.aborted) {
+        URL.revokeObjectURL(result.objectUrl)
+        return
+      }
+
+      setCloudMeta((prev) => {
+        if (prev?.objectUrl) URL.revokeObjectURL(prev.objectUrl)
+        return {
+          providerId: result.providerId,
+          providerLabel: result.providerLabel,
+          byteLength: result.byteLength,
+          faceCount: result.faceCount,
+          vertexCount: result.vertexCount,
+          objectUrl: result.objectUrl,
+        }
+      })
+      setMesh((prev) =>
+        prev
+          ? {
+              ...prev,
+              glb: {
+                objectUrl: result.objectUrl,
+                providerLabel: result.providerLabel,
+                providerId: result.providerId,
+                byteLength: result.byteLength,
+                faceCount: result.faceCount,
+                vertexCount: result.vertexCount,
+              },
+            }
+          : prev,
+      )
+      setUseGlb(true)
+      setPhase('explore')
+      const faces = result.faceCount
+        ? ` · ${result.faceCount.toLocaleString()} faces`
+        : ''
+      setFillToast(
+        `Cloud GLB ready — drag for full 360°${faces}. Photo was uploaded to Hugging Face.`,
+      )
+    } catch (err) {
+      if (
+        ac.signal.aborted ||
+        (err instanceof DOMException && err.name === 'AbortError')
+      ) {
+        setPhase('explore')
+        setFillToast('Cloud GLB cancelled — local view kept.')
+        return
+      }
+      console.error(err)
+      setPhase('explore')
+      setFillToast(
+        err instanceof Error
+          ? err.message
+          : 'Cloud GLB failed — local view kept.',
+      )
+    } finally {
+      if (cloudAbortRef.current === ac) cloudAbortRef.current = null
+    }
+  }, [mesh, higherQuality])
+
   const runPipeline = useCallback(
     async (file: File) => {
       if (!profile) return
@@ -502,6 +605,10 @@ export default function App() {
     meshAbortRef.current?.abort()
   }
 
+  const cancelClouding = () => {
+    cloudAbortRef.current?.abort()
+  }
+
   const cancelProcessing = () => {
     cancelRef.current = true
     resetToLanding()
@@ -545,7 +652,9 @@ export default function App() {
 
   const hasLayers = Boolean(mesh?.layers)
   const hasSolid = Boolean(mesh?.solid)
-  const showSolid = hasSolid && useSolid
+  const hasGlb = Boolean(mesh?.glb)
+  const showGlb = hasGlb && useGlb
+  const showSolid = !showGlb && hasSolid && useSolid
   const canMesh = Boolean(profile && canRunTripoSR(profile))
   const maskPreview = (
     mesh as (ViewerMeshData & { maskPreview?: HTMLCanvasElement }) | null
@@ -559,7 +668,8 @@ export default function App() {
 
       {(phase === 'processing' ||
         phase === 'filling' ||
-        phase === 'meshing') && (
+        phase === 'meshing' ||
+        phase === 'clouding') && (
         <ProcessOverlay
           label={progress.label}
           progress={progress.progress}
@@ -568,23 +678,29 @@ export default function App() {
               ? 'Filling occlusions'
               : phase === 'meshing'
                 ? 'Building 3D model'
-                : 'Building your space'
+                : phase === 'clouding'
+                  ? 'Cloud GLB conversion'
+                  : 'Building your space'
           }
           privacyNote={
-            phase === 'meshing'
-              ? 'On-device TripoSR — first run ~485 MB, then tiled densify (slow). Cancel keeps the parallax view. Photo never leaves this browser.'
-              : phase === 'filling'
-                ? higherQuality
-                  ? 'On-device only — higher quality may take several minutes. Cancel keeps the original mesh.'
-                  : 'On-device only — your photo is never uploaded.'
-                : undefined
+            phase === 'clouding'
+              ? 'Uploads your photo to the public Hunyuan3D-2 Hugging Face Space (free, no API key). Not private. Cancel keeps the local view.'
+              : phase === 'meshing'
+                ? 'On-device TripoSR — first run ~485 MB, then tiled densify (slow). Cancel keeps the parallax view. Photo never leaves this browser.'
+                : phase === 'filling'
+                  ? higherQuality
+                    ? 'On-device only — higher quality may take several minutes. Cancel keeps the original mesh.'
+                    : 'On-device only — your photo is never uploaded.'
+                  : undefined
           }
           onCancel={
             phase === 'filling'
               ? cancelFill
               : phase === 'meshing'
                 ? cancelMeshing
-                : cancelProcessing
+                : phase === 'clouding'
+                  ? cancelClouding
+                  : cancelProcessing
           }
         />
       )}
@@ -610,6 +726,7 @@ export default function App() {
             useLayers={useLayers && hasLayers}
             enhancedOrbit={useLayers && hasLayers}
             useSolid={showSolid}
+            useGlb={showGlb}
           />
 
           {showMask && maskPreview && (
@@ -622,31 +739,60 @@ export default function App() {
             <div className="explore-brand">
               <span className="explore-logo">Photo3D</span>
               <span className="explore-hint">
-                {showSolid
-                  ? 'Drag for full 360° · scroll to dolly · generative mesh stays on-device'
-                  : 'Drag to orbit · scroll to dolly · Generate 3D model for full 360°'}
+                {showGlb
+                  ? 'Drag for full 360° · cloud GLB from Hunyuan3D-2'
+                  : showSolid
+                    ? 'Drag for full 360° · scroll to dolly · generative mesh stays on-device'
+                    : 'Drag to orbit · Cloud GLB (free) or on-device 3D for full 360°'}
               </span>
             </div>
             <div className="explore-actions">
-              {canMesh && !hasSolid && (
+              {!hasGlb && (
                 <button
                   type="button"
                   className="btn primary"
-                  onClick={() => void runSolidMesh()}
+                  onClick={() => void runCloudGlb()}
                 >
-                  Generate 3D model
+                  Cloud GLB (free)
                 </button>
               )}
-              {hasSolid && (
+              {hasGlb && (
+                <button
+                  type="button"
+                  className="btn ghost"
+                  onClick={() => setUseGlb((v) => !v)}
+                >
+                  {useGlb ? 'Hide cloud GLB' : 'Use cloud GLB'}
+                </button>
+              )}
+              {hasGlb && cloudMeta && (
+                <a
+                  className="btn ghost"
+                  href={cloudMeta.objectUrl}
+                  download={`${(meta?.fileName || 'photo').replace(/\.[^.]+$/, '')}-photo3d.glb`}
+                >
+                  Download GLB
+                </a>
+              )}
+              {canMesh && !hasSolid && !showGlb && (
+                <button
+                  type="button"
+                  className="btn ghost"
+                  onClick={() => void runSolidMesh()}
+                >
+                  On-device 3D
+                </button>
+              )}
+              {hasSolid && !showGlb && (
                 <button
                   type="button"
                   className="btn ghost"
                   onClick={() => setUseSolid((v) => !v)}
                 >
-                  {useSolid ? 'Use parallax view' : 'Use 3D model'}
+                  {useSolid ? 'Use parallax view' : 'Use on-device 3D'}
                 </button>
               )}
-              {!hasLayers && !showSolid && (
+              {!hasLayers && !showSolid && !showGlb && (
                 <button
                   type="button"
                   className="btn ghost"
@@ -655,7 +801,7 @@ export default function App() {
                   Fill occlusions
                 </button>
               )}
-              {hasLayers && !showSolid && (
+              {hasLayers && !showSolid && !showGlb && (
                 <button
                   type="button"
                   className="btn ghost"
@@ -706,7 +852,9 @@ export default function App() {
 
           <footer className="explore-footer">
             <p>
-              {showSolid
+              {showGlb
+                ? 'Cloud GLB via Hunyuan3D-2 on Hugging Face — photo was uploaded to a public Space. Free, no API key; HF queues/GPU limits apply. Not measured photogrammetry.'
+                : showSolid
                 ? 'Generative solid mesh (TripoSR) from one photo — invented unseen sides, full 360° orbit, all on-device. Not measured photogrammetry.'
                 : hasLayers && useLayers
                   ? fillMeta?.personPath
@@ -716,7 +864,7 @@ export default function App() {
                     : fillMeta?.hasMid
                       ? 'Three-layer fill: soft matte FG, optional mid plane, and fuller body invent on the background — all on-device.'
                       : 'Fuller occlusion fill: soft subject matte + invented background across most of the silhouette. Photos never leave this browser.'
-                  : 'Parallax 3D from one photo. Generate 3D model for a rotatable mesh, or Fill occlusions for behind/side invent — all on-device.'}
+                  : 'Parallax 3D from one photo. Use Cloud GLB (free HF Space) or on-device 3D for a rotatable mesh — or Fill occlusions locally.'}
             </p>
             {meta && (
               <p className="attribution">
@@ -731,6 +879,19 @@ export default function App() {
                 {solidMeta.vertexCount.toLocaleString()} verts ·{' '}
                 {solidMeta.triangleCount.toLocaleString()} tris · matte{' '}
                 {solidMeta.matteLabel} · TripoSR (MIT) via ONNX Runtime Web
+              </p>
+            )}
+            {cloudMeta && (
+              <p className="attribution">
+                Cloud GLB: {cloudMeta.providerLabel} ·{' '}
+                {(cloudMeta.byteLength / (1024 * 1024)).toFixed(1)} MB
+                {cloudMeta.vertexCount
+                  ? ` · ${cloudMeta.vertexCount.toLocaleString()} verts`
+                  : ''}
+                {cloudMeta.faceCount
+                  ? ` · ${cloudMeta.faceCount.toLocaleString()} faces`
+                  : ''}{' '}
+                · photo uploaded to HF Space · Hunyuan community license
               </p>
             )}
             {fillMeta && (
