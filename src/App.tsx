@@ -24,6 +24,8 @@ import {
   generateCloudGlb,
   type CloudGlbProgress,
 } from './lib/cloudGlb'
+import { solidMeshToGlbBlob } from './lib/glbExport'
+import { downloadBlob } from './lib/capture'
 import { evaluatePersonGate } from './lib/personGate'
 import { canUseBiRefNet } from './lib/matte'
 
@@ -97,6 +99,7 @@ export default function App() {
   } | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
+  const [exportingGlb, setExportingGlb] = useState(false)
   const [useLayers, setUseLayers] = useState(true)
   const [showMask, setShowMask] = useState(false)
   const [fillToast, setFillToast] = useState<string | null>(null)
@@ -144,6 +147,71 @@ export default function App() {
     const t = window.setTimeout(() => setFillToast(null), 4200)
     return () => window.clearTimeout(t)
   }, [fillToast])
+
+  /** Dev-only: `?demoSolid=1` injects a tiny solid so Download GLB can be exercised. */
+  useEffect(() => {
+    if (!import.meta.env.DEV) return
+    if (!new URLSearchParams(window.location.search).has('demoSolid')) return
+
+    const positions = new Float32Array([
+      0, 0.55, 0, -0.5, -0.35, 0.5, 0.5, -0.35, 0.5, 0, -0.35, -0.55,
+    ])
+    const colors = new Float32Array([
+      0.95, 0.45, 0.35, 0.35, 0.7, 0.95, 0.45, 0.9, 0.4, 0.9, 0.85, 0.35,
+    ])
+    const indices = new Uint32Array([0, 1, 2, 0, 2, 3, 0, 3, 1, 1, 3, 2])
+    const c = document.createElement('canvas')
+    c.width = 64
+    c.height = 64
+    const ctx = c.getContext('2d')
+    if (ctx) {
+      ctx.fillStyle = '#1a2230'
+      ctx.fillRect(0, 0, 64, 64)
+    }
+    const depth = new Float32Array(8 * 8).fill(0.5)
+    const id = window.setTimeout(() => {
+      setMesh({
+        depth,
+        depthWidth: 8,
+        depthHeight: 8,
+        textureSource: c,
+        meshGrid: 32,
+        solid: {
+          positions,
+          colors,
+          indices,
+          resolution: 8,
+          modelLabel: 'Demo solid (dev)',
+          modelId: 'demo/solid',
+          approxMb: 0,
+          device: 'cpu',
+          matteLabel: 'none',
+          vertexCount: 4,
+          triangleCount: 4,
+        },
+      })
+      setSolidMeta({
+        modelId: 'demo/solid',
+        modelLabel: 'Demo solid (dev)',
+        approxMb: 0,
+        device: 'cpu',
+        matteLabel: 'none',
+        resolution: 8,
+        vertexCount: 4,
+        triangleCount: 4,
+      })
+      setMeta({
+        model: 'demo',
+        device: 'cpu',
+        dtype: 'fp32',
+        fileName: 'demo-solid.png',
+      })
+      setUseSolid(true)
+      setPhase('explore')
+      setFillToast('Dev fixture solid loaded — try Download GLB.')
+    }, 0)
+    return () => window.clearTimeout(id)
+  }, [])
 
   const resetToLanding = useCallback(() => {
     cancelRef.current = true
@@ -597,6 +665,26 @@ export default function App() {
     }
   }
 
+  const glbFileName = () =>
+    `${(meta?.fileName || 'photo').replace(/\.[^.]+$/, '')}-photo3d.glb`
+
+  const onDownloadSolidGlb = async () => {
+    if (!mesh?.solid || exportingGlb) return
+    setExportingGlb(true)
+    try {
+      const blob = await solidMeshToGlbBlob(mesh.solid)
+      await downloadBlob(blob, glbFileName())
+      setFillToast('GLB downloaded from on-device mesh.')
+    } catch (err) {
+      console.error(err)
+      setFillToast(
+        err instanceof Error ? err.message : 'GLB export failed.',
+      )
+    } finally {
+      setExportingGlb(false)
+    }
+  }
+
   const cancelFill = () => {
     fillAbortRef.current?.abort()
   }
@@ -769,10 +857,20 @@ export default function App() {
                 <a
                   className="btn ghost"
                   href={cloudMeta.objectUrl}
-                  download={`${(meta?.fileName || 'photo').replace(/\.[^.]+$/, '')}-photo3d.glb`}
+                  download={glbFileName()}
                 >
                   Download GLB
                 </a>
+              )}
+              {hasSolid && !hasGlb && (
+                <button
+                  type="button"
+                  className="btn ghost"
+                  onClick={() => void onDownloadSolidGlb()}
+                  disabled={exportingGlb}
+                >
+                  {exportingGlb ? 'Exporting GLB…' : 'Download GLB'}
+                </button>
               )}
               {canMesh && !hasSolid && !showGlb && (
                 <button
@@ -855,7 +953,7 @@ export default function App() {
               {showGlb
                 ? 'Cloud GLB via Hunyuan3D-2 on Hugging Face — photo was uploaded to a public Space. Free, no API key; HF queues/GPU limits apply. Not measured photogrammetry.'
                 : showSolid
-                ? 'Generative solid mesh (TripoSR) from one photo — invented unseen sides, full 360° orbit, all on-device. Not measured photogrammetry.'
+                ? 'Generative solid mesh (TripoSR) from one photo — invented unseen sides, full 360° orbit, all on-device. Download GLB for Quick Look / Blender. Not measured photogrammetry.'
                 : hasLayers && useLayers
                   ? fillMeta?.personPath
                     ? fillMeta.hasMid
