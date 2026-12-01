@@ -5,8 +5,21 @@ import {
   buildDepthGeometry,
   buildBackgroundGeometry,
   createPhotoTexture,
+  createAlphaTexture,
 } from '../lib/geometry'
 import { downloadCanvasPng } from '../lib/capture'
+
+export interface MidLayerMeshData {
+  texture: HTMLCanvasElement
+  depth: Float32Array
+  depthWidth: number
+  depthHeight: number
+  drop: Float32Array
+  dropWidth: number
+  dropHeight: number
+  worldScale: number
+  coverage: number
+}
 
 export interface LayeredMeshData {
   backgroundTexture: HTMLCanvasElement
@@ -18,11 +31,19 @@ export interface LayeredMeshData {
   dropWidth: number
   dropHeight: number
   backgroundWorldScale: number
+  /** Soft subject alpha for FG compositing (hair/fur) */
+  softAlpha?: Float32Array
+  softAlphaWidth?: number
+  softAlphaHeight?: number
+  /** G2 mid layer when present */
+  mid?: MidLayerMeshData
   modelLabel: string
   modelId: string
   approxMb: number
   device: string
   generative: boolean
+  matteLabel?: string
+  matteId?: string
 }
 
 export interface ViewerMeshData {
@@ -31,7 +52,7 @@ export interface ViewerMeshData {
   depthHeight: number
   textureSource: HTMLCanvasElement
   meshGrid: number
-  /** When set and useLayers, render FG+BG instead of single mesh */
+  /** When set and useLayers, render FG+BG (+ mid) instead of single mesh */
   layers?: LayeredMeshData
   /** Original depth dims for FG (when layers use expanded BG depth) */
   fgDepth?: Float32Array
@@ -160,10 +181,41 @@ const DepthViewer = forwardRef<DepthViewerHandle, Props>(function DepthViewer(
       const bgMat = new THREE.MeshBasicMaterial({
         map: bgTex,
         side: THREE.DoubleSide,
+        depthWrite: true,
       })
       const bgMesh = new THREE.Mesh(bgGeo, bgMat)
+      // Farther than mid / FG
+      bgMesh.position.z = -0.04
       scene.add(bgMesh)
       disposables.push(bgTex, bgGeo, bgMat)
+
+      if (L.mid && L.mid.coverage > 0) {
+        const M = L.mid
+        const midTex = createPhotoTexture(M.texture, texOpts)
+        const midGeo = buildDepthGeometry({
+          depth: M.depth,
+          depthWidth: M.depthWidth,
+          depthHeight: M.depthHeight,
+          grid: Math.min(mesh.meshGrid + 16, saveGpuMem ? 176 : 288),
+          depthScale: 0.5,
+          worldWidth: 2.6 * M.worldScale,
+          tearSteep: true,
+          tearThreshold: 0.5,
+          dropMask: M.drop,
+          dropMaskWidth: M.dropWidth,
+          dropMaskHeight: M.dropHeight,
+          dropSampleCorners: true,
+          zBias: -0.05,
+        })
+        const midMat = new THREE.MeshBasicMaterial({
+          map: midTex,
+          side: THREE.DoubleSide,
+          depthWrite: true,
+        })
+        const midMesh = new THREE.Mesh(midGeo, midMat)
+        scene.add(midMesh)
+        disposables.push(midTex, midGeo, midMat)
+      }
 
       const fgDepth = mesh.fgDepth ?? mesh.depth
       const fgDw = mesh.fgDepthWidth ?? mesh.depthWidth
@@ -176,21 +228,45 @@ const DepthViewer = forwardRef<DepthViewerHandle, Props>(function DepthViewer(
         grid: mesh.meshGrid,
         depthScale: 0.62,
         worldWidth: 2.6,
-        // Rely on silhouette dropMask for clean holes; high tear threshold
-        // avoids sawtooth from noisy internal depth jumps (windows / panels).
+        // Soft silhouette drop + high tear threshold (avoid body punch-through).
         tearSteep: true,
         tearThreshold: 0.55,
         dropMask: L.foregroundDrop,
         dropMaskWidth: L.dropWidth,
         dropMaskHeight: L.dropHeight,
-        // Prefer corner-aware drop so coarse grids don't leave jagged stubs.
         dropSampleCorners: true,
       })
-      const fgMat = new THREE.MeshBasicMaterial({
-        map: fgTex,
-        side: THREE.DoubleSide,
-        depthWrite: true,
-      })
+
+      const useSoftAlpha =
+        L.softAlpha &&
+        L.softAlphaWidth &&
+        L.softAlphaHeight &&
+        L.softAlpha.length === L.softAlphaWidth * L.softAlphaHeight
+
+      let fgMat: THREE.MeshBasicMaterial
+      if (useSoftAlpha && L.softAlpha && L.softAlphaWidth && L.softAlphaHeight) {
+        const alphaTex = createAlphaTexture(
+          L.softAlpha,
+          L.softAlphaWidth,
+          L.softAlphaHeight,
+        )
+        fgMat = new THREE.MeshBasicMaterial({
+          map: fgTex,
+          alphaMap: alphaTex,
+          transparent: true,
+          // Soft fringe without full sort pain; hole band still from dropMask.
+          alphaTest: 0.08,
+          side: THREE.DoubleSide,
+          depthWrite: true,
+        })
+        disposables.push(alphaTex)
+      } else {
+        fgMat = new THREE.MeshBasicMaterial({
+          map: fgTex,
+          side: THREE.DoubleSide,
+          depthWrite: true,
+        })
+      }
       const fgMesh = new THREE.Mesh(fgGeo, fgMat)
       scene.add(fgMesh)
       disposables.push(fgTex, fgGeo, fgMat)

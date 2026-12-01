@@ -18,6 +18,7 @@ import type { FillProgress } from './lib/fillPipeline'
 type AppPhase = 'landing' | 'processing' | 'explore' | 'filling' | 'error'
 
 const FILL_PREF_KEY = 'photo3d-auto-fill'
+const HQ_FILL_PREF_KEY = 'photo3d-hq-fill'
 
 export default function App() {
   const [phase, setPhase] = useState<AppPhase>('landing')
@@ -40,6 +41,11 @@ export default function App() {
     approxMb: number
     device: string
     generative: boolean
+    matteId: string
+    matteLabel: string
+    matteApproxMb: number
+    hasMid: boolean
+    higherQuality: boolean
   } | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
@@ -49,6 +55,13 @@ export default function App() {
   const [autoFill, setAutoFill] = useState(() => {
     try {
       return localStorage.getItem(FILL_PREF_KEY) === '1'
+    } catch {
+      return false
+    }
+  })
+  const [higherQuality, setHigherQuality] = useState(() => {
+    try {
+      return localStorage.getItem(HQ_FILL_PREF_KEY) === '1'
     } catch {
       return false
     }
@@ -107,14 +120,31 @@ export default function App() {
           dropWidth: base.depthWidth,
           dropHeight: base.depthHeight,
           backgroundWorldScale: fill.backgroundWorldScale,
+          softAlpha: fill.softAlpha,
+          softAlphaWidth: base.depthWidth,
+          softAlphaHeight: base.depthHeight,
+          mid: fill.midLayer
+            ? {
+                texture: fill.midLayer.texture,
+                depth: fill.midLayer.depth,
+                depthWidth: fill.midLayer.depthWidth,
+                depthHeight: fill.midLayer.depthHeight,
+                drop: fill.midLayer.drop,
+                dropWidth: fill.midLayer.dropWidth,
+                dropHeight: fill.midLayer.dropHeight,
+                worldScale: fill.midLayer.worldScale,
+                coverage: fill.midLayer.coverage,
+              }
+            : undefined,
           modelLabel: fill.modelLabel,
           modelId: fill.modelId,
           approxMb: fill.approxMb,
           device: fill.device,
           generative: fill.generative,
+          matteLabel: fill.matteLabel,
+          matteId: fill.matteId,
         },
       }
-      // Attach mask preview on texture for debug toggle via layers flag in UI
       ;(next as ViewerMeshData & { maskPreview?: HTMLCanvasElement }).maskPreview =
         fill.maskPreview
       setMesh(next)
@@ -124,6 +154,11 @@ export default function App() {
         approxMb: fill.approxMb,
         device: fill.device,
         generative: fill.generative,
+        matteId: fill.matteId,
+        matteLabel: fill.matteLabel,
+        matteApproxMb: fill.matteApproxMb,
+        hasMid: Boolean(fill.midLayer),
+        higherQuality: fill.higherQuality,
       })
       setUseLayers(true)
     },
@@ -145,7 +180,9 @@ export default function App() {
       setProgress({
         stage: 'edges',
         progress: 2,
-        label: 'Fill stays on-device — detecting layers…',
+        label: higherQuality
+          ? 'Higher-quality fill (on-device, may take several minutes)…'
+          : 'Fill stays on-device — detecting layers…',
       })
       setFillToast(null)
 
@@ -157,6 +194,7 @@ export default function App() {
           depthWidth: source.fgDepthWidth ?? source.depthWidth,
           depthHeight: source.fgDepthHeight ?? source.depthHeight,
           profile,
+          higherQuality,
           signal: ac.signal,
           onProgress: (p) => {
             if (!ac.signal.aborted) setProgress(p)
@@ -165,9 +203,10 @@ export default function App() {
         if (ac.signal.aborted) return
         applyFillResult(source, fill)
         setPhase('explore')
+        const midNote = fill.midLayer ? ' Mid-layer enabled.' : ''
         setFillToast(
           fill.generative
-            ? 'Occlusion fill ready — drag farther to see side content.'
+            ? `Fuller occlusion fill ready — orbit to reveal behind/side content.${midNote}`
             : 'Soft fill ready (heuristic). Local model unavailable.',
         )
       } catch (err) {
@@ -187,7 +226,7 @@ export default function App() {
         if (fillAbortRef.current === ac) fillAbortRef.current = null
       }
     },
-    [profile, mesh, applyFillResult],
+    [profile, mesh, applyFillResult, higherQuality],
   )
 
   const runPipeline = useCallback(
@@ -267,7 +306,6 @@ export default function App() {
         setPhase('explore')
 
         if (autoFill) {
-          // Fire fill after explore paints
           void runFill(nextMesh)
         }
       } catch (err) {
@@ -316,6 +354,18 @@ export default function App() {
     })
   }
 
+  const toggleHigherQuality = () => {
+    setHigherQuality((v) => {
+      const next = !v
+      try {
+        localStorage.setItem(HQ_FILL_PREF_KEY, next ? '1' : '0')
+      } catch {
+        /* ignore */
+      }
+      return next
+    })
+  }
+
   const hasLayers = Boolean(mesh?.layers)
   const maskPreview = (
     mesh as (ViewerMeshData & { maskPreview?: HTMLCanvasElement }) | null
@@ -336,7 +386,9 @@ export default function App() {
           }
           privacyNote={
             phase === 'filling'
-              ? 'On-device only — your photo is never uploaded.'
+              ? higherQuality
+                ? 'On-device only — higher quality may take several minutes. Cancel keeps the original mesh.'
+                : 'On-device only — your photo is never uploaded.'
               : undefined
           }
           onCancel={phase === 'filling' ? cancelFill : cancelProcessing}
@@ -375,8 +427,8 @@ export default function App() {
             <div className="explore-brand">
               <span className="explore-logo">Photo3D</span>
               <span className="explore-hint">
-                Drag to orbit · scroll to dolly · fill invents side/behind content
-                on-device
+                Drag to orbit · scroll to dolly · fuller fill invents behind the
+                subject on-device
               </span>
             </div>
             <div className="explore-actions">
@@ -441,8 +493,10 @@ export default function App() {
           <footer className="explore-footer">
             <p>
               {hasLayers && useLayers
-                ? 'Layered fill: foreground mesh tears at depth edges; background + side pad are inpainted on-device. Photos never leave this browser.'
-                : 'Parallax 3D from one photo — not a full scene rebuild. Use Fill occlusions to invent behind/side content on-device.'}
+                ? fillMeta?.hasMid
+                  ? 'Three-layer fill: soft matte FG, optional mid plane, and fuller body invent on the background — all on-device.'
+                  : 'Fuller occlusion fill: soft subject matte + invented background across most of the silhouette. Photos never leave this browser.'
+                : 'Parallax 3D from one photo — not a full scene rebuild. Use Fill occlusions for fuller behind/side invent on-device.'}
             </p>
             {meta && (
               <p className="attribution">
@@ -452,10 +506,16 @@ export default function App() {
             )}
             {fillMeta && (
               <p className="attribution">
-                Fill: {fillMeta.modelLabel}
+                Matte: {fillMeta.matteLabel}
+                {fillMeta.matteApproxMb > 0
+                  ? ` (~${fillMeta.matteApproxMb} MB)`
+                  : ''}{' '}
+                · Fill: {fillMeta.modelLabel}
                 {fillMeta.approxMb > 0 ? ` (~${fillMeta.approxMb} MB)` : ''} ·{' '}
                 {fillMeta.device}
-                {fillMeta.generative ? ' · LaMa (Apache-2.0)' : ''} · on-device
+                {fillMeta.generative ? ' · LaMa (Apache-2.0)' : ''}
+                {fillMeta.hasMid ? ' · mid-layer' : ''}
+                {fillMeta.higherQuality ? ' · higher quality' : ''} · on-device
               </p>
             )}
             <p className="attribution fill-pref">
@@ -466,6 +526,16 @@ export default function App() {
                   onChange={toggleAutoFill}
                 />{' '}
                 Auto-fill after depth (remembers preference)
+              </label>
+            </p>
+            <p className="attribution fill-pref">
+              <label>
+                <input
+                  type="checkbox"
+                  checked={higherQuality}
+                  onChange={toggleHigherQuality}
+                />{' '}
+                Higher quality fill (slower; sequential multi-tile on phone)
               </label>
             </p>
           </footer>

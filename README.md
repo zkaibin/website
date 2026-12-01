@@ -1,10 +1,10 @@
 # Photo3D
 
-Client-only SPA: upload a photo → on-device monocular depth → textured parallax mesh → optional **occlusion / side fill** (layered mesh + LaMa inpaint) → orbit → save a PNG from a new angle.
+Client-only SPA: upload a photo → on-device monocular depth → textured parallax mesh → optional **fuller occlusion fill** (soft matte + subject-body invent + mid-layer + LaMa) → orbit → save a PNG from a new angle.
 
 **Live:** [https://zkaibin.github.io/website/](https://zkaibin.github.io/website/) (project site — Vite `base` is `/website/`)
 
-**Privacy:** inference never leaves the browser. Photos are not uploaded for processing (depth or fill).
+**Privacy:** inference never leaves the browser. Photos are not uploaded for processing (depth, matte, or fill).
 
 ## Deploy (GitHub Pages)
 
@@ -19,7 +19,7 @@ No custom domain. Project site URL: https://zkaibin.github.io/website/ (not `zka
 - Vite + React + TypeScript
 - Three.js (OrbitControls + layered depth mesh)
 - Transformers.js + ONNX Runtime Web (WebGPU when available, WASM fallback)
-- LaMa ONNX for client-side occlusion / side inpaint
+- U²-Net-p ONNX for soft subject matte; LaMa ONNX for on-device occlusion / side inpaint
 
 ## Depth models
 
@@ -30,30 +30,40 @@ No custom domain. Project site URL: https://zkaibin.github.io/website/ (not `zka
 
 ## Occlusion fill models (on-device)
 
-| Tier | Model | Approx. download | When used |
+| Stage | Model | Approx. download | When used |
 |---|---|---|---|
-| **Quality (default)** | LaMa big-lama WebGPU fp32 (`toolsmonk/lama-webgpu` → `lama_webgpu.onnx`) | ~209 MB | Desktop / higher-memory |
-| **Fallback** | LaMa int4/int8 rank≤4 (`othytenk/lama-int4-int8` → `lama_int4_int8_r4.onnx`) | ~37 MB | Mobile, **iPhone/iPad Safari**, low memory, or if fp32 fails |
+| **G0 Matte (always)** | U²-Net-p (`edgetools/u2netp` → `u2netp.onnx`) | ~4.4 MB | Every fill — soft subject alpha (hair/fur-friendly) |
+| **G1/G2 Inpaint quality** | LaMa big-lama WebGPU fp32 (`toolsmonk/lama-webgpu` → `lama_webgpu.onnx`) | ~209 MB | Desktop / higher-memory |
+| **G1/G2 Inpaint fallback** | LaMa int4/int8 rank≤4 (`othytenk/lama-int4-int8` → `lama_int4_int8_r4.onnx`) | ~37 MB | Mobile, **iPhone/iPad Safari**, low memory, or if fp32 fails |
 
-Fill pipeline: depth-edge tear → dilated occlusion mask → **side pad** → heuristic seed → LaMa tiles (512²) → foreground + background layered meshes. Cancel keeps the MVP single mesh.
+### Fuller occlusion pipeline (G0 → G1 → G2)
 
-### iPhone / Safari memory path
+1. **G0** — Dispose depth weights → run U²-Net-p soft matte → dispose matte  
+2. **G1** — Fuller **subject-body** invent (not ring-only) + side pad → heuristic seed → LaMa tiles (512²)  
+3. **G2** — Optional mid-layer (furniture / second plane) when depth clusters cleanly; reuse LaMa, then dispose  
+4. Soft-alpha FG mesh + silhouette drop over invented BG (+ mid)  
 
-Safari jetsams tabs near ~1–1.5 GB. Fill used to reset around ~90% progress when peak RAM spiked (depth weights + multiple full-res canvases + LaMa activations). The mobile path now:
+Cancel / OOM keeps the MVP single mesh.
 
-- Forces the **37 MB** int4/int8 model and **WASM** (not WebGPU) on iOS/Safari
-- Caps display texture (~1024) and **fill work canvas (~448 + ~7% pad)** so LaMa often runs as a **single 512 tile**
-- Disposes the depth pipeline **before** loading LaMa
+Opt-in **Higher quality fill (slower)** raises the work resolution and allows **sequential multi-tile** on phone (still one 512² tensor at a time; multi-minute WASM fills are OK).
+
+### iPhone / Safari memory path (~1.1 GB peak target)
+
+Safari jetsams tabs near ~1–1.5 GB. The mobile path:
+
+- Forces the **37 MB** int4/int8 LaMa and **WASM** (not WebGPU) on iOS/Safari
+- Caps display texture (~1024) and **default fill work (~448 + ~7% pad)** so LaMa often runs as a **single 512 tile**
+- **Unload order:** depth → matte (~4.4 MB) → LaMa → dispose → build meshes
 - Reuses tile NCHW / ImageData buffers, disposes ORT tensors each tile, yields between chunks
-- Keeps background depth at **depth-map** resolution (not full texture pixels)
+- Keeps background / mid depth at **depth-map** resolution (not full texture pixels)
 - Skips mipmaps + full-res mask preview on touch devices
-- **Silhouette tear (quality):** FG mesh drops a smooth subject outline band only — not every internal depth edge (windows / panel noise). Mesh grid ~160, depth long-edge ~392, thicker heuristic seed + seam feather. Still disposes depth before LaMa.
+- HQ opt-in: work edge ~640–704 with sequential tiles; progress shows `tile i/N`
 
-Desktop quality path is unchanged (fp32 WebGPU when available, larger pad / resolution).
+Desktop quality path keeps fp32 WebGPU when available, larger pad (~24%), and higher resolution.
 
 Weights download from Hugging Face on first use and are cached by the browser. Subsequent visits reuse the cache.
 
-Attribution: [Depth Anything V2](https://github.com/DepthAnything/Depth-Anything-V2) (Apache-2.0); [LaMa](https://github.com/advimman/lama) (Apache-2.0); ONNX ports by onnx-community / toolsmonk / othytenk / Carve.
+Attribution: [Depth Anything V2](https://github.com/DepthAnything/Depth-Anything-V2) (Apache-2.0); [U²-Net](https://github.com/xuebinqin/U-2-Net) (Apache-2.0); [LaMa](https://github.com/advimman/lama) (Apache-2.0); ONNX ports by onnx-community / edgetools / toolsmonk / othytenk.
 
 ## Run locally
 
@@ -71,10 +81,18 @@ npm run build
 npm run preview
 ```
 
+### How to try fuller fill
+
+1. Upload a photo (regression set: car, hair portrait, fur pet).
+2. Click **Fill occlusions** (or enable auto-fill in the footer).
+3. Wait for matte → invent → optional mid-layer (cancel anytime → original mesh).
+4. Orbit to reveal invented content across the subject body; toggle **Use original mesh** to compare.
+5. Optional: enable **Higher quality fill (slower)** before filling for sequential multi-tile on phone.
+
 ### Notes
 
-- First depth run downloads ~50–103 MB; first **Fill occlusions** downloads ~37–209 MB more. Progress + cancel are shown in the UI.
-- Slow fill is expected (quality-first). WebGPU is much faster than WASM.
+- First depth run downloads ~50–103 MB; first fill downloads ~4.4 MB matte + ~37–209 MB LaMa. Progress + cancel are shown in the UI.
+- Slow fill is expected (quality-first). Multi-minute phone fills are OK when HQ / multi-tile is on.
 - Chrome / Edge / Firefox desktop recommended; tablets/phones (especially **iPhone Safari**) use the lighter fill path automatically.
 - This is **parallax / layered depth-mesh** from a single photo — not multi-view reconstruction. Large orbits still invent content (artifacts possible).
 

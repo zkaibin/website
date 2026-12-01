@@ -1,22 +1,38 @@
 /**
  * Depth discontinuity masks, dilation, and canvas expansion for layered fill.
- * Silhouette-first: tear/drop follows subject outline, not every depth noise edge.
+ * G0+: matte-aware silhouette + fuller body invent; G2 mid-layer clustering.
  */
 
 export interface OcclusionMasks {
   /** 0..1, high at depth jumps (raw gradient strength) */
   edge: Float32Array
-  /** 1 = fill / invent (dilated solid FG + pads), 0 = keep */
+  /** 1 = fill / invent (subject body + pads), 0 = keep */
   fill: Float32Array
-  /** 1 = solid foreground subject (near depth body) */
+  /** 1 = solid foreground subject (matte or near depth body) */
   foreground: Float32Array
   /**
-   * Thin band around the FG silhouette only — use for FG mesh drop / tear.
+   * Soft band around the FG silhouette — use for FG mesh drop / tear.
    * Excludes internal depth edges (windows, body panel noise).
    */
   silhouette: Float32Array
+  /** Soft alpha 0..1 for FG compositing (matte when available) */
+  softAlpha: Float32Array
   width: number
   height: number
+}
+
+/** G2: mid-layer mask (furniture / second plane between FG and far BG). */
+export interface MidLayerMasks {
+  /** 1 = mid-plane pixels (not FG, not far BG) */
+  mid: Float32Array
+  /** Fill invent on mid plate where FG occludes mid */
+  midFill: Float32Array
+  /** Softened mid depth (FG holes pulled from neighbors) */
+  midDepth: Float32Array
+  width: number
+  height: number
+  /** Fraction of non-FG pixels classified as mid — low → skip mid mesh */
+  midCoverage: number
 }
 
 export interface ExpandResult {
@@ -259,29 +275,201 @@ export function buildOcclusionMasks(
     1,
   )
 
-  // Fill invents a *thick ring* behind/beside the silhouette + (later) side pads.
-  // Do NOT mask the whole solid subject — that forced LaMa to reinvent the entire
-  // car face at ~450px and produced the smeared blocky wall in the user report.
-  const fillOuter = dilateBinary(foregroundSolid, width, height, dilateRadius)
-  const keepCore = Math.max(
-    2,
-    Math.round(Math.min(width, height) * 0.02),
-  )
-  const fillInner = erodeBinary(foregroundSolid, width, height, keepCore)
-  const fill = new Float32Array(n)
-  for (let i = 0; i < n; i++) {
-    // Ring only — never promote internal depth edges (windows / panel noise)
-    // into the inpaint mask; those caused dark vertical seams on the car.
-    fill[i] = fillOuter[i] > 0.5 && fillInner[i] < 0.5 ? 1 : 0
-  }
+  // G1 fuller invent: mask most of the subject body (not ring-only).
+  // Light outer dilate gives LaMa context around the silhouette; side pads
+  // are added later in expandForSideFill.
+  const fill = dilateBinary(foregroundSolid, width, height, dilateRadius)
+  const softAlpha = new Float32Array(n)
+  for (let i = 0; i < n; i++) softAlpha[i] = foregroundSolid[i]
 
   return {
     edge: edgeClean,
     fill,
     foreground: foregroundSolid,
     silhouette: silhouetteSmooth,
+    softAlpha,
     width,
     height,
+  }
+}
+
+/**
+ * G0+G1: build occlusion masks from a soft subject matte, with depth as a
+ * secondary near/far hint (avoids inventing into obvious near panels wrongly).
+ */
+export function buildMatteOcclusionMasks(
+  depth: Float32Array,
+  width: number,
+  height: number,
+  matte: Float32Array,
+  options?: {
+    dilateRadius?: number
+    /** Soft alpha above this counts as FG body */
+    fgThreshold?: number
+    /** Soft band width for mesh drop (fraction of short side) */
+    silhouetteFrac?: number
+  },
+): OcclusionMasks {
+  const dilateRadius =
+    options?.dilateRadius ??
+    Math.max(8, Math.round(Math.min(width, height) * 0.045))
+  const fgThreshold = options?.fgThreshold ?? 0.42
+  const silhouetteFrac = options?.silhouetteFrac ?? 0.016
+  const n = width * height
+
+  // Depth-only edge map (secondary tear hint / mid clustering helper).
+  const depthMasks = buildOcclusionMasks(depth, width, height, {
+    dilateRadius: Math.max(4, Math.round(dilateRadius * 0.45)),
+    smoothRadius: 1,
+  })
+
+  const softAlpha = new Float32Array(n)
+  for (let i = 0; i < n; i++) {
+    softAlpha[i] = Math.min(1, Math.max(0, matte[i]))
+  }
+
+  const foreground = new Float32Array(n)
+  for (let i = 0; i < n; i++) {
+    foreground[i] = softAlpha[i] >= fgThreshold ? 1 : 0
+  }
+  // Morph-close so hair/fur speckles don't punch holes in the invent body.
+  const closeR = Math.max(2, Math.round(Math.min(width, height) * 0.014))
+  const foregroundSolid = erodeBinary(
+    dilateBinary(foreground, width, height, closeR),
+    width,
+    height,
+    Math.max(1, closeR - 1),
+  )
+
+  // Soft silhouette band from matte gradient + morph ring.
+  const silOuter = Math.max(
+    2,
+    Math.round(Math.min(width, height) * silhouetteFrac),
+  )
+  const silInner = Math.max(1, Math.round(silOuter * 0.55))
+  const outer = dilateBinary(foregroundSolid, width, height, silOuter)
+  const inner = erodeBinary(foregroundSolid, width, height, silInner)
+  const silhouette = new Float32Array(n)
+  for (let i = 0; i < n; i++) {
+    const ring = outer[i] > 0.5 && inner[i] < 0.5 ? 1 : 0
+    // Also mark soft matte fringe (hair/fur) as drop-worthy.
+    const fringe =
+      softAlpha[i] > 0.12 && softAlpha[i] < fgThreshold + 0.18 ? 1 : 0
+    silhouette[i] = ring > 0.5 || fringe > 0.5 ? 1 : 0
+  }
+  const silhouetteSmooth = erodeBinary(
+    dilateBinary(silhouette, width, height, 1),
+    width,
+    height,
+    1,
+  )
+
+  // Fuller body invent: dilated matte subject (most of silhouette).
+  const fill = dilateBinary(foregroundSolid, width, height, dilateRadius)
+
+  return {
+    edge: depthMasks.edge,
+    fill,
+    foreground: foregroundSolid,
+    silhouette: silhouetteSmooth,
+    softAlpha,
+    width,
+    height,
+  }
+}
+
+/**
+ * G2: cluster non-FG depth into mid vs far BG. Returns null-ish coverage
+ * when there is no meaningful mid plane (caller skips mid mesh).
+ */
+export function clusterMidLayer(
+  depth: Float32Array,
+  width: number,
+  height: number,
+  foreground: Float32Array,
+  options?: {
+    /** Minimum mid coverage of non-FG pixels to keep a mid layer */
+    minCoverage?: number
+  },
+): MidLayerMasks {
+  const minCoverage = options?.minCoverage ?? 0.08
+  const n = width * height
+  const smoothed = smoothDepth(depth, width, height, 1)
+
+  const bgSamples: number[] = []
+  for (let i = 0; i < n; i++) {
+    if (foreground[i] < 0.5) bgSamples.push(smoothed[i])
+  }
+  bgSamples.sort((a, b) => a - b)
+  const mid: Float32Array = new Float32Array(n)
+  if (bgSamples.length < 16) {
+    return {
+      mid,
+      midFill: new Float32Array(n),
+      midDepth: new Float32Array(smoothed),
+      width,
+      height,
+      midCoverage: 0,
+    }
+  }
+
+  // Mid = closer half of non-FG; far BG = farther half.
+  const midCut = bgSamples[Math.floor(bgSamples.length * 0.55)] ?? 0.45
+  const farCut = bgSamples[Math.floor(bgSamples.length * 0.28)] ?? 0.25
+  for (let i = 0; i < n; i++) {
+    if (foreground[i] > 0.5) continue
+    if (smoothed[i] >= midCut && smoothed[i] > farCut + 0.04) {
+      mid[i] = 1
+    }
+  }
+
+  const nonFg = Math.max(1, bgSamples.length)
+
+  // Morph-open tiny speckles; close small gaps in furniture silhouettes.
+  const openR = Math.max(1, Math.round(Math.min(width, height) * 0.008))
+  const midClean = dilateBinary(
+    erodeBinary(mid, width, height, openR),
+    width,
+    height,
+    openR + 1,
+  )
+  let cleaned = 0
+  for (let i = 0; i < n; i++) {
+    mid[i] = midClean[i]
+    if (mid[i] > 0.5) cleaned++
+  }
+  const coverage = cleaned / nonFg
+
+  // Mid plate invents where FG covers (and a light dilate around FG).
+  const fgDilate = dilateBinary(
+    foreground,
+    width,
+    height,
+    Math.max(4, Math.round(Math.min(width, height) * 0.03)),
+  )
+  const midFill = new Float32Array(n)
+  for (let i = 0; i < n; i++) {
+    midFill[i] = fgDilate[i] > 0.5 ? 1 : 0
+  }
+
+  // Mid depth: keep mid pixels; fill FG holes toward mid/far neighbors.
+  const midDepth = inpaintDepthBackground(smoothed, width, height, midFill)
+  // Bias mid plate slightly closer than far BG.
+  for (let i = 0; i < n; i++) {
+    if (mid[i] > 0.5) {
+      midDepth[i] = Math.max(midDepth[i], smoothed[i])
+    } else if (foreground[i] < 0.5) {
+      midDepth[i] = Math.min(midDepth[i], farCut + 0.08)
+    }
+  }
+
+  return {
+    mid,
+    midFill,
+    midDepth,
+    width,
+    height,
+    midCoverage: coverage < minCoverage ? 0 : coverage,
   }
 }
 

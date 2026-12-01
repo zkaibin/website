@@ -16,6 +16,11 @@ export interface DeviceProfile {
   maxTextureEdge: number
   /** Longest edge for the fill working canvas (before side pad) */
   fillMaxEdge: number
+  /**
+   * Opt-in “Higher quality (slower)” fill work edge — may need sequential
+   * multi-tile on phone; still one 512² tensor at a time.
+   */
+  fillMaxEdgeHQ: number
   inferenceLongEdge: number
   meshGrid: number
 }
@@ -151,10 +156,10 @@ export async function detectDevice(): Promise<DeviceProfile> {
       preferFallback: true,
       forceWasmInpaint: true,
       // Keep display texture modest; fill ≤ ~448 + 7% pad still fits one 512 tile.
-      // Slightly higher mesh + depth long-edge reduces silhouette sawteeth without
-      // undoing the jetsam fix (depth weights still disposed before LaMa).
+      // HQ opt-in raises work edge for sequential multi-tile (peak still ~1.1 GB).
       maxTextureEdge: 1024,
       fillMaxEdge: 448,
+      fillMaxEdgeHQ: 704,
       inferenceLongEdge: 392,
       meshGrid: 160,
     }
@@ -171,6 +176,7 @@ export async function detectDevice(): Promise<DeviceProfile> {
       forceWasmInpaint,
       maxTextureEdge: isMobile ? 1280 : 2048,
       fillMaxEdge: isMobile ? 640 : 1024,
+      fillMaxEdgeHQ: isMobile ? 896 : 1280,
       inferenceLongEdge: 392,
       meshGrid: 160,
     }
@@ -186,6 +192,7 @@ export async function detectDevice(): Promise<DeviceProfile> {
     forceWasmInpaint: false,
     maxTextureEdge: 3072,
     fillMaxEdge: 1536,
+    fillMaxEdgeHQ: 1792,
     inferenceLongEdge: 518,
     meshGrid: 256,
   }
