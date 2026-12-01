@@ -179,3 +179,40 @@ export function createPhotoTexture(
   texture.needsUpdate = true
   return texture
 }
+
+/**
+ * Soft alpha map from a float matte (0..1) for FG hair/fur compositing.
+ * Returns a small canvas-backed texture (no mipmaps).
+ */
+export function createAlphaTexture(
+  alpha: Float32Array,
+  width: number,
+  height: number,
+): THREE.CanvasTexture {
+  const c = document.createElement('canvas')
+  c.width = width
+  c.height = height
+  const ctx = c.getContext('2d')
+  if (!ctx) {
+    const empty = new THREE.CanvasTexture(c)
+    empty.generateMipmaps = false
+    return empty
+  }
+  const img = ctx.createImageData(width, height)
+  for (let i = 0; i < width * height; i++) {
+    const a = Math.max(0, Math.min(255, Math.round(alpha[i] * 255)))
+    const p = i * 4
+    img.data[p] = a
+    img.data[p + 1] = a
+    img.data[p + 2] = a
+    img.data[p + 3] = 255
+  }
+  ctx.putImageData(img, 0, 0)
+  const texture = new THREE.CanvasTexture(c)
+  texture.colorSpace = THREE.NoColorSpace
+  texture.generateMipmaps = false
+  texture.minFilter = THREE.LinearFilter
+  texture.magFilter = THREE.LinearFilter
+  texture.needsUpdate = true
+  return texture
+}
