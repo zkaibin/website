@@ -14,8 +14,22 @@ import {
 } from './lib/ingest'
 import type { DepthProgress } from './lib/depth'
 import type { FillProgress } from './lib/fillPipeline'
+import {
+  canRunTripoSR,
+  generateTripoMesh,
+  tripoModelApproxMb,
+  type TripoProgress,
+} from './lib/tripoSR'
+import { evaluatePersonGate } from './lib/personGate'
+import { canUseBiRefNet } from './lib/matte'
 
-type AppPhase = 'landing' | 'processing' | 'explore' | 'filling' | 'error'
+type AppPhase =
+  | 'landing'
+  | 'processing'
+  | 'explore'
+  | 'filling'
+  | 'meshing'
+  | 'error'
 
 const FILL_PREF_KEY = 'photo3d-auto-fill'
 const HQ_FILL_PREF_KEY = 'photo3d-hq-fill'
@@ -24,12 +38,25 @@ const PORTRAIT_FILL_PREF_KEY = 'photo3d-portrait-fill'
 export default function App() {
   const [phase, setPhase] = useState<AppPhase>('landing')
   const [profile, setProfile] = useState<DeviceProfile | null>(null)
-  const [progress, setProgress] = useState<DepthProgress | FillProgress>({
+  const [progress, setProgress] = useState<
+    DepthProgress | FillProgress | TripoProgress
+  >({
     stage: 'download',
     progress: 0,
     label: 'Preparing…',
   })
   const [mesh, setMesh] = useState<ViewerMeshData | null>(null)
+  const [useSolid, setUseSolid] = useState(true)
+  const [solidMeta, setSolidMeta] = useState<{
+    modelId: string
+    modelLabel: string
+    approxMb: number
+    device: string
+    matteLabel: string
+    resolution: number
+    vertexCount: number
+    triangleCount: number
+  } | null>(null)
   const [meta, setMeta] = useState<{
     model: string
     device: string
@@ -89,6 +116,7 @@ export default function App() {
   const imageRef = useRef<IngestedImage | null>(null)
   const cancelRef = useRef(false)
   const fillAbortRef = useRef<AbortController | null>(null)
+  const meshAbortRef = useRef<AbortController | null>(null)
   const viewerRef = useRef<DepthViewerHandle>(null)
   const baseMeshRef = useRef<ViewerMeshData | null>(null)
 
@@ -106,14 +134,18 @@ export default function App() {
     cancelRef.current = true
     fillAbortRef.current?.abort()
     fillAbortRef.current = null
+    meshAbortRef.current?.abort()
+    meshAbortRef.current = null
     disposeIngested(imageRef.current)
     imageRef.current = null
     baseMeshRef.current = null
     setMesh(null)
     setMeta(null)
     setFillMeta(null)
+    setSolidMeta(null)
     setError(null)
     setUseLayers(true)
+    setUseSolid(true)
     setShowMask(false)
     setPhase('landing')
   }, [])
@@ -258,6 +290,101 @@ export default function App() {
     [profile, mesh, applyFillResult, higherQuality, portraitFill],
   )
 
+  const runSolidMesh = useCallback(async () => {
+    if (!profile || !mesh) return
+    if (!canRunTripoSR(profile)) {
+      setFillToast(
+        'Full 3D mesh needs a desktop browser with enough RAM (not iPhone Safari).',
+      )
+      return
+    }
+
+    meshAbortRef.current?.abort()
+    const ac = new AbortController()
+    meshAbortRef.current = ac
+    setPhase('meshing')
+    setProgress({
+      stage: 'download',
+      progress: 1,
+      label: `Preparing TripoSR (~${tripoModelApproxMb()} MB on first visit)…`,
+    })
+    setFillToast(null)
+
+    try {
+      const gate = evaluatePersonGate(
+        mesh.depth,
+        mesh.depthWidth,
+        mesh.depthHeight,
+        mesh.textureSource,
+        portraitFill,
+      )
+      const matteKind =
+        gate.isPerson && canUseBiRefNet(profile) ? 'birefnet-lite' : 'u2netp'
+
+      const solid = await generateTripoMesh(mesh.textureSource, profile, {
+        signal: ac.signal,
+        higherQuality,
+        matteKind,
+        onProgress: (p) => {
+          if (!ac.signal.aborted) setProgress(p)
+        },
+      })
+
+      if (ac.signal.aborted) return
+
+      setMesh((prev) =>
+        prev
+          ? {
+              ...prev,
+              solid: {
+                positions: solid.positions,
+                colors: solid.colors,
+                indices: solid.indices,
+                resolution: solid.resolution,
+                modelLabel: solid.label,
+                modelId: solid.modelId,
+                approxMb: solid.approxMb,
+                device: solid.device,
+                matteLabel: solid.matteLabel,
+                vertexCount: solid.vertexCount,
+                triangleCount: solid.triangleCount,
+              },
+            }
+          : prev,
+      )
+      setSolidMeta({
+        modelId: solid.modelId,
+        modelLabel: solid.label,
+        approxMb: solid.approxMb,
+        device: solid.device,
+        matteLabel: solid.matteLabel,
+        resolution: solid.resolution,
+        vertexCount: solid.vertexCount,
+        triangleCount: solid.triangleCount,
+      })
+      setUseSolid(true)
+      setPhase('explore')
+      setFillToast(
+        `3D model ready — drag for full 360° (${solid.triangleCount.toLocaleString()} tris).`,
+      )
+    } catch (err) {
+      if (ac.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+        setPhase('explore')
+        setFillToast('3D mesh cancelled — parallax view kept.')
+        return
+      }
+      console.error(err)
+      setPhase('explore')
+      setFillToast(
+        err instanceof Error
+          ? err.message
+          : '3D mesh failed — parallax view kept.',
+      )
+    } finally {
+      if (meshAbortRef.current === ac) meshAbortRef.current = null
+    }
+  }, [profile, mesh, higherQuality, portraitFill])
+
   const runPipeline = useCallback(
     async (file: File) => {
       if (!profile) return
@@ -371,6 +498,10 @@ export default function App() {
     fillAbortRef.current?.abort()
   }
 
+  const cancelMeshing = () => {
+    meshAbortRef.current?.abort()
+  }
+
   const cancelProcessing = () => {
     cancelRef.current = true
     resetToLanding()
@@ -413,6 +544,9 @@ export default function App() {
   }
 
   const hasLayers = Boolean(mesh?.layers)
+  const hasSolid = Boolean(mesh?.solid)
+  const showSolid = hasSolid && useSolid
+  const canMesh = Boolean(profile && canRunTripoSR(profile))
   const maskPreview = (
     mesh as (ViewerMeshData & { maskPreview?: HTMLCanvasElement }) | null
   )?.maskPreview
@@ -423,21 +557,35 @@ export default function App() {
         <UploadHero disabled={!profile} onFile={(f) => void runPipeline(f)} />
       )}
 
-      {(phase === 'processing' || phase === 'filling') && (
+      {(phase === 'processing' ||
+        phase === 'filling' ||
+        phase === 'meshing') && (
         <ProcessOverlay
           label={progress.label}
           progress={progress.progress}
           title={
-            phase === 'filling' ? 'Filling occlusions' : 'Building your space'
+            phase === 'filling'
+              ? 'Filling occlusions'
+              : phase === 'meshing'
+                ? 'Building 3D model'
+                : 'Building your space'
           }
           privacyNote={
-            phase === 'filling'
-              ? higherQuality
-                ? 'On-device only — higher quality may take several minutes. Cancel keeps the original mesh.'
-                : 'On-device only — your photo is never uploaded.'
-              : undefined
+            phase === 'meshing'
+              ? 'On-device TripoSR — first run ~485 MB, then tiled densify (slow). Cancel keeps the parallax view. Photo never leaves this browser.'
+              : phase === 'filling'
+                ? higherQuality
+                  ? 'On-device only — higher quality may take several minutes. Cancel keeps the original mesh.'
+                  : 'On-device only — your photo is never uploaded.'
+                : undefined
           }
-          onCancel={phase === 'filling' ? cancelFill : cancelProcessing}
+          onCancel={
+            phase === 'filling'
+              ? cancelFill
+              : phase === 'meshing'
+                ? cancelMeshing
+                : cancelProcessing
+          }
         />
       )}
 
@@ -461,6 +609,7 @@ export default function App() {
             mesh={mesh}
             useLayers={useLayers && hasLayers}
             enhancedOrbit={useLayers && hasLayers}
+            useSolid={showSolid}
           />
 
           {showMask && maskPreview && (
@@ -473,21 +622,40 @@ export default function App() {
             <div className="explore-brand">
               <span className="explore-logo">Photo3D</span>
               <span className="explore-hint">
-                Drag to orbit · scroll to dolly · fuller fill invents behind the
-                subject on-device
+                {showSolid
+                  ? 'Drag for full 360° · scroll to dolly · generative mesh stays on-device'
+                  : 'Drag to orbit · scroll to dolly · Generate 3D model for full 360°'}
               </span>
             </div>
             <div className="explore-actions">
-              {!hasLayers && (
+              {canMesh && !hasSolid && (
                 <button
                   type="button"
                   className="btn primary"
+                  onClick={() => void runSolidMesh()}
+                >
+                  Generate 3D model
+                </button>
+              )}
+              {hasSolid && (
+                <button
+                  type="button"
+                  className="btn ghost"
+                  onClick={() => setUseSolid((v) => !v)}
+                >
+                  {useSolid ? 'Use parallax view' : 'Use 3D model'}
+                </button>
+              )}
+              {!hasLayers && !showSolid && (
+                <button
+                  type="button"
+                  className="btn ghost"
                   onClick={() => void runFill()}
                 >
                   Fill occlusions
                 </button>
               )}
-              {hasLayers && (
+              {hasLayers && !showSolid && (
                 <button
                   type="button"
                   className="btn ghost"
@@ -538,20 +706,31 @@ export default function App() {
 
           <footer className="explore-footer">
             <p>
-              {hasLayers && useLayers
-                ? fillMeta?.personPath
-                  ? fillMeta.hasMid
-                    ? 'H1 person fill: stronger matte, clean hole, sequential invent, optional mid plane — all on-device.'
-                    : 'H1 person fill: clean hole + sequential micro-tile invent across the silhouette. Photos never leave this browser.'
-                  : fillMeta?.hasMid
-                    ? 'Three-layer fill: soft matte FG, optional mid plane, and fuller body invent on the background — all on-device.'
-                    : 'Fuller occlusion fill: soft subject matte + invented background across most of the silhouette. Photos never leave this browser.'
-                : 'Parallax 3D from one photo — not a full scene rebuild. Use Fill occlusions for fuller behind/side invent on-device.'}
+              {showSolid
+                ? 'Generative solid mesh (TripoSR) from one photo — invented unseen sides, full 360° orbit, all on-device. Not measured photogrammetry.'
+                : hasLayers && useLayers
+                  ? fillMeta?.personPath
+                    ? fillMeta.hasMid
+                      ? 'H1 person fill: stronger matte, clean hole, sequential invent, optional mid plane — all on-device.'
+                      : 'H1 person fill: clean hole + sequential micro-tile invent across the silhouette. Photos never leave this browser.'
+                    : fillMeta?.hasMid
+                      ? 'Three-layer fill: soft matte FG, optional mid plane, and fuller body invent on the background — all on-device.'
+                      : 'Fuller occlusion fill: soft subject matte + invented background across most of the silhouette. Photos never leave this browser.'
+                  : 'Parallax 3D from one photo. Generate 3D model for a rotatable mesh, or Fill occlusions for behind/side invent — all on-device.'}
             </p>
             {meta && (
               <p className="attribution">
                 Depth: {meta.model.split('/').pop()} · {meta.dtype} · {meta.device}{' '}
                 · Depth Anything V2 (Apache-2.0) via Transformers.js / ONNX
+              </p>
+            )}
+            {solidMeta && (
+              <p className="attribution">
+                3D: {solidMeta.modelLabel} (~{solidMeta.approxMb} MB) ·{' '}
+                {solidMeta.device} · res {solidMeta.resolution}³ ·{' '}
+                {solidMeta.vertexCount.toLocaleString()} verts ·{' '}
+                {solidMeta.triangleCount.toLocaleString()} tris · matte{' '}
+                {solidMeta.matteLabel} · TripoSR (MIT) via ONNX Runtime Web
               </p>
             )}
             {fillMeta && (

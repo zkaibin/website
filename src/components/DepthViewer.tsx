@@ -46,6 +46,21 @@ export interface LayeredMeshData {
   matteId?: string
 }
 
+/** Client TripoSR solid mesh (full 360° orbit). */
+export interface SolidMeshViewData {
+  positions: Float32Array
+  colors: Float32Array
+  indices: Uint32Array
+  resolution: number
+  modelLabel: string
+  modelId: string
+  approxMb: number
+  device: string
+  matteLabel: string
+  vertexCount: number
+  triangleCount: number
+}
+
 export interface ViewerMeshData {
   depth: Float32Array
   depthWidth: number
@@ -58,6 +73,8 @@ export interface ViewerMeshData {
   fgDepth?: Float32Array
   fgDepthWidth?: number
   fgDepthHeight?: number
+  /** When set, prefer solid mesh over parallax / layers */
+  solid?: SolidMeshViewData
 }
 
 export interface DepthViewerHandle {
@@ -71,6 +88,8 @@ interface Props {
   useLayers?: boolean
   /** Show wider orbit when enhanced */
   enhancedOrbit?: boolean
+  /** Prefer TripoSR solid mesh when present */
+  useSolid?: boolean
   onReady?: () => void
 }
 
@@ -84,7 +103,7 @@ interface ViewerApi {
 }
 
 const DepthViewer = forwardRef<DepthViewerHandle, Props>(function DepthViewer(
-  { mesh, useLayers = true, enhancedOrbit = false, onReady },
+  { mesh, useLayers = true, enhancedOrbit = false, useSolid = true, onReady },
   ref,
 ) {
   const mountRef = useRef<HTMLDivElement>(null)
@@ -116,8 +135,9 @@ const DepthViewer = forwardRef<DepthViewerHandle, Props>(function DepthViewer(
     const scene = new THREE.Scene()
     scene.background = new THREE.Color(0x05080c)
 
+    const solid = useSolid && mesh.solid ? mesh.solid : null
     const camera = new THREE.PerspectiveCamera(42, width / height, 0.05, 40)
-    const defaultPos = new THREE.Vector3(0, 0, 2.35)
+    const defaultPos = new THREE.Vector3(0, solid ? 0.15 : 0, solid ? 2.6 : 2.35)
     const defaultTarget = new THREE.Vector3(0, 0, 0)
     camera.position.copy(defaultPos)
 
@@ -134,24 +154,37 @@ const DepthViewer = forwardRef<DepthViewerHandle, Props>(function DepthViewer(
     renderer.domElement.style.width = '100%'
     renderer.domElement.style.height = '100%'
     renderer.domElement.style.display = 'block'
-    renderer.domElement.setAttribute('aria-label', 'Photo3D parallax viewer')
+    renderer.domElement.setAttribute(
+      'aria-label',
+      solid ? 'Photo3D solid mesh viewer' : 'Photo3D parallax viewer',
+    )
 
     const controls = new OrbitControls(camera, renderer.domElement)
     controls.enableDamping = true
     controls.dampingFactor = 0.08
     controls.enablePan = true
     controls.screenSpacePanning = true
-    controls.rotateSpeed = 0.55
+    controls.rotateSpeed = solid ? 0.7 : 0.55
     controls.zoomSpeed = 0.7
     controls.panSpeed = 0.45
 
-    const wide = enhancedOrbit && useLayers && Boolean(mesh.layers)
-    controls.minDistance = wide ? 1.25 : 1.45
-    controls.maxDistance = wide ? 3.85 : 3.35
-    controls.minPolarAngle = Math.PI * (wide ? 0.32 : 0.38)
-    controls.maxPolarAngle = Math.PI * (wide ? 0.68 : 0.62)
-    controls.minAzimuthAngle = -Math.PI * (wide ? 0.38 : 0.22)
-    controls.maxAzimuthAngle = Math.PI * (wide ? 0.38 : 0.22)
+    if (solid) {
+      // Full 360° — generative mesh has a closed surface.
+      controls.minDistance = 1.1
+      controls.maxDistance = 5.5
+      controls.minPolarAngle = 0.05
+      controls.maxPolarAngle = Math.PI - 0.05
+      controls.minAzimuthAngle = -Infinity
+      controls.maxAzimuthAngle = Infinity
+    } else {
+      const wide = enhancedOrbit && useLayers && Boolean(mesh.layers)
+      controls.minDistance = wide ? 1.25 : 1.45
+      controls.maxDistance = wide ? 3.85 : 3.35
+      controls.minPolarAngle = Math.PI * (wide ? 0.32 : 0.38)
+      controls.maxPolarAngle = Math.PI * (wide ? 0.68 : 0.62)
+      controls.minAzimuthAngle = -Math.PI * (wide ? 0.38 : 0.22)
+      controls.maxAzimuthAngle = Math.PI * (wide ? 0.38 : 0.22)
+    }
     controls.target.copy(defaultTarget)
     controls.update()
 
@@ -165,7 +198,39 @@ const DepthViewer = forwardRef<DepthViewerHandle, Props>(function DepthViewer(
         (navigator.maxTouchPoints > 1 && window.innerWidth < 900))
     const texOpts = saveGpuMem ? { mipmaps: false } : undefined
 
-    const layered = useLayers && mesh.layers
+    if (solid) {
+      const geometry = new THREE.BufferGeometry()
+      geometry.setAttribute(
+        'position',
+        new THREE.BufferAttribute(solid.positions, 3),
+      )
+      geometry.setAttribute('color', new THREE.BufferAttribute(solid.colors, 3))
+      geometry.setIndex(new THREE.Uint32BufferAttribute(solid.indices, 1))
+      geometry.computeVertexNormals()
+      // TripoSR faces can wind either way depending on MC — double-side + lights.
+      const material = new THREE.MeshStandardMaterial({
+        vertexColors: true,
+        roughness: 0.72,
+        metalness: 0.05,
+        side: THREE.DoubleSide,
+      })
+      const solidMesh = new THREE.Mesh(geometry, material)
+      // Match common photo upright: flip Y so head stays up.
+      solidMesh.rotation.x = Math.PI
+      scene.add(solidMesh)
+      disposables.push(geometry, material)
+
+      const hemi = new THREE.HemisphereLight(0xf2f6ff, 0x1a1c22, 1.05)
+      scene.add(hemi)
+      const key = new THREE.DirectionalLight(0xffffff, 0.85)
+      key.position.set(2.2, 3.4, 2.8)
+      scene.add(key)
+      const fill = new THREE.DirectionalLight(0xc9d7ff, 0.35)
+      fill.position.set(-2.4, 1.2, -1.6)
+      scene.add(fill)
+    }
+
+    const layered = !solid && useLayers && mesh.layers
     if (layered && mesh.layers) {
       const L = mesh.layers
       const bgTex = createPhotoTexture(L.backgroundTexture, texOpts)
@@ -270,7 +335,7 @@ const DepthViewer = forwardRef<DepthViewerHandle, Props>(function DepthViewer(
       const fgMesh = new THREE.Mesh(fgGeo, fgMat)
       scene.add(fgMesh)
       disposables.push(fgTex, fgGeo, fgMat)
-    } else {
+    } else if (!solid) {
       const texture = createPhotoTexture(mesh.textureSource, texOpts)
       const geometry = buildDepthGeometry({
         depth: mesh.depth,
@@ -353,7 +418,7 @@ const DepthViewer = forwardRef<DepthViewerHandle, Props>(function DepthViewer(
       }
       apiRef.current = null
     }
-  }, [mesh, useLayers, enhancedOrbit, onReady])
+  }, [mesh, useLayers, enhancedOrbit, useSolid, onReady])
 
   return <div className="viewer-mount" ref={mountRef} />
 })
