@@ -340,6 +340,13 @@ const DepthViewer = forwardRef<DepthViewerHandle, Props>(function DepthViewer(
       ro.disconnect()
       controls.dispose()
       for (const d of disposables) d.dispose()
+      // Safari often keeps GPU memory after dispose(); force context loss
+      // before fill so peak stays under ~1.1 GB with ORT WASM.
+      try {
+        renderer.forceContextLoss()
+      } catch {
+        /* ignore */
+      }
       renderer.dispose()
       if (renderer.domElement.parentElement === mount) {
         mount.removeChild(renderer.domElement)

@@ -1,7 +1,8 @@
 /**
  * On-device LaMa inpainting via onnxruntime-web (WebGPU → WASM).
  * Quality-first: prefer WebGPU-ready fp32 (~209 MB); fall back to int4/int8 (~37 MB).
- * iOS/Safari: force int4 + WASM, reuse buffers, yield between tiles, dispose tensors.
+ * iOS/Safari: force int4 + WASM; stream smaller content tiles letterboxed into the
+ * fixed 512² LaMa graph; settle + dispose aggressively between tiles.
  */
 
 import type { DeviceProfile } from './device'
@@ -45,7 +46,8 @@ const MODELS: Record<InpaintTier, InpaintModelInfo> = {
   },
 }
 
-const TILE = 512
+/** LaMa int4/fp32 ONNX graphs are fixed at 512×512 inputs. */
+export const LAMA_TILE = 512
 
 type OrtModule = typeof import('onnxruntime-web/webgpu')
 type InferenceSession = import('onnxruntime-web').InferenceSession
@@ -76,6 +78,12 @@ async function getOrt(): Promise<OrtModule> {
     })()
   }
   return ortPromise
+}
+
+/** Content window per sequential tile (≤ LAMA_TILE). iOS uses 256 micro-tiles. */
+export function inpaintContentTileSize(profile: DeviceProfile): number {
+  const raw = profile.inpaintTileContent || LAMA_TILE
+  return Math.max(128, Math.min(LAMA_TILE, raw))
 }
 
 function modelUrl(info: InpaintModelInfo): string {
@@ -150,6 +158,19 @@ export function yieldToBrowser(ms = 0): Promise<void> {
   })
 }
 
+/**
+ * Multi-frame settle so Safari/WebKit can reclaim tile intermediates and
+ * ORT temps between sequential stages (jetsam window).
+ */
+export async function settleMemory(profile: DeviceProfile, ms = 0): Promise<void> {
+  const wait = ms > 0 ? ms : profile.isIOS ? 96 : profile.isMobile ? 24 : 0
+  await yieldToBrowser(0)
+  await yieldToBrowser(wait)
+  if (profile.isIOS) {
+    await yieldToBrowser(0)
+  }
+}
+
 function disposeTensor(t: OrtTensor | null | undefined): void {
   if (!t) return
   try {
@@ -216,25 +237,41 @@ async function fetchModelBytes(
   return out.buffer
 }
 
+function sessionCreateOptions(
+  providers: string[],
+  info: InpaintModelInfo,
+  lowPeak: boolean,
+): Record<string, unknown> {
+  const options: Record<string, unknown> = {
+    executionProviders: providers,
+  }
+  // iOS/Safari: disable CPU mem arena / mem pattern to lower peak WASM heap.
+  if (lowPeak) {
+    options.enableCpuMemArena = false
+    options.enableMemPattern = false
+  }
+  if (info.quantized) {
+    options.extra = { session: { disable_quant_qdq: '1' } }
+  }
+  return options
+}
+
 async function createSession(
   bytes: ArrayBuffer,
   info: InpaintModelInfo,
   preferWebGpu: boolean,
+  lowPeak: boolean,
 ): Promise<{ session: InferenceSession; device: string }> {
   const ort = await getOrt()
   const providers: string[] = preferWebGpu
     ? ['webgpu', 'wasm']
     : ['wasm']
 
-  const options: Record<string, unknown> = {
-    executionProviders: providers,
-  }
-  if (info.quantized) {
-    options.extra = { session: { disable_quant_qdq: '1' } }
-  }
-
   try {
-    const session = await ort.InferenceSession.create(bytes, options)
+    const session = await ort.InferenceSession.create(
+      bytes,
+      sessionCreateOptions(providers, info, lowPeak),
+    )
     return {
       session,
       device: preferWebGpu ? 'webgpu|wasm' : 'wasm',
@@ -242,12 +279,10 @@ async function createSession(
   } catch (err) {
     if (preferWebGpu) {
       console.warn('WebGPU inpaint session failed, retrying WASM…', err)
-      const session = await ort.InferenceSession.create(bytes, {
-        executionProviders: ['wasm'],
-        ...(info.quantized
-          ? { extra: { session: { disable_quant_qdq: '1' } } }
-          : {}),
-      })
+      const session = await ort.InferenceSession.create(
+        bytes,
+        sessionCreateOptions(['wasm'], info, lowPeak),
+      )
       return { session, device: 'wasm' }
     }
     throw err
@@ -294,12 +329,13 @@ async function loadSession(
     bytes,
     info,
     preferWebGpu,
+    profile.isIOS || profile.forceWasmInpaint,
   )
   // Drop model bytes ASAP — session owns its copy.
   bytes = null
 
   cached = { key, session, info, device }
-  await yieldToBrowser(profile.isIOS ? 48 : 0)
+  await settleMemory(profile, profile.isIOS ? 64 : 0)
   return { session, info, device }
 }
 
@@ -327,7 +363,7 @@ function maskToNCHW(
   mask: Float32Array,
   srcW: number,
   srcH: number,
-  size = TILE,
+  size = LAMA_TILE,
   out?: Float32Array,
 ): Float32Array {
   const dest = out && out.length >= size * size
@@ -345,7 +381,7 @@ function maskToNCHW(
 
 function outputToImageData(
   output: Float32Array,
-  size = TILE,
+  size = LAMA_TILE,
   dest?: ImageData,
 ): ImageData {
   const data =
@@ -387,11 +423,11 @@ async function runTile(
   timeoutMs = 90_000,
 ): Promise<ImageData> {
   const ort = await getOrt()
-  const image = imageDataToNCHW(tileImageData, TILE, buffers.imageNchw)
-  const maskTensor = maskToNCHW(mask, maskW, maskH, TILE, buffers.maskNchw)
+  const image = imageDataToNCHW(tileImageData, LAMA_TILE, buffers.imageNchw)
+  const maskTensor = maskToNCHW(mask, maskW, maskH, LAMA_TILE, buffers.maskNchw)
 
-  const imageFeed = new ort.Tensor('float32', image, [1, 3, TILE, TILE])
-  const maskFeed = new ort.Tensor('float32', maskTensor, [1, 1, TILE, TILE])
+  const imageFeed = new ort.Tensor('float32', image, [1, 3, LAMA_TILE, LAMA_TILE])
+  const maskFeed = new ort.Tensor('float32', maskTensor, [1, 1, LAMA_TILE, LAMA_TILE])
   const feeds: Record<string, OrtTensor> = {
     image: imageFeed,
     mask: maskFeed,
@@ -423,7 +459,7 @@ async function runTile(
   if (!tensor) throw new Error('Inpaint model returned no output.')
   const filled = outputToImageData(
     tensor.data as Float32Array,
-    TILE,
+    LAMA_TILE,
     buffers.outImage,
   )
   disposeTensor(tensor)
@@ -431,8 +467,8 @@ async function runTile(
 }
 
 /**
- * Composite 512² model output into dest only where tileMask > 0.
- * Mutates the region ImageData in place — no helper canvases.
+ * Composite model output (LAMA_TILE², possibly upscaled from a smaller content
+ * window) into dest only where tileMask > 0.
  */
 function compositeMaskedTile(
   destCtx: CanvasRenderingContext2D,
@@ -444,16 +480,16 @@ function compositeMaskedTile(
   tileMask: Float32Array,
 ): void {
   const dest = destCtx.getImageData(x0, y0, tw, th)
-  const scaleX = TILE / tw
-  const scaleY = TILE / th
+  const scaleX = filled.width / tw
+  const scaleY = filled.height / th
   for (let y = 0; y < th; y++) {
-    const sy = Math.min(TILE - 1, Math.floor(y * scaleY))
+    const sy = Math.min(filled.height - 1, Math.floor(y * scaleY))
     for (let x = 0; x < tw; x++) {
       const i = y * tw + x
       if (tileMask[i] <= 0.01) continue
       const p = i * 4
-      const sx = Math.min(TILE - 1, Math.floor(x * scaleX))
-      const sp = (sy * TILE + sx) * 4
+      const sx = Math.min(filled.width - 1, Math.floor(x * scaleX))
+      const sp = (sy * filled.width + sx) * 4
       dest.data[p] = filled.data[sp]
       dest.data[p + 1] = filled.data[sp + 1]
       dest.data[p + 2] = filled.data[sp + 2]
@@ -464,9 +500,10 @@ function compositeMaskedTile(
 }
 
 /**
- * Inpaint an (optionally large) canvas using overlapping 512² tiles.
- * Only masked pixels are composited back. Mutates `source` in place on success
- * (returns the same canvas) to avoid a second full-res buffer.
+ * Inpaint an (optionally large) canvas using sequential content tiles.
+ * LaMa ONNX is fixed at 512² — smaller `inpaintTileContent` windows are
+ * upscaled into that graph so large images stream many light tiles instead
+ * of one heavy full-frame pass. Mutates `source` in place.
  */
 export async function inpaintCanvas(
   source: HTMLCanvasElement,
@@ -484,6 +521,8 @@ export async function inpaintCanvas(
   approxMb: number
   device: string
   tier: InpaintTier
+  tileContent: number
+  tileCount: number
 }> {
   const tiers: InpaintTier[] =
     preferred === 'quality' ? ['quality', 'fallback'] : ['fallback']
@@ -507,42 +546,57 @@ export async function inpaintCanvas(
       const octx = source.getContext('2d', { willReadFrequently: true })
       if (!octx) throw new Error('2D canvas unavailable.')
 
-      // On iOS prefer no-overlap stride so fewer tiles; desktop keeps blend overlap.
-      const stride = profile.isIOS ? TILE : profile.isMobile ? 448 : 384
+      // Content window: iOS 256 micro-tiles; desktop full 512. Stride overlaps
+      // slightly on desktop; iOS uses tight stride to cut concurrent work.
+      const content = inpaintContentTileSize(profile)
+      const stride = profile.isIOS
+        ? content
+        : profile.isMobile
+          ? Math.max(256, Math.floor(content * 0.875))
+          : Math.max(256, Math.floor(content * 0.75))
       const tilesX =
-        w <= TILE ? 1 : Math.max(1, Math.ceil((w - TILE) / stride) + 1)
+        w <= content ? 1 : Math.max(1, Math.ceil((w - content) / stride) + 1)
       const tilesY =
-        h <= TILE ? 1 : Math.max(1, Math.ceil((h - TILE) / stride) + 1)
+        h <= content ? 1 : Math.max(1, Math.ceil((h - content) / stride) + 1)
       const totalTiles = tilesX * tilesY
       let done = 0
+      let ran = 0
 
       const tileCanvas = document.createElement('canvas')
-      tileCanvas.width = TILE
-      tileCanvas.height = TILE
+      tileCanvas.width = LAMA_TILE
+      tileCanvas.height = LAMA_TILE
       const tctx = tileCanvas.getContext('2d', { willReadFrequently: true })
       if (!tctx) throw new Error('2D canvas unavailable for tiles.')
+      tctx.imageSmoothingEnabled = true
+      tctx.imageSmoothingQuality = profile.isIOS ? 'medium' : 'high'
 
       // Reused across tiles to keep peak RAM flat.
       const buffers = {
-        imageNchw: new Float32Array(3 * TILE * TILE),
-        maskNchw: new Float32Array(TILE * TILE),
-        outImage: new ImageData(TILE, TILE),
+        imageNchw: new Float32Array(3 * LAMA_TILE * LAMA_TILE),
+        maskNchw: new Float32Array(LAMA_TILE * LAMA_TILE),
+        outImage: new ImageData(LAMA_TILE, LAMA_TILE),
       }
-      let tileMask = new Float32Array(TILE * TILE)
-      const paddedMask = new Float32Array(TILE * TILE)
+      let tileMask = new Float32Array(content * content)
+      const modelMask = new Float32Array(LAMA_TILE * LAMA_TILE)
 
       const tileTimeout = profile.isIOS ? 120_000 : 90_000
-      const yieldMs = profile.isIOS ? 48 : profile.isMobile ? 16 : 0
+      const settleMs = profile.isIOS ? 110 : profile.isMobile ? 24 : 0
 
       for (let ty = 0; ty < tilesY; ty++) {
         for (let tx = 0; tx < tilesX; tx++) {
           if (options?.signal?.aborted) {
             throw new DOMException('Aborted', 'AbortError')
           }
-          const x0 = Math.min(Math.max(0, tx * stride), Math.max(0, w - TILE))
-          const y0 = Math.min(Math.max(0, ty * stride), Math.max(0, h - TILE))
-          const tw = Math.min(TILE, w - x0)
-          const th = Math.min(TILE, h - y0)
+          const x0 = Math.min(
+            Math.max(0, tx * stride),
+            Math.max(0, w - content),
+          )
+          const y0 = Math.min(
+            Math.max(0, ty * stride),
+            Math.max(0, h - content),
+          )
+          const tw = Math.min(content, w - x0)
+          const th = Math.min(content, h - y0)
 
           if (tileMask.length < tw * th) {
             tileMask = new Float32Array(tw * th)
@@ -562,7 +616,7 @@ export async function inpaintCanvas(
           options?.onProgress?.({
             stage: 'infer',
             progress: Math.min(99, pct),
-            label: `Imagining hidden areas… tile ${done}/${totalTiles}`,
+            label: `Imagining hidden areas… tile ${done}/${totalTiles} (${content}px)`,
           })
 
           if (!hasMask) {
@@ -570,55 +624,46 @@ export async function inpaintCanvas(
             continue
           }
 
-          tctx.clearRect(0, 0, TILE, TILE)
-          tctx.drawImage(source, x0, y0, tw, th, 0, 0, tw, th)
-          if (tw < TILE || th < TILE) {
-            if (tw < TILE) {
-              tctx.drawImage(tileCanvas, tw - 1, 0, 1, th, tw, 0, TILE - tw, th)
-            }
-            if (th < TILE) {
-              tctx.drawImage(
-                tileCanvas,
-                0,
-                th - 1,
-                TILE,
-                1,
-                0,
-                th,
-                TILE,
-                TILE - th,
-              )
+          // Upscale content window → fixed 512² LaMa input (one heavy tensor).
+          tctx.clearRect(0, 0, LAMA_TILE, LAMA_TILE)
+          tctx.drawImage(source, x0, y0, tw, th, 0, 0, LAMA_TILE, LAMA_TILE)
+
+          // Nearest-neighbor mask into model resolution.
+          modelMask.fill(0)
+          for (let y = 0; y < LAMA_TILE; y++) {
+            const sy = Math.min(th - 1, Math.floor((y / LAMA_TILE) * th))
+            for (let x = 0; x < LAMA_TILE; x++) {
+              const sx = Math.min(tw - 1, Math.floor((x / LAMA_TILE) * tw))
+              modelMask[y * LAMA_TILE + x] =
+                tileMask[sy * tw + sx] > 0.01 ? 1 : 0
             }
           }
 
-          paddedMask.fill(0)
-          for (let y = 0; y < th; y++) {
-            for (let x = 0; x < tw; x++) {
-              paddedMask[y * TILE + x] = tileMask[y * tw + x]
-            }
-          }
-
-          const tileImageData = tctx.getImageData(0, 0, TILE, TILE)
+          const tileImageData = tctx.getImageData(0, 0, LAMA_TILE, LAMA_TILE)
           const filled = await runTile(
             session,
             tileImageData,
-            paddedMask,
-            TILE,
-            TILE,
+            modelMask,
+            LAMA_TILE,
+            LAMA_TILE,
             buffers,
             tileTimeout,
           )
 
           compositeMaskedTile(octx, x0, y0, tw, th, filled, tileMask)
+          ran++
 
-          // Give Safari a chance to reclaim tile intermediates before next run.
-          await yieldToBrowser(yieldMs)
+          // Drop ImageData backing refs; settle hard on iOS between tiles.
+          buffers.imageNchw.fill(0)
+          buffers.maskNchw.fill(0)
+          await settleMemory(profile, settleMs)
         }
       }
 
-      // Drop scratch refs (session stays cached for reuse).
+      // Drop scratch refs (session stays cached for mid-layer reuse on desktop).
       tileCanvas.width = 0
       tileCanvas.height = 0
+      modelMask.fill(0)
 
       options?.onProgress?.({
         stage: 'done',
@@ -633,6 +678,8 @@ export async function inpaintCanvas(
         approxMb: info.approxMb,
         device,
         tier,
+        tileContent: content,
+        tileCount: Math.max(ran, totalTiles),
       }
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') throw err
@@ -646,7 +693,7 @@ export async function inpaintCanvas(
         }
         cached = null
       }
-      await yieldToBrowser(profile.isIOS ? 64 : 16)
+      await settleMemory(profile, profile.isIOS ? 120 : 16)
     }
   }
 

@@ -1,7 +1,9 @@
 /**
  * Client-only occlusion fill.
  * G0→G1→G2 for non-person; Hybrid H1 for person-preferred path.
- * Unload order: depth → matte → LaMa → meshes. One 512² tile active at a time.
+ * Unload order: depth → matte → LaMa → meshes.
+ * iOS: smaller content tiles (256) streamed sequentially into fixed 512² LaMa;
+ * never hold BiRefNet + LaMa; skip generative mid to keep peak under ~1.1 GB.
  */
 
 import type { DeviceProfile } from './device'
@@ -33,8 +35,10 @@ import {
 import {
   disposeInpaint,
   inpaintCanvas,
+  inpaintContentTileSize,
   pickInpaintTier,
   pickStrongestInpaintTier,
+  settleMemory,
   yieldToBrowser,
   type InpaintProgress,
   type InpaintTier,
@@ -103,8 +107,12 @@ export interface LayeredFillResult {
   /** H1 person-aware path active */
   personPath: boolean
   personGate: PersonGateResult
-  /** Work image forced to fit one 512² LaMa tile (after pad) */
+  /** Work image forced to fit one content window (desktop H1) */
   oneTile: boolean
+  /** Content edge per sequential tile (iOS micro-tiles often 256) */
+  tileContent: number
+  /** Tiles scheduled / run during LaMa */
+  tileCount: number
   fillPath: 'h1-person' | 'g0-g2'
 }
 
@@ -272,7 +280,7 @@ export async function runOcclusionFill(options: {
     } catch {
       /* ignore */
     }
-    await yieldToBrowser(profile.isIOS ? 48 : 0)
+    await settleMemory(profile, profile.isIOS ? 120 : 0)
   }
 
   const dilate = Math.max(
@@ -317,11 +325,9 @@ export async function runOcclusionFill(options: {
     })
 
     const matteEdge = wantBiRef
-      ? profile.isIOS
-        ? 512
-        : 640
+      ? 640
       : profile.isIOS
-        ? 384
+        ? 320
         : profile.isMobile
           ? 448
           : 512
@@ -389,25 +395,27 @@ export async function runOcclusionFill(options: {
       } catch {
         /* ignore */
       }
-      await yieldToBrowser(profile.isIOS ? 48 : 16)
+      await settleMemory(profile, profile.isIOS ? 140 : 16)
     }
   }
 
   throwIfAborted()
 
-  // H1 / iPhone person: always force one 512² tile after pad.
-  // Non-person iOS HQ may still sequential multi-tile (G0–G2).
-  const tileFitEdge = Math.floor(512 / (1 + 2 * padFraction))
-  const forceOneTile =
-    personPath || (profile.isIOS && !higherQuality)
+  // Desktop H1: force one content window for strongest sequential fill.
+  // iOS: never force a single full-frame 512 — stream smaller content tiles.
+  const contentTile = inpaintContentTileSize(profile)
+  const tileFitEdge = Math.floor(contentTile / (1 + 2 * padFraction))
+  const forceOneTile = personPath && !profile.isIOS
 
   onProgress?.({
     stage: 'mask',
     progress: 22,
     label: personPath
-      ? forceOneTile
-        ? 'Preparing clean-hole fill (one-tile)…'
-        : 'Preparing clean-hole fill…'
+      ? profile.isIOS
+        ? `Preparing clean-hole fill (sequential ${contentTile}px tiles)…`
+        : forceOneTile
+          ? 'Preparing clean-hole fill (one-tile)…'
+          : 'Preparing clean-hole fill…'
       : higherQuality
         ? 'Preparing fuller fill mask (higher quality)…'
         : 'Preparing fuller fill mask (side expand)…',
@@ -416,26 +424,19 @@ export async function runOcclusionFill(options: {
   throwIfAborted()
 
   let workEdge: number
-  if (forceOneTile) {
-    workEdge = Math.min(
-      profile.isIOS ? profile.fillMaxEdge : profile.fillMaxEdge,
-      tileFitEdge,
-    )
-    // Person desktop: still one-tile for strongest sequential fill under peak.
-    if (personPath) {
-      workEdge = Math.min(workEdge, tileFitEdge)
-    }
-  } else if (profile.isIOS) {
+  if (profile.isIOS) {
+    // Default stays compact; HQ raises work edge and streams more micro-tiles.
     workEdge = higherQuality
-      ? Math.min(profile.fillMaxEdgeHQ ?? 704, Math.max(tileFitEdge, 640))
-      : Math.min(profile.fillMaxEdge, tileFitEdge)
+      ? Math.min(profile.fillMaxEdgeHQ ?? 560, 560)
+      : Math.min(profile.fillMaxEdge, 384)
+  } else if (forceOneTile) {
+    workEdge = Math.min(profile.fillMaxEdge, tileFitEdge)
   } else if (higherQuality && profile.isMobile) {
     workEdge = Math.min(profile.fillMaxEdgeHQ ?? 896, profile.fillMaxEdge + 128)
   } else {
     workEdge = profile.fillMaxEdge
   }
 
-  // Ensure padded canvas still fits one tile when forced.
   if (forceOneTile) {
     workEdge = Math.min(workEdge, tileFitEdge)
   }
@@ -452,16 +453,13 @@ export async function runOcclusionFill(options: {
     freeCanvas(workSource)
   }
 
-  // Verify one-tile: if pad pushed over 512, downscale again (rare).
+  // Desktop H1: shrink to one content window if pad pushed over.
   let work = expanded.canvas
   let workMask = expanded.mask
-  let oneTile =
-    forceOneTile ||
-    (Math.max(work.width, work.height) <= 512 &&
-      Math.min(work.width, work.height) <= 512)
+  let oneTile = forceOneTile
 
-  if (forceOneTile && Math.max(work.width, work.height) > 512) {
-    const shrink = 512 / Math.max(work.width, work.height)
+  if (forceOneTile && Math.max(work.width, work.height) > contentTile) {
+    const shrink = contentTile / Math.max(work.width, work.height)
     const nw = Math.max(1, Math.round(work.width * shrink))
     const nh = Math.max(1, Math.round(work.height * shrink))
     const shrunk = document.createElement('canvas')
@@ -476,9 +474,10 @@ export async function runOcclusionFill(options: {
     if (work !== textureSource) freeCanvas(work)
     work = shrunk
     oneTile = true
+  } else if (!profile.isIOS) {
+    oneTile = Math.max(work.width, work.height) <= contentTile || forceOneTile
   } else {
-    oneTile =
-      Math.max(work.width, work.height) <= 512 || forceOneTile
+    oneTile = Math.max(work.width, work.height) <= contentTile
   }
 
   heuristicInpaint(
@@ -503,6 +502,8 @@ export async function runOcclusionFill(options: {
   let approxMb = 0
   let device = 'cpu'
   let generative = false
+  let tileCount = 0
+  let tileContent = contentTile
 
   if (!heuristicOnly) {
     const tier: InpaintTier = personPath
@@ -535,6 +536,8 @@ export async function runOcclusionFill(options: {
       approxMb = result.approxMb
       device = result.device
       generative = true
+      tileCount = result.tileCount
+      tileContent = result.tileContent
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') throw err
       console.warn('LaMa inpaint failed; keeping heuristic fill.', err)
@@ -548,6 +551,7 @@ export async function runOcclusionFill(options: {
       } catch {
         /* ignore */
       }
+      await settleMemory(profile, profile.isIOS ? 80 : 0)
       featherInpaintSeams(bgTexture, workMask, 2)
     }
   } else {
@@ -557,7 +561,8 @@ export async function runOcclusionFill(options: {
   throwIfAborted()
 
   // ——— G2 mid-layer (reuse LaMa session if still resident) ———
-  // Keep on environment branch for both H1 and G0–G2.
+  // iOS: skip generative mid — second LaMa pass + extra canvases blow the
+  // ~1.1 GB peak. Desktop keeps mid on the environment branch.
   let midLayer: MidLayerResult | null = null
   const midCluster = clusterMidLayer(
     depth,
@@ -566,7 +571,7 @@ export async function runOcclusionFill(options: {
     masks.foreground,
   )
 
-  if (midCluster.midCoverage > 0 && !heuristicOnly) {
+  if (midCluster.midCoverage > 0 && !heuristicOnly && !profile.isIOS) {
     onProgress?.({
       stage: 'layers',
       progress: 84,
@@ -590,8 +595,8 @@ export async function runOcclusionFill(options: {
 
       let midWork = midExpanded.canvas
       let midMask = midExpanded.mask
-      if (forceOneTile && Math.max(midWork.width, midWork.height) > 512) {
-        const shrink = 512 / Math.max(midWork.width, midWork.height)
+      if (forceOneTile && Math.max(midWork.width, midWork.height) > contentTile) {
+        const shrink = contentTile / Math.max(midWork.width, midWork.height)
         const nw = Math.max(1, Math.round(midWork.width * shrink))
         const nh = Math.max(1, Math.round(midWork.height * shrink))
         const shrunk = document.createElement('canvas')
@@ -697,7 +702,7 @@ export async function runOcclusionFill(options: {
   } catch {
     /* ignore */
   }
-  await yieldToBrowser(profile.isIOS ? 48 : 0)
+  await settleMemory(profile, profile.isIOS ? 120 : 0)
 
   throwIfAborted()
   onProgress?.({
@@ -808,6 +813,8 @@ export async function runOcclusionFill(options: {
     personPath,
     personGate,
     oneTile: Boolean(oneTile || forceOneTile),
+    tileContent,
+    tileCount,
     fillPath: personPath ? 'h1-person' : 'g0-g2',
   }
 }
