@@ -33,7 +33,8 @@ export interface GlbMeshViewData {
 }
 
 export interface ViewerMeshData {
-  depth: Float32Array
+  /** Null when lazy depth hasn't been requested yet (zero-WebGL 2D photo preview on iOS) */
+  depth: Float32Array | null
   depthWidth: number
   depthHeight: number
   textureSource: HTMLCanvasElement
@@ -72,14 +73,24 @@ const DepthViewer = forwardRef<DepthViewerHandle, Props>(function DepthViewer(
   ref,
 ) {
   const mountRef = useRef<HTMLDivElement>(null)
+  const previewCanvasRef = useRef<HTMLCanvasElement>(null)
   const apiRef = useRef<ViewerApi | null>(null)
+
+  const hasGlb = Boolean(useGlb && mesh.glb)
+  const hasSolid = Boolean(!hasGlb && useSolid && mesh.solid)
+  const needsWebGL = Boolean(hasGlb || hasSolid || mesh.depth)
 
   useImperativeHandle(ref, () => ({
     async saveView(fileName = 'photo3d-view.png') {
       const api = apiRef.current
-      if (!api) return
-      api.renderer.render(api.scene, api.camera)
-      await downloadCanvasPng(api.renderer.domElement, fileName)
+      if (api) {
+        api.renderer.render(api.scene, api.camera)
+        await downloadCanvasPng(api.renderer.domElement, fileName)
+        return
+      }
+      if (mesh.textureSource) {
+        await downloadCanvasPng(mesh.textureSource, fileName)
+      }
     },
     resetCamera() {
       const api = apiRef.current
@@ -90,7 +101,27 @@ const DepthViewer = forwardRef<DepthViewerHandle, Props>(function DepthViewer(
     },
   }))
 
+  // 2D photo preview (0 MB WebGL!) when lazy depth has not run yet on iOS.
   useEffect(() => {
+    if (needsWebGL) return
+    const canvas = previewCanvasRef.current
+    if (!canvas) return
+    const src = mesh.textureSource
+    canvas.width = src.width
+    canvas.height = src.height
+    const ctx = canvas.getContext('2d')
+    if (ctx) {
+      ctx.drawImage(src, 0, 0)
+    }
+    onReady?.()
+    return () => {
+      canvas.width = 0
+      canvas.height = 0
+    }
+  }, [needsWebGL, mesh.textureSource, onReady])
+
+  useEffect(() => {
+    if (!needsWebGL) return
     const mount = mountRef.current
     if (!mount) return
 
@@ -207,8 +238,6 @@ const DepthViewer = forwardRef<DepthViewerHandle, Props>(function DepthViewer(
         },
       )
     } else if (solid) {
-      // Convert TripoSR (+X front, +Y right, +Z up) -> Three.js Y-up (+Z front)
-      // and sRGB decoder vertex colors -> Linear for PBR + SRGBColorSpace output.
       const oriented = tripoToYUp(solid)
       const geometry = new THREE.BufferGeometry()
       geometry.setAttribute(
@@ -243,8 +272,6 @@ const DepthViewer = forwardRef<DepthViewerHandle, Props>(function DepthViewer(
       scene.add(solidMesh)
       disposables.push(geometry, material)
 
-      // TripoSR vertex colors already include baked photo illumination;
-      // Three.js physical lights divide Lambertian diffuse by π.
       scene.add(new THREE.AmbientLight(0xffffff, 2.15))
       scene.add(new THREE.HemisphereLight(0xf6f9ff, 0x3a404d, 0.45))
       const key = new THREE.DirectionalLight(0xffffff, 0.65)
@@ -253,7 +280,7 @@ const DepthViewer = forwardRef<DepthViewerHandle, Props>(function DepthViewer(
       const fill = new THREE.DirectionalLight(0xdce8ff, 0.25)
       fill.position.set(-2.2, -0.4, -1.6)
       scene.add(fill)
-    } else {
+    } else if (mesh.depth) {
       const texture = createPhotoTexture(mesh.textureSource, texOpts)
       const geometry = buildDepthGeometry({
         depth: mesh.depth,
@@ -333,8 +360,6 @@ const DepthViewer = forwardRef<DepthViewerHandle, Props>(function DepthViewer(
         })
       }
       for (const d of disposables) d.dispose()
-      // Safari retains WebGL backing buffers after dispose(); force context loss
-      // immediately so GPU memory is released before heavy ONNX stages run.
       try {
         renderer.forceContextLoss()
       } catch {
@@ -346,7 +371,19 @@ const DepthViewer = forwardRef<DepthViewerHandle, Props>(function DepthViewer(
       }
       apiRef.current = null
     }
-  }, [mesh, useSolid, useGlb, onReady])
+  }, [needsWebGL, mesh, useSolid, useGlb, onReady])
+
+  if (!needsWebGL) {
+    return (
+      <div className="viewer-mount photo-preview-stage">
+        <canvas
+          ref={previewCanvasRef}
+          className="photo-preview-canvas"
+          aria-label="Photo3D photo preview"
+        />
+      </div>
+    )
+  }
 
   return <div className="viewer-mount" ref={mountRef} />
 })

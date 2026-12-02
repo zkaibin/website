@@ -2,7 +2,9 @@
  * Foreground subject cutout via onnxruntime-web for TripoSR on-device 3D.
  * Primary: BiRefNet Lite 512 fp16 (~94 MB) for clean hair/detail silhouettes.
  * Fallback: U²-Net-p (~4.4 MB) if BiRefNet fails on low-memory devices.
- * Always disposed immediately before TripoSR encoder loads.
+ *
+ * Runs inside an ephemeral Web Worker when supported and terminates immediately
+ * afterward so WebKit unmaps 100% of its ~300–400 MB WASM heap before TripoSR loads.
  */
 
 import type { DeviceProfile } from './device'
@@ -12,6 +14,9 @@ import {
   settleMemory,
   yieldToBrowser,
 } from './memory'
+import { updateStageBreadcrumb } from './diagnostics'
+import { runIsolatedWorker } from './workerRunner'
+import type { MatteWorkerRequest, MatteWorkerResult } from '../workers/matte.worker'
 
 export type MatteKind = 'u2netp' | 'birefnet-lite'
 
@@ -43,7 +48,6 @@ const MODELS: Record<
     label: string
     approxMb: number
     size: number
-    /** logits need sigmoid; U²-Net uses min-max */
     logits: boolean
   }
 > = {
@@ -106,40 +110,16 @@ function modelUrl(kind: MatteKind): string {
 function disposeTensor(t: OrtTensor | null | undefined): void {
   if (!t) return
   try {
-    const d = t as OrtTensor & { dispose?: () => void }
-    d.dispose?.()
+    ;(t as OrtTensor & { dispose?: () => void }).dispose?.()
   } catch {
     /* ignore */
   }
 }
 
-async function fetchModelBytes(
-  kind: MatteKind,
-  signal: AbortSignal | undefined,
-  onProgress?: (p: MatteProgress) => void,
-): Promise<Uint8Array> {
-  const m = MODELS[kind]
-  onProgress?.({
-    stage: 'download',
-    progress: 2,
-    label: `Downloading ${m.label} (~${m.approxMb} MB, first visit)…`,
-  })
-
-  return fetchBinarySingleBuffer(modelUrl(kind), signal, (received, total) => {
-    const frac = total > 0 ? received / total : 0
-    const pct = Math.min(88, Math.round(frac * 88))
-    onProgress?.({
-      stage: 'download',
-      progress: Math.max(3, pct),
-      label: `Downloading ${m.label}… ${Math.round(frac * 100)}%`,
-    })
-  })
-}
-
 /**
- * BiRefNet Lite (~94 MB) runs in isolation after WebGL + depth are released
- * and is disposed immediately before TripoSR loads, so both desktop and iOS
- * can attempt it first (with automatic fallback to U²-Net-p on failure).
+ * BiRefNet Lite (~94 MB) runs in its own ephemeral Web Worker (terminated right
+ * afterward so 0 MB of WASM carries over to TripoSR), so both desktop and iOS
+ * attempt it first with automatic fallback to U²-Net-p on failure.
  */
 export function canUseBiRefNet(_profile: DeviceProfile): boolean {
   const nav =
@@ -157,84 +137,10 @@ export function canUseBiRefNet(_profile: DeviceProfile): boolean {
   return true
 }
 
-async function loadSession(
-  kind: MatteKind,
-  profile: DeviceProfile,
-  signal: AbortSignal | undefined,
-  onProgress?: (p: MatteProgress) => void,
-): Promise<{ session: InferenceSession; device: string }> {
-  const m = MODELS[kind]
-  const key = `${m.id}/${m.file}`
-  if (cached?.key === key) {
-    return { session: cached.session, device: cached.device }
-  }
-
-  await disposeMatte()
-
-  let bytes: Uint8Array | null = await fetchModelBytes(kind, signal, onProgress)
-  if (signal?.aborted) {
-    bytes = null
-    throw new DOMException('Aborted', 'AbortError')
-  }
-
-  onProgress?.({
-    stage: 'load',
-    progress: 92,
-    label: `Loading ${m.label} into memory…`,
-  })
-  await yieldToBrowser(profile.isIOS ? 32 : 0)
-
-  const ort = await getOrt()
-  const preferWebGpu =
-    !profile.isIOS &&
-    !profile.forceWasmML &&
-    profile.hasWebGPU &&
-    !profile.webgpuSoftware
-
-  const providers = preferWebGpu ? ['webgpu', 'wasm'] : ['wasm']
-  const lowPeak = profile.isIOS || profile.forceWasmML || profile.isMobile
-  const baseOpts: Record<string, unknown> = {
-    executionProviders: providers,
-  }
-  if (lowPeak) {
-    baseOpts.enableCpuMemArena = false
-    baseOpts.enableMemPattern = false
-  }
-
-  let session: InferenceSession
-  let device: string
-  try {
-    session = await ort.InferenceSession.create(bytes, baseOpts)
-    device = preferWebGpu ? 'webgpu|wasm' : 'wasm'
-  } catch (err) {
-    if (preferWebGpu) {
-      console.warn('WebGPU matte session failed, retrying WASM…', err)
-      const wasmOpts: Record<string, unknown> = {
-        executionProviders: ['wasm'],
-      }
-      if (lowPeak) {
-        wasmOpts.enableCpuMemArena = false
-        wasmOpts.enableMemPattern = false
-      }
-      session = await ort.InferenceSession.create(bytes, wasmOpts)
-      device = 'wasm'
-    } else {
-      throw err
-    }
-  } finally {
-    bytes = null
-  }
-
-  cached = { key, kind, session, device }
-  await settleMemory(profile.isIOS || profile.isMobile, profile.isIOS ? 48 : 0)
-  return { session, device }
-}
-
 /** Squash to model size, ImageNet-normalize into NCHW. */
 function canvasToMatteInput(
   source: HTMLCanvasElement,
   size: number,
-  out?: Float32Array,
 ): Float32Array {
   const scratch = document.createElement('canvas')
   scratch.width = size
@@ -242,14 +148,10 @@ function canvasToMatteInput(
   try {
     const ctx = scratch.getContext('2d', { willReadFrequently: true })
     if (!ctx) throw new Error('2D canvas unavailable for matte.')
-    // Contract: squash without preserving aspect (matches rembg / BiRefNet ports).
     ctx.drawImage(source, 0, 0, size, size)
     const img = ctx.getImageData(0, 0, size, size)
     const data = img.data
-    const tensor =
-      out && out.length >= 3 * size * size
-        ? out
-        : new Float32Array(3 * size * size)
+    const tensor = new Float32Array(3 * size * size)
     const plane = size * size
     for (let i = 0; i < plane; i++) {
       const p = i * 4
@@ -345,29 +247,138 @@ export async function estimateSubjectMatte(
 ): Promise<MatteResult> {
   const kind = options?.kind ?? 'u2netp'
   const m = MODELS[kind]
-  const { session, device } = await loadSession(
-    kind,
-    profile,
-    options?.signal,
-    options?.onProgress,
-  )
-  if (options?.signal?.aborted) {
-    throw new DOMException('Aborted', 'AbortError')
+  const inputNchw = canvasToMatteInput(source, m.size)
+
+  if (profile.useIsolatedWorkers && typeof Worker !== 'undefined') {
+    const req: MatteWorkerRequest = {
+      inputNchw,
+      size: m.size,
+      kind,
+      profile,
+    }
+    const res = await runIsolatedWorker<
+      MatteWorkerRequest,
+      MatteProgress,
+      MatteWorkerResult
+    >({
+      workerKind: 'matte',
+      createWorker: () =>
+        new Worker(new URL('../workers/matte.worker.ts', import.meta.url), {
+          type: 'module',
+        }),
+      request: req,
+      transfer: [inputNchw.buffer],
+      signal: options?.signal,
+      onProgress: options?.onProgress,
+    })
+
+    const alpha =
+      res.width === outWidth && res.height === outHeight
+        ? res.alpha
+        : upsampleAlpha(res.alpha, res.width, res.height, outWidth, outHeight)
+
+    return {
+      alpha,
+      width: outWidth,
+      height: outHeight,
+      modelId: res.modelId,
+      label: res.label,
+      approxMb: res.approxMb,
+      device: res.device,
+      kind: res.kind,
+    }
   }
 
-  options?.onProgress?.({
-    stage: 'infer',
-    progress: 94,
-    label:
-      kind === 'birefnet-lite'
-        ? 'Cutting out subject (BiRefNet Lite)…'
-        : 'Cutting out subject (U²-Net-p)…',
-  })
-  await yieldToBrowser(profile.isIOS ? 24 : 0)
+  return estimateSubjectMatteMainThread(
+    inputNchw,
+    outWidth,
+    outHeight,
+    profile,
+    kind,
+    options,
+  )
+}
 
+async function estimateSubjectMatteMainThread(
+  inputData: Float32Array,
+  outWidth: number,
+  outHeight: number,
+  profile: DeviceProfile,
+  kind: MatteKind,
+  options?: {
+    signal?: AbortSignal
+    onProgress?: (p: MatteProgress) => void
+  },
+): Promise<MatteResult> {
+  const m = MODELS[kind]
+  const key = `${m.id}/${m.file}`
+
+  let session: InferenceSession
+  let device: string
+  if (cached?.key === key) {
+    session = cached.session
+    device = cached.device
+  } else {
+    await disposeMatte()
+    updateStageBreadcrumb('matte:download', `${m.label} (~${m.approxMb} MB)`)
+    let bytes: Uint8Array | null = await fetchBinarySingleBuffer(
+      modelUrl(kind),
+      options?.signal,
+      (received, total) => {
+        const frac = total > 0 ? received / total : 0
+        options?.onProgress?.({
+          stage: 'download',
+          progress: Math.max(3, Math.min(88, Math.round(frac * 88))),
+          label: `Downloading ${m.label}… ${Math.round(frac * 100)}%`,
+        })
+      },
+    )
+    if (options?.signal?.aborted) {
+      bytes = null
+      throw new DOMException('Aborted', 'AbortError')
+    }
+
+    updateStageBreadcrumb('matte:create-session', `Main-thread session (${m.label})`)
+    await yieldToBrowser(profile.isIOS ? 32 : 0)
+
+    const ort = await getOrt()
+    const preferWebGpu =
+      !profile.forceWasmML && profile.hasWebGPU && !profile.webgpuSoftware
+    const lowPeak = profile.isIOS || profile.forceWasmML || profile.isMobile
+    const makeOpts = (providers: string[]): Record<string, unknown> => {
+      const opts: Record<string, unknown> = { executionProviders: providers }
+      if (lowPeak) {
+        opts.enableCpuMemArena = false
+        opts.enableMemPattern = false
+      }
+      return opts
+    }
+
+    try {
+      try {
+        session = await ort.InferenceSession.create(
+          bytes,
+          makeOpts(preferWebGpu ? ['webgpu', 'wasm'] : ['wasm']),
+        )
+        device = preferWebGpu ? 'webgpu|wasm' : 'wasm'
+      } catch (err) {
+        if (preferWebGpu) {
+          session = await ort.InferenceSession.create(bytes, makeOpts(['wasm']))
+          device = 'wasm'
+        } else {
+          throw err
+        }
+      }
+    } finally {
+      bytes = null
+    }
+    cached = { key, kind, session, device }
+    await settleMemory(lowPeak, profile.isIOS ? 48 : 0)
+  }
+
+  updateStageBreadcrumb('matte:infer', `Running ${m.label}`, { ep: device })
   const ort = await getOrt()
   const size = m.size
-  const inputData = canvasToMatteInput(source, size)
   const inputName = session.inputNames[0] ?? 'input'
   const inputFeed = new ort.Tensor('float32', inputData, [1, 3, size, size])
 
@@ -401,12 +412,7 @@ export async function estimateSubjectMatte(
   const normalized = m.logits ? sigmoidNormalize(raw) : minMaxNormalize(raw)
   const alpha = upsampleAlpha(normalized, srcW, srcH, outWidth, outHeight)
 
-  options?.onProgress?.({
-    stage: 'done',
-    progress: 100,
-    label: 'Matte ready',
-  })
-
+  options?.onProgress?.({ stage: 'done', progress: 100, label: 'Matte ready' })
   return {
     alpha,
     width: outWidth,
@@ -427,7 +433,7 @@ export function matteModelApproxMb(kind: MatteKind = 'u2netp'): number {
   return MODELS[kind].approxMb
 }
 
-/** Release cached matte session before loading the TripoSR encoder. */
+/** Release any main-thread cached matte session (no-op when isolated worker ran). */
 export async function disposeMatte(): Promise<void> {
   if (!cached) return
   try {
