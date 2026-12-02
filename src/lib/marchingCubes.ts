@@ -10,52 +10,79 @@ export interface MarchingCubesMesh {
 }
 
 /**
- * Extract a triangle mesh from a cubic density volume.
- * volume indexed as z * res² + y * res + x (x fastest).
- * Corners with (value - iso) > 0 are inside (matches classic MC sign).
+ * Extract a triangle mesh from a 3D density box (nx × ny × nz), indexed
+ * z * (nx * ny) + y * nx + x (x fastest).
+ * Corners with (value - iso) > 0 are inside; triangle winding is outward-facing.
  */
-export function marchingCubes(
+export function marchingCubesBox(
   volume: Float32Array,
-  resolution: number,
+  nx: number,
+  ny: number,
+  nz: number,
   iso: number,
-  minBound = -0.87,
-  maxBound = 0.87,
+  minX: number,
+  minY: number,
+  minZ: number,
+  stepX: number,
+  stepY = stepX,
+  stepZ = stepX,
 ): MarchingCubesMesh {
-  const res = resolution
-  const res2 = res * res
-  if (volume.length < res * res2) {
-    throw new Error('Density volume is smaller than resolution³.')
+  const slice = nx * ny
+  if (volume.length < slice * nz) {
+    throw new Error('Density volume is smaller than nx*ny*nz.')
   }
-  const scale = (maxBound - minBound) / Math.max(1, res - 1)
   const positions: number[] = []
   const indices: number[] = []
   const vertCache = new Map<string, number>()
   const grid = new Float32Array(8)
   const edgeVerts: Array<[number, number, number]> = Array.from({ length: 12 }, () => [0, 0, 0])
 
-  const sample = (x: number, y: number, z: number) => volume[z * res2 + y * res + x]! - iso
-
   const getVert = (key: string, p: [number, number, number]) => {
     const hit = vertCache.get(key)
     if (hit !== undefined) return hit
     const id = positions.length / 3
-    positions.push(minBound + p[0] * scale, minBound + p[1] * scale, minBound + p[2] * scale)
+    positions.push(minX + p[0] * stepX, minY + p[1] * stepY, minZ + p[2] * stepZ)
     vertCache.set(key, id)
     return id
   }
 
-  for (let z = 0; z < res - 1; z++) {
-    for (let y = 0; y < res - 1; y++) {
-      for (let x = 0; x < res - 1; x++) {
+  for (let z = 0; z < nz - 1; z++) {
+    const z0 = z * slice
+    const z1 = (z + 1) * slice
+    for (let y = 0; y < ny - 1; y++) {
+      const y0 = y * nx
+      const y1 = (y + 1) * nx
+      for (let x = 0; x < nx - 1; x++) {
+        const s0 = volume[z0 + y0 + x]! - iso
+        const s1 = volume[z0 + y0 + x + 1]! - iso
+        const s2 = volume[z0 + y1 + x + 1]! - iso
+        const s3 = volume[z0 + y1 + x]! - iso
+        const s4 = volume[z1 + y0 + x]! - iso
+        const s5 = volume[z1 + y0 + x + 1]! - iso
+        const s6 = volume[z1 + y1 + x + 1]! - iso
+        const s7 = volume[z1 + y1 + x]! - iso
+
         let cubeIndex = 0
-        for (let i = 0; i < 8; i++) {
-          const [dx, dy, dz] = CUBE_VERTS[i]!
-          const s = sample(x + dx, y + dy, z + dz)
-          grid[i] = s
-          if (s > 0) cubeIndex |= 1 << i
-        }
+        if (s0 > 0) cubeIndex |= 1
+        if (s1 > 0) cubeIndex |= 2
+        if (s2 > 0) cubeIndex |= 4
+        if (s3 > 0) cubeIndex |= 8
+        if (s4 > 0) cubeIndex |= 16
+        if (s5 > 0) cubeIndex |= 32
+        if (s6 > 0) cubeIndex |= 64
+        if (s7 > 0) cubeIndex |= 128
+
         const edgeMask = EDGE_TABLE[cubeIndex]!
         if (edgeMask === 0) continue
+
+        grid[0] = s0
+        grid[1] = s1
+        grid[2] = s2
+        grid[3] = s3
+        grid[4] = s4
+        grid[5] = s5
+        grid[6] = s6
+        grid[7] = s7
 
         for (let i = 0; i < 12; i++) {
           if (edgeMask & (1 << i)) {
@@ -84,7 +111,9 @@ export function marchingCubes(
           const k0 = `${Math.round(p0[0] * 1e4)},${Math.round(p0[1] * 1e4)},${Math.round(p0[2] * 1e4)}`
           const k1 = `${Math.round(p1[0] * 1e4)},${Math.round(p1[1] * 1e4)},${Math.round(p1[2] * 1e4)}`
           const k2 = `${Math.round(p2[0] * 1e4)},${Math.round(p2[1] * 1e4)},${Math.round(p2[2] * 1e4)}`
-          indices.push(getVert(k0, p0), getVert(k1, p1), getVert(k2, p2))
+          // Reverse TRI_TABLE winding because cubeIndex marks inside (value > iso),
+          // so swapping (1, 2) produces outward-facing CCW triangles.
+          indices.push(getVert(k0, p0), getVert(k2, p2), getVert(k1, p1))
         }
       }
     }
@@ -93,5 +122,96 @@ export function marchingCubes(
   return {
     positions: new Float32Array(positions),
     indices: new Uint32Array(indices),
+  }
+}
+
+/**
+ * Extract a triangle mesh from a cubic density volume.
+ * volume indexed as z * res² + y * res + x (x fastest).
+ */
+export function marchingCubes(
+  volume: Float32Array,
+  resolution: number,
+  iso: number,
+  minBound = -0.87,
+  maxBound = 0.87,
+): MarchingCubesMesh {
+  const step = (maxBound - minBound) / Math.max(1, resolution - 1)
+  return marchingCubesBox(
+    volume,
+    resolution,
+    resolution,
+    resolution,
+    iso,
+    minBound,
+    minBound,
+    minBound,
+    step,
+  )
+}
+
+/**
+ * Non-shrinking Taubin smoothing (alternating positive lambda and negative mu
+ * Laplacian steps) to suppress marching-cubes stair-stepping without eroding features.
+ */
+export function taubinSmooth(
+  positions: Float32Array,
+  indices: Uint32Array,
+  iterations = 4,
+  lambda = 0.5,
+  mu = -0.53,
+): void {
+  const vertCount = positions.length / 3
+  if (vertCount < 3 || indices.length < 3 || iterations <= 0) return
+
+  const accum = new Float32Array(vertCount * 3)
+  const counts = new Uint32Array(vertCount)
+
+  const step = (weight: number) => {
+    accum.fill(0)
+    counts.fill(0)
+    for (let i = 0; i + 2 < indices.length; i += 3) {
+      const a = indices[i]!
+      const b = indices[i + 1]!
+      const c = indices[i + 2]!
+      const ax = positions[a * 3]!
+      const ay = positions[a * 3 + 1]!
+      const az = positions[a * 3 + 2]!
+      const bx = positions[b * 3]!
+      const by = positions[b * 3 + 1]!
+      const bz = positions[b * 3 + 2]!
+      const cx = positions[c * 3]!
+      const cy = positions[c * 3 + 1]!
+      const cz = positions[c * 3 + 2]!
+
+      accum[a * 3]! += bx + cx
+      accum[a * 3 + 1]! += by + cy
+      accum[a * 3 + 2]! += bz + cz
+      counts[a]! += 2
+
+      accum[b * 3]! += ax + cx
+      accum[b * 3 + 1]! += ay + cy
+      accum[b * 3 + 2]! += az + cz
+      counts[b]! += 2
+
+      accum[c * 3]! += ax + bx
+      accum[c * 3 + 1]! += ay + by
+      accum[c * 3 + 2]! += az + bz
+      counts[c]! += 2
+    }
+    for (let v = 0; v < vertCount; v++) {
+      const n = counts[v]!
+      if (n === 0) continue
+      const inv = 1 / n
+      const o = v * 3
+      positions[o]! += weight * (accum[o]! * inv - positions[o]!)
+      positions[o + 1]! += weight * (accum[o + 1]! * inv - positions[o + 1]!)
+      positions[o + 2]! += weight * (accum[o + 2]! * inv - positions[o + 2]!)
+    }
+  }
+
+  for (let it = 0; it < iterations; it++) {
+    step(lambda)
+    step(mu)
   }
 }

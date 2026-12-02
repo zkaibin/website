@@ -8,6 +8,7 @@ import {
   createPhotoTexture,
   createAlphaTexture,
 } from '../lib/geometry'
+import { tripoToYUp } from '../lib/glbEncode'
 import { downloadCanvasPng } from '../lib/capture'
 
 export interface MidLayerMeshData {
@@ -267,27 +268,54 @@ const DepthViewer = forwardRef<DepthViewerHandle, Props>(function DepthViewer(
         },
       )
     } else if (solid) {
+      // Convert TripoSR (+X front, +Y right, +Z up) -> Three.js Y-up (+Z front)
+      // and sRGB decoder vertex colors -> Linear for PBR + SRGBColorSpace output.
+      const oriented = tripoToYUp(solid)
       const geometry = new THREE.BufferGeometry()
       geometry.setAttribute(
         'position',
-        new THREE.BufferAttribute(solid.positions, 3),
+        new THREE.BufferAttribute(oriented.positions, 3),
       )
-      geometry.setAttribute('color', new THREE.BufferAttribute(solid.colors, 3))
-      geometry.setIndex(new THREE.Uint32BufferAttribute(solid.indices, 1))
+      geometry.setAttribute(
+        'color',
+        new THREE.BufferAttribute(oriented.colors, 3),
+      )
+      geometry.setIndex(new THREE.Uint32BufferAttribute(oriented.indices, 1))
       geometry.computeVertexNormals()
-      // TripoSR faces can wind either way depending on MC — double-side + lights.
+      geometry.computeBoundingBox()
+
       const material = new THREE.MeshStandardMaterial({
         vertexColors: true,
-        roughness: 0.72,
-        metalness: 0.05,
-        side: THREE.DoubleSide,
+        roughness: 0.92,
+        metalness: 0.0,
+        side: THREE.FrontSide,
       })
       const solidMesh = new THREE.Mesh(geometry, material)
-      // Match common photo upright: flip Y so head stays up.
-      solidMesh.rotation.x = Math.PI
+
+      // Center & normalize scale to ~1.6 units (matching GLB viewer framing).
+      if (geometry.boundingBox) {
+        const size = geometry.boundingBox.getSize(new THREE.Vector3())
+        const center = geometry.boundingBox.getCenter(new THREE.Vector3())
+        const maxDim = Math.max(size.x, size.y, size.z, 1e-6)
+        const scale = 1.6 / maxDim
+        solidMesh.scale.setScalar(scale)
+        solidMesh.position.copy(center).multiplyScalar(-scale)
+      }
+
       scene.add(solidMesh)
       disposables.push(geometry, material)
-      addStudioLights()
+
+      // TripoSR vertex colors already include baked photo illumination;
+      // Three.js physical lights divide Lambertian diffuse by π, so keep soft
+      // ambient + gentle directional cues totaling ~π front irradiance.
+      scene.add(new THREE.AmbientLight(0xffffff, 2.15))
+      scene.add(new THREE.HemisphereLight(0xf6f9ff, 0x3a404d, 0.45))
+      const key = new THREE.DirectionalLight(0xffffff, 0.65)
+      key.position.set(1.8, 2.8, 3.0)
+      scene.add(key)
+      const fill = new THREE.DirectionalLight(0xdce8ff, 0.25)
+      fill.position.set(-2.2, -0.4, -1.6)
+      scene.add(fill)
     }
 
     const layered = !glb && !solid && useLayers && mesh.layers

@@ -1,10 +1,10 @@
 /**
  * Export on-device TripoSR solid mesh data to a binary GLB (glTF 2.0).
- * Vertex colours are preserved; orientation matches the in-app solid viewer
- * (180° about X so +Y is up in common viewers).
+ * Vertex colours are converted from sRGB to linear (per glTF 2.0) and coordinates
+ * are rotated from TripoSR (+X front, +Z up) to standard Y-up (+Z front).
  */
 
-import { encodeGlb, flipMeshX180, type GlbMeshBuffers } from './glbEncode'
+import { encodeGlb, tripoToYUp, type GlbMeshBuffers } from './glbEncode'
 
 export type SolidGlbSource = GlbMeshBuffers
 
@@ -14,7 +14,7 @@ export type SolidGlbSource = GlbMeshBuffers
 export async function solidMeshToGlb(
   solid: SolidGlbSource,
 ): Promise<ArrayBuffer> {
-  return encodeGlb(flipMeshX180(solid))
+  return encodeGlb(tripoToYUp(solid))
 }
 
 export async function solidMeshToGlbBlob(solid: SolidGlbSource): Promise<Blob> {

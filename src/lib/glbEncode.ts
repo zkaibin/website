@@ -18,19 +18,82 @@ function encodeJson(obj: unknown): Uint8Array {
 }
 
 /**
- * Flip 180° about X (matches DepthViewer solid mesh) so +Y is up.
+ * Convert TripoSR native coordinates (+X front, +Y right, +Z up) to glTF / Three.js
+ * Y-up (+X right, +Y up, +Z front) via cyclic proper rotation (x, y, z) -> (y, z, x),
+ * and convert sRGB vertex colors to linear RGB as required by glTF 2.0 COLOR_0.
  */
-export function flipMeshX180(solid: GlbMeshBuffers): GlbMeshBuffers {
-  const positions = solid.positions.slice()
-  for (let i = 0; i < positions.length; i += 3) {
-    positions[i + 1]! *= -1
-    positions[i + 2]! *= -1
+export function srgbToLinear(c: number): number {
+  const v = Math.max(0, Math.min(1, c))
+  return v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4)
+}
+
+export function tripoToYUp(solid: GlbMeshBuffers): GlbMeshBuffers {
+  const vertCount = solid.positions.length / 3
+  const positions = new Float32Array(solid.positions.length)
+  for (let i = 0; i < vertCount; i++) {
+    const o = i * 3
+    positions[o] = solid.positions[o + 1]!
+    positions[o + 1] = solid.positions[o + 2]!
+    positions[o + 2] = solid.positions[o]!
+  }
+  const colors = new Float32Array(solid.colors.length)
+  for (let i = 0; i < solid.colors.length; i++) {
+    colors[i] = srgbToLinear(solid.colors[i]!)
   }
   return {
     positions,
-    colors: solid.colors,
+    colors,
     indices: solid.indices,
   }
+}
+
+/** @deprecated Kept for backwards compatibility; use tripoToYUp for TripoSR meshes. */
+export function flipMeshX180(solid: GlbMeshBuffers): GlbMeshBuffers {
+  return tripoToYUp(solid)
+}
+
+function computeVertexNormals(
+  positions: Float32Array,
+  indices: Uint32Array,
+): Float32Array {
+  const normals = new Float32Array(positions.length)
+  for (let i = 0; i + 2 < indices.length; i += 3) {
+    const a = indices[i]! * 3
+    const b = indices[i + 1]! * 3
+    const c = indices[i + 2]! * 3
+    const abx = positions[b]! - positions[a]!
+    const aby = positions[b + 1]! - positions[a + 1]!
+    const abz = positions[b + 2]! - positions[a + 2]!
+    const acx = positions[c]! - positions[a]!
+    const acy = positions[c + 1]! - positions[a + 1]!
+    const acz = positions[c + 2]! - positions[a + 2]!
+    const nx = aby * acz - abz * acy
+    const ny = abz * acx - abx * acz
+    const nz = abx * acy - aby * acx
+    normals[a]! += nx
+    normals[a + 1]! += ny
+    normals[a + 2]! += nz
+    normals[b]! += nx
+    normals[b + 1]! += ny
+    normals[b + 2]! += nz
+    normals[c]! += nx
+    normals[c + 1]! += ny
+    normals[c + 2]! += nz
+  }
+  for (let i = 0; i < normals.length; i += 3) {
+    const x = normals[i]!
+    const y = normals[i + 1]!
+    const z = normals[i + 2]!
+    const len = Math.hypot(x, y, z)
+    if (len > 1e-8) {
+      normals[i] = x / len
+      normals[i + 1] = y / len
+      normals[i + 2] = z / len
+    } else {
+      normals[i + 1] = 1
+    }
+  }
+  return normals
 }
 
 export function encodeGlb(solid: GlbMeshBuffers): ArrayBuffer {
@@ -43,18 +106,23 @@ export function encodeGlb(solid: GlbMeshBuffers): ArrayBuffer {
     throw new Error('Vertex colours are shorter than positions.')
   }
 
+  const normals = computeVertexNormals(solid.positions, solid.indices)
+
   const posBytes = solid.positions.byteLength
+  const normBytes = normals.byteLength
   const colBytes = solid.colors.byteLength
   const idxBytes = solid.indices.byteLength
 
   const posOffset = 0
-  const colOffset = align4(posOffset + posBytes)
+  const normOffset = align4(posOffset + posBytes)
+  const colOffset = align4(normOffset + normBytes)
   const idxOffset = align4(colOffset + colBytes)
   const binLength = align4(idxOffset + idxBytes)
 
   const bin = new ArrayBuffer(binLength)
   const binU8 = new Uint8Array(bin)
   binU8.set(new Uint8Array(solid.positions.buffer, solid.positions.byteOffset, posBytes), posOffset)
+  binU8.set(new Uint8Array(normals.buffer, normals.byteOffset, normBytes), normOffset)
   binU8.set(new Uint8Array(solid.colors.buffer, solid.colors.byteOffset, colBytes), colOffset)
   binU8.set(new Uint8Array(solid.indices.buffer, solid.indices.byteOffset, idxBytes), idxOffset)
 
@@ -81,12 +149,23 @@ export function encodeGlb(solid: GlbMeshBuffers): ArrayBuffer {
     scenes: [{ nodes: [0] }],
     scene: 0,
     nodes: [{ mesh: 0 }],
+    materials: [
+      {
+        name: 'TripoSRVertexColor',
+        pbrMetallicRoughness: {
+          baseColorFactor: [1, 1, 1, 1],
+          metallicFactor: 0,
+          roughnessFactor: 0.92,
+        },
+      },
+    ],
     meshes: [
       {
         primitives: [
           {
-            attributes: { POSITION: 0, COLOR_0: 1 },
-            indices: 2,
+            attributes: { POSITION: 0, NORMAL: 1, COLOR_0: 2 },
+            indices: 3,
+            material: 0,
             mode: 4,
           },
         ],
@@ -109,6 +188,12 @@ export function encodeGlb(solid: GlbMeshBuffers): ArrayBuffer {
       },
       {
         bufferView: 2,
+        componentType: 5126,
+        count: vertCount,
+        type: 'VEC3',
+      },
+      {
+        bufferView: 3,
         componentType: 5125,
         count: indexCount,
         type: 'SCALAR',
@@ -116,6 +201,7 @@ export function encodeGlb(solid: GlbMeshBuffers): ArrayBuffer {
     ],
     bufferViews: [
       { buffer: 0, byteOffset: posOffset, byteLength: posBytes, target: 34962 },
+      { buffer: 0, byteOffset: normOffset, byteLength: normBytes, target: 34962 },
       { buffer: 0, byteOffset: colOffset, byteLength: colBytes, target: 34962 },
       { buffer: 0, byteOffset: idxOffset, byteLength: idxBytes, target: 34963 },
     ],

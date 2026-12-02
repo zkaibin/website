@@ -19,7 +19,7 @@ import {
   estimateSubjectMatte,
   type MatteKind,
 } from './matte'
-import { marchingCubes } from './marchingCubes'
+import { marchingCubesBox, taubinSmooth } from './marchingCubes'
 import { prepareTripoInput } from './tripoPreprocess'
 import { settleMemory, yieldToBrowser } from './inpaint'
 
@@ -193,21 +193,20 @@ export function tripoConstrainedPath(profile: DeviceProfile): boolean {
 }
 
 export function tripoResolutionFor(profile: DeviceProfile, higherQuality: boolean): number {
-  // Densify is O(res³). Constrained devices stay low so WASM stays alive longer;
-  // the encoder weight peak is unchanged.
-  if (profile.isIOS) return higherQuality ? 56 : 48
+  // Adaptive 3-stage surface-shell evaluation skips ~95% empty air, so higher
+  // target resolutions evaluate fewer points than brute-force 96³.
+  if (profile.isIOS) return higherQuality ? 112 : 96
   if (profile.isMobile || profile.preferFallback) {
-    return higherQuality ? 72 : 56
+    return higherQuality ? 160 : 128
   }
-  if (higherQuality) return 128
-  return 96
+  if (higherQuality) return 256
+  return 192
 }
 
 export function tripoBatchSizeFor(profile: DeviceProfile): number {
-  // Tiny batches → more yields → UI stays responsive; slightly lower peak temps.
-  if (profile.isIOS) return 256
-  if (profile.preferFallback || profile.isMobile) return 512
-  return 2048
+  if (profile.isIOS) return 512
+  if (profile.preferFallback || profile.isMobile) return 2048
+  return 8192
 }
 
 export function tripoIosExperimentalHint(): string {
@@ -440,6 +439,7 @@ async function decodeBatch(
   session: InferenceSession,
   features: Float32Array,
   count: number,
+  needColor = true,
 ): Promise<{ density: Float32Array; color: Float32Array }> {
   const inputName = session.inputNames[0] ?? 'features'
   const feed = new ort.Tensor('float32', features.subarray(0, count * 120), [
@@ -463,10 +463,48 @@ async function decodeBatch(
   const densT = result[densName]!
   const colorT = result[colorName]!
   const density = Float32Array.from(densT.data as Float32Array)
-  const color = Float32Array.from(colorT.data as Float32Array)
+  const color = needColor
+    ? Float32Array.from(colorT.data as Float32Array)
+    : new Float32Array(0)
   disposeTensor(densT)
-  disposeTensor(colorT)
+  if (colorT !== densT) disposeTensor(colorT)
   return { density, color }
+}
+
+function dilateMask3D(
+  src: Uint8Array,
+  res: number,
+  radius: number,
+): Uint8Array {
+  let cur = src
+  const res2 = res * res
+  for (let step = 0; step < radius; step++) {
+    const next = new Uint8Array(cur.length)
+    for (let z = 0; z < res; z++) {
+      const z0 = Math.max(0, z - 1)
+      const z1 = Math.min(res - 1, z + 1)
+      for (let y = 0; y < res; y++) {
+        const y0 = Math.max(0, y - 1)
+        const y1 = Math.min(res - 1, y + 1)
+        for (let x = 0; x < res; x++) {
+          if (!cur[z * res2 + y * res + x]) continue
+          const x0 = Math.max(0, x - 1)
+          const x1 = Math.min(res - 1, x + 1)
+          for (let zz = z0; zz <= z1; zz++) {
+            const zBase = zz * res2
+            for (let yy = y0; yy <= y1; yy++) {
+              const row = zBase + yy * res
+              for (let xx = x0; xx <= x1; xx++) {
+                next[row + xx] = 1
+              }
+            }
+          }
+        }
+      }
+    }
+    cur = next
+  }
+  return cur
 }
 
 /**
@@ -610,64 +648,301 @@ export async function generateTripoMesh(
     throw new DOMException('Aborted', 'AbortError')
   }
 
-  const totalPoints = resolution * resolution * resolution
-  const volume = new Float32Array(totalPoints)
   const features = new Float32Array(batchSize * 120)
   const points = new Float32Array(batchSize * 3)
+  let lastYield = performance.now()
+  const maybeYield = async (force = false) => {
+    if (constrained) {
+      await settleMemory(profile, profile.isIOS ? 32 : 8)
+      lastYield = performance.now()
+      return
+    }
+    if (force || performance.now() - lastYield >= 40) {
+      await yieldToBrowser(0)
+      lastYield = performance.now()
+    }
+  }
 
-  const denom = Math.max(1, resolution - 1)
-  let decoded = 0
+  // Adaptive 3-stage surface-shell densification:
+  //   Stage 1: coarse 32³ probe across [-R, R]³
+  //   Stage 2: mid 96³ inside active coarse cells -> find surface shell + tight bbox
+  //   Stage 3: fine `resolution`³ evaluated only on the surface shell inside tight bbox
   onProgress?.({
     stage: 'densify',
     progress: 52,
-    label: `Densifying volume (${resolution}³, tiled)…`,
+    label: `Probing volume (${resolution}³ adaptive)…`,
   })
 
-  while (decoded < totalPoints) {
+  const r1 = 32
+  const r1_2 = r1 * r1
+  const r1Total = r1 * r1_2
+  const v1 = new Float32Array(r1Total)
+  const step1 = (2 * RADIUS) / (r1 - 1)
+  for (let start = 0; start < r1Total; start += batchSize) {
     if (signal?.aborted) {
       await releaseSession(decoder)
       throw new DOMException('Aborted', 'AbortError')
     }
-    const batchStart = decoded
-    let n = 0
-    while (n < batchSize && decoded < totalPoints) {
-      const zi = Math.floor(decoded / (resolution * resolution))
-      const rem = decoded - zi * resolution * resolution
-      const yi = Math.floor(rem / resolution)
-      const xi = rem - yi * resolution
-      points[n * 3] = -RADIUS + (xi / denom) * (2 * RADIUS)
-      points[n * 3 + 1] = -RADIUS + (yi / denom) * (2 * RADIUS)
-      points[n * 3 + 2] = -RADIUS + (zi / denom) * (2 * RADIUS)
-      n++
-      decoded++
+    const n = Math.min(batchSize, r1Total - start)
+    for (let i = 0; i < n; i++) {
+      const idx = start + i
+      const zi = Math.floor(idx / r1_2)
+      const rem = idx - zi * r1_2
+      const yi = Math.floor(rem / r1)
+      const xi = rem - yi * r1
+      points[i * 3] = -RADIUS + xi * step1
+      points[i * 3 + 1] = -RADIUS + yi * step1
+      points[i * 3 + 2] = -RADIUS + zi * step1
     }
     sampleTriplaneFeatures(planes, points, n, features)
-    const { density } = await decodeBatch(ort, decoder, features, n)
-    for (let i = 0; i < n; i++) volume[batchStart + i] = density[i]!
+    const { density } = await decodeBatch(ort, decoder, features, n, false)
+    v1.set(density, start)
+    await maybeYield()
+  }
+
+  const seed1 = new Uint8Array(r1Total)
+  let anySeed1 = false
+  for (let i = 0; i < r1Total; i++) {
+    if (v1[i]! > 0.2) {
+      seed1[i] = 1
+      anySeed1 = true
+    }
+  }
+  if (!anySeed1) {
+    await releaseSession(decoder)
+    throw new Error(
+      'Could not extract a surface — try a clearer subject photo with a simple background.',
+    )
+  }
+  const act1 = dilateMask3D(seed1, r1, 1)
+
+  // Stage 2: mid grid (96³) inside active coarse region
+  const r2 = Math.min(96, resolution)
+  const r2_2 = r2 * r2
+  const r2Total = r2 * r2_2
+  const v2 = new Float32Array(r2Total)
+  const step2 = (2 * RADIUS) / Math.max(1, r2 - 1)
+  const map12 = new Int32Array(r2)
+  for (let i = 0; i < r2; i++) {
+    map12[i] = Math.round((i * (r1 - 1)) / Math.max(1, r2 - 1))
+  }
+
+  const s2Indices: number[] = []
+  for (let z = 0; z < r2; z++) {
+    const cz = map12[z]! * r1_2
+    for (let y = 0; y < r2; y++) {
+      const cy = cz + map12[y]! * r1
+      for (let x = 0; x < r2; x++) {
+        if (act1[cy + map12[x]!]) {
+          s2Indices.push(z * r2_2 + y * r2 + x)
+        }
+      }
+    }
+  }
+
+  for (let start = 0; start < s2Indices.length; start += batchSize) {
+    if (signal?.aborted) {
+      await releaseSession(decoder)
+      throw new DOMException('Aborted', 'AbortError')
+    }
+    const n = Math.min(batchSize, s2Indices.length - start)
+    for (let i = 0; i < n; i++) {
+      const idx = s2Indices[start + i]!
+      const zi = Math.floor(idx / r2_2)
+      const rem = idx - zi * r2_2
+      const yi = Math.floor(rem / r2)
+      const xi = rem - yi * r2
+      points[i * 3] = -RADIUS + xi * step2
+      points[i * 3 + 1] = -RADIUS + yi * step2
+      points[i * 3 + 2] = -RADIUS + zi * step2
+    }
+    sampleTriplaneFeatures(planes, points, n, features)
+    const { density } = await decodeBatch(ort, decoder, features, n, false)
+    for (let i = 0; i < n; i++) {
+      v2[s2Indices[start + i]!] = density[i]!
+    }
     onProgress?.({
       stage: 'densify',
-      progress: Math.min(82, 52 + Math.round((decoded / totalPoints) * 30)),
-      label: constrained
-        ? `Densifying (slow)… ${Math.round((decoded / totalPoints) * 100)}%`
-        : `Densifying… ${Math.round((decoded / totalPoints) * 100)}%`,
+      progress: 56 + Math.round(((start + n) / Math.max(1, s2Indices.length)) * 6),
+      label: `Locating surface (${r2}³)…`,
     })
-    if (constrained) await settleMemory(profile, profile.isIOS ? 48 : 12)
-    else await yieldToBrowser(0)
+    await maybeYield()
+  }
+
+  let subVol: Float32Array
+  let bnx: number
+  let bny: number
+  let bnz: number
+  let minX: number
+  let minY: number
+  let minZ: number
+  let stepFine: number
+
+  if (resolution <= r2) {
+    subVol = v2
+    bnx = r2
+    bny = r2
+    bnz = r2
+    minX = -RADIUS
+    minY = -RADIUS
+    minZ = -RADIUS
+    stepFine = step2
+  } else {
+    // Identify surface shell at r2 and deep interior
+    const inside2 = new Uint8Array(r2Total)
+    const outside2 = new Uint8Array(r2Total)
+    for (let i = 0; i < r2Total; i++) {
+      if (v2[i]! > ISO) inside2[i] = 1
+      else outside2[i] = 1
+    }
+    const nearInside = dilateMask3D(inside2, r2, 2)
+    const nearOutside = dilateMask3D(outside2, r2, 2)
+    const shellSeed = new Uint8Array(r2Total)
+    for (let i = 0; i < r2Total; i++) {
+      const d = v2[i]!
+      if ((nearInside[i] && nearOutside[i]) || (d > 0.5 && d < 80)) {
+        shellSeed[i] = 1
+      }
+    }
+    const shell2 = dilateMask3D(shellSeed, r2, 1)
+    const deepInside2 = new Uint8Array(r2Total)
+    let minGx = resolution
+    let minGy = resolution
+    let minGz = resolution
+    let maxGx = -1
+    let maxGy = -1
+    let maxGz = -1
+
+    const map23 = new Int32Array(resolution)
+    for (let i = 0; i < resolution; i++) {
+      map23[i] = Math.round((i * (r2 - 1)) / Math.max(1, resolution - 1))
+    }
+
+    for (let i = 0; i < r2Total; i++) {
+      if (inside2[i] && !shell2[i]) deepInside2[i] = 1
+    }
+
+    // Tight occupied bounding box at fine resolution
+    for (let z = 0; z < resolution; z++) {
+      const mz = map23[z]! * r2_2
+      for (let y = 0; y < resolution; y++) {
+        const my = mz + map23[y]! * r2
+        for (let x = 0; x < resolution; x++) {
+          const ci = my + map23[x]!
+          if (shell2[ci] || deepInside2[ci]) {
+            if (x < minGx) minGx = x
+            if (x > maxGx) maxGx = x
+            if (y < minGy) minGy = y
+            if (y > maxGy) maxGy = y
+            if (z < minGz) minGz = z
+            if (z > maxGz) maxGz = z
+          }
+        }
+      }
+    }
+
+    if (maxGx < minGx || maxGy < minGy || maxGz < minGz) {
+      await releaseSession(decoder)
+      throw new Error(
+        'Could not extract a surface — try a clearer subject photo with a simple background.',
+      )
+    }
+
+    minGx = Math.max(0, minGx - 1)
+    minGy = Math.max(0, minGy - 1)
+    minGz = Math.max(0, minGz - 1)
+    maxGx = Math.min(resolution - 1, maxGx + 1)
+    maxGy = Math.min(resolution - 1, maxGy + 1)
+    maxGz = Math.min(resolution - 1, maxGz + 1)
+
+    bnx = maxGx - minGx + 1
+    bny = maxGy - minGy + 1
+    bnz = maxGz - minGz + 1
+    stepFine = (2 * RADIUS) / Math.max(1, resolution - 1)
+    minX = -RADIUS + minGx * stepFine
+    minY = -RADIUS + minGy * stepFine
+    minZ = -RADIUS + minGz * stepFine
+
+    const bSlice = bnx * bny
+    subVol = new Float32Array(bSlice * bnz)
+    const fineWork: number[] = []
+
+    for (let z = 0; z < bnz; z++) {
+      const mz = map23[minGz + z]! * r2_2
+      const zOff = z * bSlice
+      for (let y = 0; y < bny; y++) {
+        const my = mz + map23[minGy + y]! * r2
+        const yOff = zOff + y * bnx
+        for (let x = 0; x < bnx; x++) {
+          const ci = my + map23[minGx + x]!
+          if (shell2[ci]) {
+            fineWork.push(yOff + x)
+          } else if (deepInside2[ci]) {
+            subVol[yOff + x] = ISO + 100
+          }
+        }
+      }
+    }
+
+    for (let start = 0; start < fineWork.length; start += batchSize) {
+      if (signal?.aborted) {
+        await releaseSession(decoder)
+        throw new DOMException('Aborted', 'AbortError')
+      }
+      const n = Math.min(batchSize, fineWork.length - start)
+      for (let i = 0; i < n; i++) {
+        const idx = fineWork[start + i]!
+        const zi = Math.floor(idx / bSlice)
+        const rem = idx - zi * bSlice
+        const yi = Math.floor(rem / bnx)
+        const xi = rem - yi * bnx
+        points[i * 3] = minX + xi * stepFine
+        points[i * 3 + 1] = minY + yi * stepFine
+        points[i * 3 + 2] = minZ + zi * stepFine
+      }
+      sampleTriplaneFeatures(planes, points, n, features)
+      const { density } = await decodeBatch(ort, decoder, features, n, false)
+      for (let i = 0; i < n; i++) {
+        subVol[fineWork[start + i]!] = density[i]!
+      }
+      const pctDone = (start + n) / Math.max(1, fineWork.length)
+      onProgress?.({
+        stage: 'densify',
+        progress: Math.min(82, 62 + Math.round(pctDone * 20)),
+        label: constrained
+          ? `Refining surface (${resolution}³, slow)… ${Math.round(pctDone * 100)}%`
+          : `Refining surface (${resolution}³)… ${Math.round(pctDone * 100)}%`,
+      })
+      await maybeYield()
+    }
   }
 
   onProgress?.({
     stage: 'mesh',
     progress: 84,
-    label: 'Extracting mesh (marching cubes)…',
+    label: 'Extracting & smoothing mesh…',
   })
   await yieldToBrowser(8)
-  const mesh = marchingCubes(volume, resolution, ISO, -RADIUS, RADIUS)
+  const mesh = marchingCubesBox(
+    subVol,
+    bnx,
+    bny,
+    bnz,
+    ISO,
+    minX,
+    minY,
+    minZ,
+    stepFine,
+  )
   if (mesh.positions.length < 9 || mesh.indices.length < 3) {
     await releaseSession(decoder)
     throw new Error(
       'Could not extract a surface — try a clearer subject photo with a simple background.',
     )
   }
+
+  // Non-shrinking Taubin smooth suppresses marching-cubes terracing before color sampling.
+  taubinSmooth(mesh.positions, mesh.indices, 4)
 
   onProgress?.({
     stage: 'color',
@@ -689,8 +964,7 @@ export async function generateTripoMesh(
       points[i * 3 + 2] = mesh.positions[vi * 3 + 2]!
     }
     sampleTriplaneFeatures(planes, points, n, features)
-    const { color } = await decodeBatch(ort, decoder, features, n)
-    // color may be [N,3] or flat
+    const { color } = await decodeBatch(ort, decoder, features, n, true)
     for (let i = 0; i < n; i++) {
       colors[(start + i) * 3] = color[i * 3]!
       colors[(start + i) * 3 + 1] = color[i * 3 + 1]!
@@ -698,10 +972,10 @@ export async function generateTripoMesh(
     }
     onProgress?.({
       stage: 'color',
-      progress: 90 + Math.round((start / vertCount) * 8),
-      label: `Colouring vertices… ${Math.round((start / vertCount) * 100)}%`,
+      progress: 90 + Math.round(((start + n) / vertCount) * 8),
+      label: `Colouring vertices… ${Math.round(((start + n) / vertCount) * 100)}%`,
     })
-    await yieldToBrowser(0)
+    await maybeYield()
   }
 
   await releaseSession(decoder)
