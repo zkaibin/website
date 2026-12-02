@@ -1,3 +1,5 @@
+import { getEpOverride } from './diagnostics'
+
 export type QualityTier = 'quality' | 'fallback'
 
 export interface DeviceProfile {
@@ -11,13 +13,24 @@ export interface DeviceProfile {
   webgpuSoftware: boolean
   /** Prefer constrained batching / fallback safeguards on lower-memory devices */
   preferFallback: boolean
-  /** Force WASM for ORT ML stages (Safari/iOS WebGPU ORT spikes RAM) */
+  /** Force WASM for ORT ML stages (Safari/iOS WebGPU ORT crashes / spikes RAM) */
   forceWasmML: boolean
   /**
    * Run serialized coarse + overlapping fine tiles for depth estimation so
    * iPhone Safari matches desktop 518px detail with ~5.6× smaller ViT peak RAM.
    */
   useTiledDepth: boolean
+  /**
+   * On iOS, defer loading Depth Anything V2 until the user explicitly requests
+   * Depth parallax so On-device 3D / Cloud GLB start with 0 MB of depth WASM.
+   */
+  lazyDepth: boolean
+  /**
+   * Run each ML stage (depth, matte, TripoSR encoder, TripoSR decoder) in its
+   * own ephemeral Web Worker and call worker.terminate() afterward so WebKit
+   * unmaps 100% of WASM linear memory between stages.
+   */
+  useIsolatedWorkers: boolean
   /** Immediately dispose ML model sessions before WebGL / next-stage allocation */
   disposeModelsAfterUse: boolean
   maxTextureEdge: number
@@ -60,8 +73,7 @@ function detectIOS(ua: string, maxTouchPoints: number): boolean {
 }
 
 function detectSafari(ua: string, isIOS: boolean): boolean {
-  // Chrome/Chromium/Edge/Firefox/Android WebView on iOS still use WebKit —
-  // treat all iOS browsers as Safari-memory-class.
+  // Chrome/Chromium/Edge/Firefox on iOS all use WebKit — treat all iOS as Safari-memory-class.
   if (isIOS) return true
   return /Safari/i.test(ua) && !/Chrome|Chromium|Edg|OPR|Firefox/i.test(ua)
 }
@@ -96,6 +108,8 @@ export function buildDeviceProfile(params: {
   hasWebGPU: boolean
   webgpuSoftware: boolean
   deviceMemoryGb: number | null
+  hasWorker?: boolean
+  epOverride?: 'wasm' | 'webgpu' | null
 }): DeviceProfile {
   const isIOS = detectIOS(params.userAgent, params.maxTouchPoints)
   const isSafari = detectSafari(params.userAgent, isIOS)
@@ -110,8 +124,15 @@ export function buildDeviceProfile(params: {
     (params.deviceMemoryGb !== null && params.deviceMemoryGb < 4) ||
     params.webgpuSoftware
 
-  // Safari/iOS WebGPU + ORT spikes GPU/unified RAM; WASM is predictable and bounded.
-  const forceWasmML = isIOS || isSafari
+  // iOS 26 Safari exposes navigator.gpu, but ORT Web's WebGPU EP currently leaks
+  // GPU-process memory / crashes tabs on iOS 26 WebKit (and unified memory still
+  // peaks higher during JS->WASM->GPU upload). Default to WASM unless overridden
+  // via `?ep=webgpu` for testing.
+  let forceWasmML = isIOS || isSafari
+  if (params.epOverride === 'webgpu') forceWasmML = false
+  else if (params.epOverride === 'wasm') forceWasmML = true
+
+  const useIsolatedWorkers = params.hasWorker !== false
 
   if (isIOS) {
     return {
@@ -121,11 +142,13 @@ export function buildDeviceProfile(params: {
       hasWebGPU: params.hasWebGPU,
       webgpuSoftware: params.webgpuSoftware,
       preferFallback: true,
-      forceWasmML: true,
+      forceWasmML,
       useTiledDepth: true,
+      lazyDepth: true,
+      useIsolatedWorkers,
       disposeModelsAfterUse: true,
       // Keep desktop-class depth detail (518px via <=336px serialized tiles)
-      // and 256 mesh grid (~3.7 MB geometry) while disposing models before WebGL.
+      // and 256 mesh grid (~3.7 MB geometry) while isolating every model in its own Worker.
       maxTextureEdge: 1536,
       inferenceLongEdge: 518,
       depthTileEdge: 336,
@@ -145,6 +168,8 @@ export function buildDeviceProfile(params: {
       preferFallback: true,
       forceWasmML,
       useTiledDepth: isMobile,
+      lazyDepth: false,
+      useIsolatedWorkers,
       disposeModelsAfterUse: isMobile,
       maxTextureEdge: isMobile ? 1536 : 2048,
       inferenceLongEdge: isMobile ? 518 : 392,
@@ -162,8 +187,10 @@ export function buildDeviceProfile(params: {
     hasWebGPU: params.hasWebGPU,
     webgpuSoftware: params.webgpuSoftware,
     preferFallback: false,
-    forceWasmML: false,
+    forceWasmML,
     useTiledDepth: false,
+    lazyDepth: false,
+    useIsolatedWorkers,
     disposeModelsAfterUse: false,
     maxTextureEdge: 3072,
     inferenceLongEdge: 518,
@@ -174,65 +201,86 @@ export function buildDeviceProfile(params: {
   }
 }
 
+export function summarizeDeviceProfile(profile: DeviceProfile): string {
+  const os = profile.isIOS ? 'iOS' : profile.isMobile ? 'Mobile' : 'Desktop'
+  const browser = profile.isSafari ? 'WebKit' : 'Browser'
+  const gpu = profile.hasWebGPU
+    ? profile.webgpuSoftware
+      ? 'WebGPU(sw)'
+      : 'WebGPU'
+    : 'no-WebGPU'
+  const ep = profile.forceWasmML ? 'wasm' : 'webgpu|wasm'
+  return `${os}/${browser} · ${gpu} · EP:${ep} · workers:${profile.useIsolatedWorkers ? 'isolated' : 'main'}`
+}
+
 export async function detectDevice(): Promise<DeviceProfile> {
+  const epOverride = getEpOverride()
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent : ''
+  const maxTouchPoints =
+    typeof navigator !== 'undefined' &&
+    typeof navigator.maxTouchPoints === 'number'
+      ? navigator.maxTouchPoints
+      : 0
+  const isIOS = detectIOS(ua, maxTouchPoints)
+
   let hasWebGPU = false
   let webgpuSoftware = false
-  try {
-    hasWebGPU = typeof navigator !== 'undefined' && 'gpu' in navigator
-    if (hasWebGPU) {
-      const gpu = (navigator as Navigator & { gpu?: GPU }).gpu
-      const raw = await gpu?.requestAdapter({
-        powerPreference: 'high-performance',
-      })
-      const adapter = raw as unknown as LooseAdapter | null | undefined
-      hasWebGPU = Boolean(adapter)
-      if (adapter) {
-        // GPUAdapterInfo fields are prototype getters — do NOT object-spread
-        // them (spread yields {}); read each property explicitly.
-        let rawInfo: GpuInfo | undefined = adapter.info
-        if (!rawInfo && typeof adapter.requestAdapterInfo === 'function') {
-          try {
-            rawInfo = await adapter.requestAdapterInfo()
-          } catch {
-            /* ignore */
-          }
-        }
-        const info: GpuInfo = {
-          vendor: rawInfo?.vendor,
-          architecture: rawInfo?.architecture,
-          description: rawInfo?.description,
-          device: rawInfo?.device,
-        }
-        webgpuSoftware = looksLikeSoftwareGpu({
-          vendor: info.vendor,
-          architecture: info.architecture,
-          description: info.description,
-          device: info.device,
-          isFallbackAdapter: Boolean(adapter.isFallbackAdapter),
+  // Skip probing navigator.gpu on iOS unless `?ep=webgpu` is explicitly requested:
+  // avoids initializing WebKit's GPU/Metal WebGPU process unnecessarily.
+  if (!isIOS || epOverride === 'webgpu') {
+    try {
+      hasWebGPU = typeof navigator !== 'undefined' && 'gpu' in navigator
+      if (hasWebGPU) {
+        const gpu = (navigator as Navigator & { gpu?: GPU }).gpu
+        const raw = await gpu?.requestAdapter({
+          powerPreference: 'high-performance',
         })
+        const adapter = raw as unknown as LooseAdapter | null | undefined
+        hasWebGPU = Boolean(adapter)
+        if (adapter) {
+          let rawInfo: GpuInfo | undefined = adapter.info
+          if (!rawInfo && typeof adapter.requestAdapterInfo === 'function') {
+            try {
+              rawInfo = await adapter.requestAdapterInfo()
+            } catch {
+              /* ignore */
+            }
+          }
+          const info: GpuInfo = {
+            vendor: rawInfo?.vendor,
+            architecture: rawInfo?.architecture,
+            description: rawInfo?.description,
+            device: rawInfo?.device,
+          }
+          webgpuSoftware = looksLikeSoftwareGpu({
+            vendor: info.vendor,
+            architecture: info.architecture,
+            description: info.description,
+            device: info.device,
+            isFallbackAdapter: Boolean(adapter.isFallbackAdapter),
+          })
+        }
       }
+    } catch {
+      hasWebGPU = false
+      webgpuSoftware = false
     }
-  } catch {
-    hasWebGPU = false
-    webgpuSoftware = false
   }
 
   return buildDeviceProfile({
-    userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : '',
-    maxTouchPoints:
-      typeof navigator !== 'undefined' &&
-      typeof navigator.maxTouchPoints === 'number'
-        ? navigator.maxTouchPoints
-        : 0,
+    userAgent: ua,
+    maxTouchPoints,
     innerWidth: typeof window !== 'undefined' ? window.innerWidth : 1280,
     hasWebGPU,
     webgpuSoftware,
     deviceMemoryGb: estimateDeviceMemoryGb(),
+    hasWorker: typeof Worker !== 'undefined',
+    epOverride,
   })
 }
 
 export function tierForProfile(profile: DeviceProfile): QualityTier {
-  // Desktop and tiled-chunked iOS both target desktop quality (Base q8) first,
+  // Desktop and isolated-worker tiled iOS both target desktop quality (Base q8) first,
   // with automatic graceful fallback to Small fp16 inside estimateDepth if OOM.
   if (profile.isIOS) return 'quality'
   return profile.preferFallback ? 'fallback' : 'quality'

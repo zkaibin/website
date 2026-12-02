@@ -6,6 +6,9 @@ import react from '@vitejs/plugin-react'
 export default defineConfig({
   base: '/website/',
   plugins: [react()],
+  worker: {
+    format: 'es',
+  },
   optimizeDeps: {
     exclude: ['@huggingface/transformers', 'onnxruntime-web'],
   },

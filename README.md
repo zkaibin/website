@@ -32,15 +32,17 @@ No custom domain. Project site URL: https://zkaibin.github.io/website/ (not `zka
 | **Quality (default)** | Depth Anything V2 **Base** (`onnx-community/depth-anything-v2-base-ONNX`, q8) | ~103 MB | Desktop and tiled-chunked iOS |
 | **Fallback** | Depth Anything V2 **Small** (`onnx-community/depth-anything-v2-small-ONNX`, fp16) | ~50 MB | Low-memory fallback or if Base fails (OOM / unsupported ops) |
 
-## Serialized iPhone Safari memory architecture (~1.1 GB cap)
+## Serialized iPhone Safari memory architecture (~1.0–1.5 GB cap)
 
-To preserve desktop quality (518px depth detail + 256³ TripoSR mesh) under iPhone Safari's ~1.1 GB jetsam cap:
+To preserve desktop quality (518px depth detail + 256³ TripoSR mesh) under iPhone Safari / iOS Chrome's WebKit jetsam limit:
 
-- **Tiled depth estimation (`depthTiling.ts`)**: Runs a global coarse pass (`<=336px`, ~5.6× smaller ViT attention peak than 518px) followed by overlapping fine tiles aligned with least-squares affine scale/shift and raised-cosine feather blending, then immediately disposes the depth session before WebGL allocates buffers.
-- **Single-buffer binary downloads (`memory.ts`)**: Streams large ONNX weights directly into one pre-allocated `Uint8Array(Content-Length)`, eliminating the 2× chunk-concatenation peak (~485 MB saved on TripoSR, ~94 MB saved on BiRefNet).
-- **Strict stage serialization & disposal**: Unmounts `DepthViewer` (with `renderer.forceContextLoss()`) before ML loads; disposes depth → matte → TripoSR encoder → decoder in order with explicit canvas zeroing (`width = height = 0`) and multi-frame GC settle pauses.
+- **Ephemeral per-stage Web Workers (`src/workers/`)**: Runs Depth Anything V2, subject matte (BiRefNet Lite / U²-Net-p), TripoSR encoder, and TripoSR decoder each inside its own dedicated Web Worker and calls `worker.terminate()` immediately afterward. Because WebAssembly linear memory never shrinks inside a living instance, terminating each worker is the only way WebKit unmaps 100% of that model's WASM heap before the next stage allocates.
+- **Lazy depth on iOS**: Photo upload opens a zero-WebGL, zero-ML 2D preview so **On-device 3D** and **Cloud GLB** start with 0 MB of depth WASM. Users can still opt in to **Depth parallax** (5-chunk tiled depth inside an isolated worker).
+- **Tiled depth estimation (`depthTiling.ts`)**: Runs a global coarse pass (`<=336px`, ~5.6× smaller ViT attention peak than 518px) followed by overlapping fine tiles aligned with least-squares affine scale/shift and raised-cosine feather blending.
+- **Single-buffer binary downloads (`memory.ts`)**: Streams large ONNX weights directly into one pre-allocated `Uint8Array(Content-Length)`, eliminating the 2× chunk-concatenation peak (~461 MB saved on TripoSR, ~94 MB saved on BiRefNet).
 - **Watertight Z-slab 256³ marching cubes (`marchingCubes.ts`)**: Streams fine 256³ density refinement and marching cubes in 16-slice Z-slabs (~4.4 MB slab vs ~67 MB full volume) with a sliding 2-slice topological integer vertex cache (<100 KB vs ~150 MB string map), producing a bit-for-bit identical 256³ mesh.
-- **Note on iOS Safari hard constraint**: `triplane_q8.onnx.data` is a single ~485 MB file; during ONNX Runtime WASM session creation, Emscripten temporarily holds external data alongside parsed weights near Safari's jetsam ceiling on older/lower-RAM iPhones. **Cloud GLB** and **Local server 3D** remain one tap away if a device cannot fit the single encoder file.
+- **Crash-resume breadcrumb & `?debug=1` HUD (`diagnostics.ts`, `DebugOverlay.tsx`)**: Persists the active stage to `localStorage` before each heavy step so an OS tab kill shows **"Last run crashed at: `<stage>`"** on reload with a copyable report. Append `?debug=1` to view the live stage, active/terminated worker, EP, and available memory signals (`?ep=webgpu` / `?ep=wasm` overrides execution provider for testing).
+- **Hard iOS Safari constraint**: `triplane_q8.onnx.data` is a single ~461 MB weight file; during ONNX Runtime WASM `InferenceSession.create()`, JS externalData (461 MB) and parsed WASM weights (~500–560 MB) briefly overlap (~1.03–1.09 GB total on a clean worker tab). Dropping below ~1.0 GB would require hosting a smaller int4 or split DINOv1 + transformer TripoSR ONNX model; **Cloud GLB** and **Local server 3D** remain one tap away.
 
 Attribution: [Depth Anything V2](https://github.com/DepthAnything/Depth-Anything-V2) (Apache-2.0); [BiRefNet](https://github.com/ZhengPeng7/BiRefNet) (MIT); [U²-Net](https://github.com/xuebinqin/U-2-Net) (Apache-2.0); [TripoSR](https://github.com/VAST-AI-Research/TripoSR) / [cgb/triposr-onnx-webgpu](https://huggingface.co/cgb/triposr-onnx-webgpu) (MIT / Apache-2.0); ONNX ports by onnx-community / studioludens / edgetools / cgb.
 

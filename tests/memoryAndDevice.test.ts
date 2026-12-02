@@ -130,6 +130,8 @@ describe('iPhone Safari vs Desktop profile parity', () => {
   it('configures iPhone Safari for serialized chunked desktop-quality parity', () => {
     assert.equal(iphoneProfile.isIOS, true)
     assert.equal(iphoneProfile.useTiledDepth, true)
+    assert.equal(iphoneProfile.lazyDepth, true)
+    assert.equal(iphoneProfile.useIsolatedWorkers, true)
     assert.equal(iphoneProfile.disposeModelsAfterUse, true)
     assert.equal(iphoneProfile.forceWasmML, true)
     // Desktop-parity quality targets
@@ -144,11 +146,26 @@ describe('iPhone Safari vs Desktop profile parity', () => {
     assert.ok(iphoneProfile.depthTileEdge < desktopProfile.depthTileEdge)
     assert.ok(tripoSlabCellsFor(iphoneProfile) < tripoSlabCellsFor(desktopProfile))
     assert.ok(tripoBatchSizeFor(iphoneProfile) < tripoBatchSizeFor(desktopProfile))
+
+    // Explicit ?ep=webgpu override flips forceWasmML for testing on iOS 26
+    const iosWebGpuOverride = buildDeviceProfile({
+      userAgent:
+        'Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1',
+      maxTouchPoints: 5,
+      innerWidth: 390,
+      hasWebGPU: true,
+      webgpuSoftware: false,
+      deviceMemoryGb: null,
+      epOverride: 'webgpu',
+    })
+    assert.equal(iosWebGpuOverride.forceWasmML, false)
   })
 
   it('keeps desktop fast single-pass WebGPU path intact', () => {
     assert.equal(desktopProfile.isIOS, false)
     assert.equal(desktopProfile.useTiledDepth, false)
+    assert.equal(desktopProfile.lazyDepth, false)
+    assert.equal(desktopProfile.useIsolatedWorkers, true)
     assert.equal(desktopProfile.forceWasmML, false)
     assert.equal(tierForProfile(desktopProfile), 'quality')
     assert.equal(desktopProfile.maxTextureEdge, 3072)
