@@ -10,6 +10,7 @@
 import type { DeviceProfile } from '../lib/device'
 import type { TripoProgress } from '../lib/tripoSR'
 import { fetchBinarySingleBuffer, settleMemory } from '../lib/memory'
+import { rewriteAttentionQChunks } from '../lib/onnxAttentionChunker'
 
 export interface TripoEncoderRequest {
   imageTensor: Float32Array
@@ -90,6 +91,22 @@ ctx.onmessage = async (ev: MessageEvent<TripoEncoderRequest>) => {
       },
     )
 
+    // On WASM / constrained devices, rewrite unfused 16×3072×3072 fp32 attention
+    // blocks into 32 Q-chunks (3072 / 32 = 96 queries/chunk), dropping encoder WASM
+    // inference peak from ~1,757 MB down to ~962 MB with ~5e-7 numerical parity.
+    if (!useGpu || constrained) {
+      postStage(
+        'tripo:encoder:patch-attention',
+        'Rewriting attention into 32 Q-chunks for low WASM peak',
+      )
+      const patched = rewriteAttentionQChunks(onnxBytes, 32)
+      onnxBytes = patched.bytes
+      postStage(
+        'tripo:encoder:patch-attention',
+        `Q-chunked ${patched.rewrittenBlocks} attention blocks (×${patched.numChunks})`,
+      )
+    }
+
     postStage(
       'tripo:encoder:create-session',
       `Creating ORT session (${useGpu ? 'webgpu|wasm' : 'wasm'})`,
@@ -119,10 +136,11 @@ ctx.onmessage = async (ev: MessageEvent<TripoEncoderRequest>) => {
     const makeOptions = (providers: string[]): Record<string, unknown> => {
       const opts: Record<string, unknown> = {
         executionProviders: providers,
+        executionMode: 'sequential',
         extra: { session: { disable_quant_qdq: '1' } },
         externalData: externalDataEntries,
         // Keep enableMemPattern=true and graphOptimizationLevel='all' so ORT reuses
-        // activation buffers across layers (measured ~131 MB lower WASM peak).
+        // activation buffers across layers & Q-chunks.
         enableMemPattern: true,
         graphOptimizationLevel: 'all',
       }
