@@ -79,10 +79,10 @@ def info(
 async def create_glb(
   image: UploadFile = File(..., description='JPEG/PNG/WebP photo'),
   resolution: int = Query(
-    96,
+    192,
     ge=48,
-    le=160,
-    description='Marching-cubes grid (96 default, 128 higher quality / slower)',
+    le=256,
+    description='Adaptive marching-cubes grid (192 default, 256 higher quality)',
   ),
   authorization: Annotated[str | None, Header()] = None,
 ) -> Response:
