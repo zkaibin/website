@@ -241,10 +241,12 @@ ctx.onmessage = async (ev: MessageEvent<TripoDecoderRequest>) => {
     }
 
     const makeOpts = (providers: string[]): Record<string, unknown> => {
-      const opts: Record<string, unknown> = { executionProviders: providers }
+      const opts: Record<string, unknown> = {
+        executionProviders: providers,
+        enableMemPattern: true,
+      }
       if (constrained) {
         opts.enableCpuMemArena = false
-        opts.enableMemPattern = false
       }
       return opts
     }

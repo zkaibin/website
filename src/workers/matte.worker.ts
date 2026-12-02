@@ -140,10 +140,12 @@ ctx.onmessage = async (ev: MessageEvent<MatteWorkerRequest>) => {
     const lowPeak = profile.isIOS || profile.forceWasmML || profile.isMobile
 
     const makeOpts = (providers: string[]): Record<string, unknown> => {
-      const opts: Record<string, unknown> = { executionProviders: providers }
+      const opts: Record<string, unknown> = {
+        executionProviders: providers,
+        enableMemPattern: true,
+      }
       if (lowPeak) {
         opts.enableCpuMemArena = false
-        opts.enableMemPattern = false
       }
       return opts
     }

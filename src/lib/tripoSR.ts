@@ -836,11 +836,11 @@ async function runEncoderMainThread(
       executionProviders: providers,
       extra: { session: { disable_quant_qdq: '1' } },
       externalData: extData,
+      enableMemPattern: true,
+      graphOptimizationLevel: 'all',
     }
     if (constrained) {
       opts.enableCpuMemArena = false
-      opts.enableMemPattern = false
-      opts.graphOptimizationLevel = 'basic'
     }
     return opts
   }

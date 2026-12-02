@@ -117,11 +117,14 @@ function disposeTensor(t: OrtTensor | null | undefined): void {
 }
 
 /**
- * BiRefNet Lite (~94 MB) runs in its own ephemeral Web Worker (terminated right
- * afterward so 0 MB of WASM carries over to TripoSR), so both desktop and iOS
- * attempt it first with automatic fallback to U²-Net-p on failure.
+ * BiRefNet Lite 512 fp16 peaks at ~2,138 MB of WebAssembly.Memory during CPU/WASM
+ * inference (unavoidable jetsam at `matte:infer` on iPhone Safari/WebKit).
+ * Desktop/WebGPU keeps BiRefNet Lite; iOS/WASM-forced paths use U²-Net-p (~219 MB WASM).
  */
-export function canUseBiRefNet(_profile: DeviceProfile): boolean {
+export function canUseBiRefNet(profile: DeviceProfile): boolean {
+  if (profile.isIOS || profile.forceWasmML) {
+    return false
+  }
   const nav =
     typeof navigator !== 'undefined'
       ? (navigator as Navigator & { deviceMemory?: number })
@@ -346,10 +349,13 @@ async function estimateSubjectMatteMainThread(
       !profile.forceWasmML && profile.hasWebGPU && !profile.webgpuSoftware
     const lowPeak = profile.isIOS || profile.forceWasmML || profile.isMobile
     const makeOpts = (providers: string[]): Record<string, unknown> => {
-      const opts: Record<string, unknown> = { executionProviders: providers }
+      const opts: Record<string, unknown> = {
+        executionProviders: providers,
+        // Keep enableMemPattern=true so ORT reuses activation buffers across layers.
+        enableMemPattern: true,
+      }
       if (lowPeak) {
         opts.enableCpuMemArena = false
-        opts.enableMemPattern = false
       }
       return opts
     }
