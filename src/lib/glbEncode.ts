@@ -9,6 +9,23 @@ export interface GlbMeshBuffers {
   indices: Uint32Array
 }
 
+export interface GlbTexturedMeshBuffers {
+  /** Y-up vertex positions [vertCount * 3] */
+  positions: Float32Array
+  /** Smooth Y-up vertex normals [vertCount * 3] */
+  normals: Float32Array
+  /** UV texture coordinates [vertCount * 2] in 0..1 */
+  uvs: Float32Array
+  /** Triangle indices [triCount * 3] */
+  indices: Uint32Array
+  /** Encoded image bytes (image/jpeg or image/png) */
+  textureBytes: Uint8Array
+  /** MIME type of textureBytes (default 'image/jpeg') */
+  mimeType?: 'image/jpeg' | 'image/png'
+  /** PBR roughness factor (default 0.58 — smooth satin figurine sheen) */
+  roughnessFactor?: number
+}
+
 function align4(n: number): number {
   return (n + 3) & ~3
 }
@@ -155,7 +172,7 @@ export function encodeGlb(solid: GlbMeshBuffers): ArrayBuffer {
         pbrMetallicRoughness: {
           baseColorFactor: [1, 1, 1, 1],
           metallicFactor: 0,
-          roughnessFactor: 0.92,
+          roughnessFactor: 0.58,
         },
       },
     ],
@@ -237,6 +254,191 @@ export function encodeGlb(solid: GlbMeshBuffers): ArrayBuffer {
   // BIN chunk
   view.setUint32(o, binLength, true)
   view.setUint32(o + 4, 0x004e4942, true) // BIN\0
+  u8.set(binU8, o + 8)
+
+  return out
+}
+
+/**
+ * Encode a glTF 2.0 binary (GLB) with smooth NORMALs, TEXCOORD_0 UVs, an embedded
+ * baseColorTexture image (JPEG/PNG), and satin PBR material parameters.
+ */
+export function encodeTexturedGlb(mesh: GlbTexturedMeshBuffers): ArrayBuffer {
+  const vertCount = mesh.positions.length / 3
+  const indexCount = mesh.indices.length
+  if (vertCount < 3 || indexCount < 3) {
+    throw new Error('Solid mesh is empty — nothing to export.')
+  }
+  if (mesh.uvs.length < vertCount * 2) {
+    throw new Error('UV coordinates are shorter than positions.')
+  }
+  if (mesh.textureBytes.byteLength === 0) {
+    throw new Error('Texture image buffer is empty.')
+  }
+
+  const normals =
+    mesh.normals.length >= vertCount * 3
+      ? mesh.normals
+      : computeVertexNormals(mesh.positions, mesh.indices)
+
+  const posBytes = mesh.positions.byteLength
+  const normBytes = normals.byteLength
+  const uvBytes = mesh.uvs.byteLength
+  const idxBytes = mesh.indices.byteLength
+  const imgBytes = mesh.textureBytes.byteLength
+
+  const posOffset = 0
+  const normOffset = align4(posOffset + posBytes)
+  const uvOffset = align4(normOffset + normBytes)
+  const idxOffset = align4(uvOffset + uvBytes)
+  const imgOffset = align4(idxOffset + idxBytes)
+  const binLength = align4(imgOffset + imgBytes)
+
+  const bin = new ArrayBuffer(binLength)
+  const binU8 = new Uint8Array(bin)
+  binU8.set(
+    new Uint8Array(mesh.positions.buffer, mesh.positions.byteOffset, posBytes),
+    posOffset,
+  )
+  binU8.set(
+    new Uint8Array(normals.buffer, normals.byteOffset, normBytes),
+    normOffset,
+  )
+  binU8.set(
+    new Uint8Array(mesh.uvs.buffer, mesh.uvs.byteOffset, uvBytes),
+    uvOffset,
+  )
+  binU8.set(
+    new Uint8Array(mesh.indices.buffer, mesh.indices.byteOffset, idxBytes),
+    idxOffset,
+  )
+  binU8.set(mesh.textureBytes, imgOffset)
+
+  let minX = Infinity
+  let minY = Infinity
+  let minZ = Infinity
+  let maxX = -Infinity
+  let maxY = -Infinity
+  let maxZ = -Infinity
+  for (let i = 0; i < vertCount; i++) {
+    const x = mesh.positions[i * 3]!
+    const y = mesh.positions[i * 3 + 1]!
+    const z = mesh.positions[i * 3 + 2]!
+    if (x < minX) minX = x
+    if (y < minY) minY = y
+    if (z < minZ) minZ = z
+    if (x > maxX) maxX = x
+    if (y > maxY) maxY = y
+    if (z > maxZ) maxZ = z
+  }
+
+  const json = {
+    asset: { version: '2.0', generator: 'Photo3D' },
+    scenes: [{ nodes: [0] }],
+    scene: 0,
+    nodes: [{ mesh: 0 }],
+    samplers: [
+      {
+        magFilter: 9729, // LINEAR
+        minFilter: 9987, // LINEAR_MIPMAP_LINEAR
+        wrapS: 33071, // CLAMP_TO_EDGE
+        wrapT: 33071,
+      },
+    ],
+    images: [
+      {
+        bufferView: 4,
+        mimeType: mesh.mimeType ?? 'image/jpeg',
+      },
+    ],
+    textures: [{ sampler: 0, source: 0 }],
+    materials: [
+      {
+        name: 'TripoSRTextured',
+        pbrMetallicRoughness: {
+          baseColorTexture: { index: 0 },
+          baseColorFactor: [1, 1, 1, 1],
+          metallicFactor: 0,
+          roughnessFactor: mesh.roughnessFactor ?? 0.58,
+        },
+      },
+    ],
+    meshes: [
+      {
+        primitives: [
+          {
+            attributes: { POSITION: 0, NORMAL: 1, TEXCOORD_0: 2 },
+            indices: 3,
+            material: 0,
+            mode: 4,
+          },
+        ],
+      },
+    ],
+    accessors: [
+      {
+        bufferView: 0,
+        componentType: 5126,
+        count: vertCount,
+        type: 'VEC3',
+        max: [maxX, maxY, maxZ],
+        min: [minX, minY, minZ],
+      },
+      {
+        bufferView: 1,
+        componentType: 5126,
+        count: vertCount,
+        type: 'VEC3',
+      },
+      {
+        bufferView: 2,
+        componentType: 5126,
+        count: vertCount,
+        type: 'VEC2',
+      },
+      {
+        bufferView: 3,
+        componentType: 5125,
+        count: indexCount,
+        type: 'SCALAR',
+      },
+    ],
+    bufferViews: [
+      { buffer: 0, byteOffset: posOffset, byteLength: posBytes, target: 34962 },
+      { buffer: 0, byteOffset: normOffset, byteLength: normBytes, target: 34962 },
+      { buffer: 0, byteOffset: uvOffset, byteLength: uvBytes, target: 34962 },
+      { buffer: 0, byteOffset: idxOffset, byteLength: idxBytes, target: 34963 },
+      { buffer: 0, byteOffset: imgOffset, byteLength: imgBytes },
+    ],
+    buffers: [{ byteLength: binLength }],
+  }
+
+  let jsonBytes = encodeJson(json)
+  const jsonPadding = align4(jsonBytes.length) - jsonBytes.length
+  if (jsonPadding) {
+    const padded = new Uint8Array(jsonBytes.length + jsonPadding)
+    padded.set(jsonBytes)
+    padded.fill(0x20, jsonBytes.length)
+    jsonBytes = padded
+  }
+
+  const totalLength = 12 + 8 + jsonBytes.length + 8 + binLength
+  const out = new ArrayBuffer(totalLength)
+  const view = new DataView(out)
+  const u8 = new Uint8Array(out)
+
+  view.setUint32(0, 0x46546c67, true)
+  view.setUint32(4, 2, true)
+  view.setUint32(8, totalLength, true)
+
+  let o = 12
+  view.setUint32(o, jsonBytes.length, true)
+  view.setUint32(o + 4, 0x4e4f534a, true)
+  u8.set(jsonBytes, o + 8)
+  o += 8 + jsonBytes.length
+
+  view.setUint32(o, binLength, true)
+  view.setUint32(o + 4, 0x004e4942, true)
   u8.set(binU8, o + 8)
 
   return out

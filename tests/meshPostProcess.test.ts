@@ -1,0 +1,170 @@
+import { describe, it } from 'node:test'
+import assert from 'node:assert/strict'
+import { marchingCubesBox } from '../src/lib/marchingCubes.ts'
+import {
+  buildTexturedMesh,
+  calibrateTripoColors,
+  computeCreviceAo,
+  computeSmoothVertexNormals,
+} from '../src/lib/meshPostProcess.ts'
+import { encodeTexturedGlb } from '../src/lib/glbEncode.ts'
+
+/** Build a closed smooth double-lobed overlapping test mesh in TripoSR native coords (+X front, +Y right, +Z up). */
+function buildNativeTestMesh() {
+  const n = 36
+  const vol = new Float32Array(n * n * n)
+  const slice = n * n
+  for (let z = 0; z < n; z++) {
+    const wz = -0.87 + (z / (n - 1)) * 1.74
+    for (let y = 0; y < n; y++) {
+      const wy = -0.87 + (y / (n - 1)) * 1.74
+      for (let x = 0; x < n; x++) {
+        const wx = -0.87 + (x / (n - 1)) * 1.74
+        // At iso=20, effective radii are 0.35 and 0.33 with center spacing 0.44 -> deep concave waist!
+        const d1 = Math.hypot(wx, wy - 0.22, wz)
+        const d2 = Math.hypot(wx, wy + 0.22, wz)
+        vol[z * slice + y * n + x] = Math.max(80 * (0.6 - d1), 80 * (0.58 - d2))
+      }
+    }
+  }
+  const step = 1.74 / (n - 1)
+  return marchingCubesBox(vol, n, n, n, 20, -0.87, -0.87, -0.87, step)
+}
+
+describe('meshPostProcess & textured GLB export', () => {
+  it('calibrates muted TripoSR colors toward vibrant reference photo contrast and chroma', () => {
+    const count = 400
+    const tripo = new Float32Array(count * 3)
+    const photo = new Float32Array(count * 3)
+    const weights = new Float32Array(count)
+    for (let i = 0; i < count; i++) {
+      const t = i / (count - 1)
+      // Muted TripoSR range [0.25, 0.72]
+      tripo[i * 3] = 0.28 + 0.44 * t
+      tripo[i * 3 + 1] = 0.25 + 0.35 * t
+      tripo[i * 3 + 2] = 0.26 + 0.3 * t
+      // Vivid photo range [0.06, 0.96] with stronger orange chroma
+      photo[i * 3] = 0.08 + 0.88 * t
+      photo[i * 3 + 1] = 0.06 + 0.56 * t
+      photo[i * 3 + 2] = 0.05 + 0.24 * t
+      weights[i] = 0.9
+    }
+    const calibrated = calibrateTripoColors(tripo, photo, weights)
+    // Dark end should deepen toward photo darks; bright end should lift toward photo highlights
+    assert.ok(calibrated[0]! < tripo[0]!, 'darks should deepen toward photo black-point')
+    assert.ok(
+      calibrated[(count - 1) * 3]! > tripo[(count - 1) * 3]!,
+      'highlights should lift toward photo white-point',
+    )
+    for (let i = 0; i < calibrated.length; i++) {
+      assert.ok(calibrated[i]! >= 0 && calibrated[i]! <= 1)
+    }
+  })
+
+  it('computes bounded multi-scale crevice AO that darkens concave seams', () => {
+    const mesh = buildNativeTestMesh()
+    const normals = computeSmoothVertexNormals(mesh.positions, mesh.indices)
+    const ao = computeCreviceAo(mesh.positions, mesh.indices, normals)
+    assert.equal(ao.length, mesh.positions.length / 3)
+    let minAo = Infinity
+    let maxAo = -Infinity
+    for (let i = 0; i < ao.length; i++) {
+      const v = ao[i]!
+      assert.ok(Number.isFinite(v))
+      assert.ok(v >= 0.72 - 1e-6 && v <= 1.04 + 1e-6)
+      if (v < minAo) minAo = v
+      if (v > maxAo) maxAo = v
+    }
+    // The pinch crease between the two merged spheres should register genuine crevice darkening
+    assert.ok(minAo < 0.96, `expected crevice darkening < 0.96, got ${minAo}`)
+  })
+
+  it('bakes a 10-chart UV texture atlas and encodes a valid textured glTF 2.0 GLB', () => {
+    const mesh = buildNativeTestMesh()
+    const vertCount = mesh.positions.length / 3
+    const tripoColors = new Float32Array(vertCount * 3)
+    for (let i = 0; i < vertCount; i++) {
+      tripoColors[i * 3] = 0.65
+      tripoColors[i * 3 + 1] = 0.42
+      tripoColors[i * 3 + 2] = 0.28
+    }
+
+    // Build a synthetic front photo matching the double-sphere projection (camDist=1.9, fov=40°)
+    const projSize = 256
+    const projRgb = new Uint8Array(projSize * projSize * 3)
+    const projAlpha = new Uint8Array(projSize * projSize)
+    const focal = 0.5 / Math.tan((40 * Math.PI) / 360)
+    for (let i = 0; i < vertCount; i++) {
+      const x = mesh.positions[i * 3]!
+      const y = mesh.positions[i * 3 + 1]!
+      const z = mesh.positions[i * 3 + 2]!
+      const u = 0.5 + (y / (1.9 - x)) * focal
+      const v = 0.5 + (-z / (1.9 - x)) * focal
+      const px = Math.max(0, Math.min(projSize - 1, Math.round(u * (projSize - 1))))
+      const py = Math.max(0, Math.min(projSize - 1, Math.round(v * (projSize - 1))))
+      for (let dy = -2; dy <= 2; dy++) {
+        for (let dx = -2; dx <= 2; dx++) {
+          const nx = px + dx
+          const ny = py + dy
+          if (nx < 0 || ny < 0 || nx >= projSize || ny >= projSize) continue
+          const idx = ny * projSize + nx
+          projAlpha[idx] = 255
+          projRgb[idx * 3] = 245
+          projRgb[idx * 3 + 1] = 115
+          projRgb[idx * 3 + 2] = 30
+        }
+      }
+    }
+
+    const baked = buildTexturedMesh({
+      positionsNative: mesh.positions,
+      indices: mesh.indices,
+      tripoColors,
+      projRgb,
+      projAlpha,
+      projSize,
+      atlasSize: 512,
+    })
+
+    assert.ok(baked.alignmentIoU > 0.65, `expected strong front alignment IoU, got ${baked.alignmentIoU}`)
+    assert.equal(baked.indices.length, mesh.indices.length)
+    assert.equal(baked.atlasRgba.length, 512 * 512 * 4)
+
+    const outVerts = baked.positions.length / 3
+    assert.equal(baked.normals.length, outVerts * 3)
+    assert.equal(baked.uvs.length, outVerts * 2)
+    for (let i = 0; i < baked.uvs.length; i++) {
+      const uv = baked.uvs[i]!
+      assert.ok(Number.isFinite(uv) && uv >= 0 && uv <= 1, `UV out of range: ${uv}`)
+    }
+
+    // Verify textured GLB encoding and glTF JSON structure
+    const fakeJpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0xff, 0xd9])
+    const glbBuf = encodeTexturedGlb({
+      positions: baked.positions,
+      normals: baked.normals,
+      uvs: baked.uvs,
+      indices: baked.indices,
+      textureBytes: fakeJpeg,
+      mimeType: 'image/jpeg',
+      roughnessFactor: 0.58,
+    })
+    const view = new DataView(glbBuf)
+    assert.equal(view.getUint32(0, true), 0x46546c67) // glTF
+    assert.equal(view.getUint32(4, true), 2)
+    assert.equal(view.getUint32(8, true), glbBuf.byteLength)
+
+    const jsonLen = view.getUint32(12, true)
+    const jsonText = new TextDecoder().decode(new Uint8Array(glbBuf, 20, jsonLen))
+    const doc = JSON.parse(jsonText) as {
+      materials: Array<{ pbrMetallicRoughness: { baseColorTexture?: { index: number }; roughnessFactor: number } }>
+      meshes: Array<{ primitives: Array<{ attributes: Record<string, number> }> }>
+      images: Array<{ mimeType: string }>
+    }
+    assert.equal(doc.materials[0]!.pbrMetallicRoughness.baseColorTexture?.index, 0)
+    assert.equal(doc.materials[0]!.pbrMetallicRoughness.roughnessFactor, 0.58)
+    assert.equal(doc.images[0]!.mimeType, 'image/jpeg')
+    assert.ok('TEXCOORD_0' in doc.meshes[0]!.primitives[0]!.attributes)
+    assert.ok('NORMAL' in doc.meshes[0]!.primitives[0]!.attributes)
+  })
+})

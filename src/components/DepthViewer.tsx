@@ -2,6 +2,7 @@ import { useEffect, useRef, useImperativeHandle, forwardRef } from 'react'
 import * as THREE from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js'
 import { buildDepthGeometry, createPhotoTexture } from '../lib/geometry'
 import { tripoToYUp } from '../lib/glbEncode'
 import { downloadCanvasPng } from '../lib/capture'
@@ -9,8 +10,13 @@ import { downloadCanvasPng } from '../lib/capture'
 /** Client TripoSR solid mesh (full 360° orbit). */
 export interface SolidMeshViewData {
   positions: Float32Array
+  normals?: Float32Array
+  uvs?: Float32Array
   colors: Float32Array
   indices: Uint32Array
+  atlasRgba?: Uint8Array
+  atlasSize?: number
+  alreadyYUp?: boolean
   resolution: number
   modelLabel: string
   modelId: string
@@ -160,6 +166,10 @@ const DepthViewer = forwardRef<DepthViewerHandle, Props>(function DepthViewer(
     )
     renderer.setSize(width, height, false)
     renderer.outputColorSpace = THREE.SRGBColorSpace
+    if (fullOrbit) {
+      renderer.toneMapping = THREE.ACESFilmicToneMapping
+      renderer.toneMappingExposure = 1.05
+    }
     mount.appendChild(renderer.domElement)
     renderer.domElement.style.width = '100%'
     renderer.domElement.style.height = '100%'
@@ -205,14 +215,33 @@ const DepthViewer = forwardRef<DepthViewerHandle, Props>(function DepthViewer(
     let glbCancelled = false
 
     const addStudioLights = () => {
-      const hemi = new THREE.HemisphereLight(0xf2f6ff, 0x1a1c22, 1.05)
+      if (!saveGpuMem) {
+        const pmrem = new THREE.PMREMGenerator(renderer)
+        const envScene = new RoomEnvironment()
+        const envRt = pmrem.fromScene(envScene, 0.04)
+        scene.environment = envRt.texture
+        envScene.dispose()
+        pmrem.dispose()
+        disposables.push(envRt)
+      }
+      const hemi = new THREE.HemisphereLight(
+        0xf6f9ff,
+        0x262a34,
+        saveGpuMem ? 1.35 : 0.85,
+      )
       scene.add(hemi)
-      const key = new THREE.DirectionalLight(0xffffff, 0.85)
-      key.position.set(2.2, 3.4, 2.8)
+      const key = new THREE.DirectionalLight(0xffffff, saveGpuMem ? 1.45 : 1.15)
+      key.position.set(2.2, 3.2, 2.8)
       scene.add(key)
-      const fill = new THREE.DirectionalLight(0xc9d7ff, 0.35)
-      fill.position.set(-2.4, 1.2, -1.6)
+      const fill = new THREE.DirectionalLight(
+        0xd2e0ff,
+        saveGpuMem ? 0.65 : 0.45,
+      )
+      fill.position.set(-2.5, 1.1, 1.4)
       scene.add(fill)
+      const rim = new THREE.DirectionalLight(0xfff1de, saveGpuMem ? 0.55 : 0.4)
+      rim.position.set(0.0, 2.0, -3.0)
+      scene.add(rim)
     }
 
     if (glb) {
@@ -238,26 +267,80 @@ const DepthViewer = forwardRef<DepthViewerHandle, Props>(function DepthViewer(
         },
       )
     } else if (solid) {
-      const oriented = tripoToYUp(solid)
+      addStudioLights()
+      const hasAtlas = Boolean(
+        solid.uvs &&
+          solid.atlasRgba &&
+          solid.atlasSize &&
+          solid.uvs.length >= (solid.positions.length / 3) * 2,
+      )
       const geometry = new THREE.BufferGeometry()
-      geometry.setAttribute(
-        'position',
-        new THREE.BufferAttribute(oriented.positions, 3),
-      )
-      geometry.setAttribute(
-        'color',
-        new THREE.BufferAttribute(oriented.colors, 3),
-      )
-      geometry.setIndex(new THREE.Uint32BufferAttribute(oriented.indices, 1))
-      geometry.computeVertexNormals()
-      geometry.computeBoundingBox()
+      let material: THREE.MeshStandardMaterial
 
-      const material = new THREE.MeshStandardMaterial({
-        vertexColors: true,
-        roughness: 0.92,
-        metalness: 0.0,
-        side: THREE.FrontSide,
-      })
+      if (hasAtlas && solid.uvs && solid.atlasRgba && solid.atlasSize) {
+        geometry.setAttribute(
+          'position',
+          new THREE.BufferAttribute(solid.positions, 3),
+        )
+        if (solid.normals && solid.normals.length === solid.positions.length) {
+          geometry.setAttribute(
+            'normal',
+            new THREE.BufferAttribute(solid.normals, 3),
+          )
+        }
+        geometry.setAttribute('uv', new THREE.BufferAttribute(solid.uvs, 2))
+        geometry.setIndex(new THREE.Uint32BufferAttribute(solid.indices, 1))
+        if (!solid.normals || solid.normals.length !== solid.positions.length) {
+          geometry.computeVertexNormals()
+        }
+        geometry.computeBoundingBox()
+
+        const atlasTex = new THREE.DataTexture(
+          solid.atlasRgba,
+          solid.atlasSize,
+          solid.atlasSize,
+          THREE.RGBAFormat,
+        )
+        atlasTex.colorSpace = THREE.SRGBColorSpace
+        atlasTex.flipY = false
+        atlasTex.wrapS = THREE.ClampToEdgeWrapping
+        atlasTex.wrapT = THREE.ClampToEdgeWrapping
+        atlasTex.magFilter = THREE.LinearFilter
+        atlasTex.minFilter = saveGpuMem
+          ? THREE.LinearFilter
+          : THREE.LinearMipmapLinearFilter
+        atlasTex.generateMipmaps = !saveGpuMem
+        atlasTex.needsUpdate = true
+        disposables.push(atlasTex)
+
+        material = new THREE.MeshStandardMaterial({
+          map: atlasTex,
+          roughness: 0.58,
+          metalness: 0.0,
+          side: THREE.FrontSide,
+        })
+      } else {
+        const oriented = solid.alreadyYUp ? solid : tripoToYUp(solid)
+        geometry.setAttribute(
+          'position',
+          new THREE.BufferAttribute(oriented.positions, 3),
+        )
+        geometry.setAttribute(
+          'color',
+          new THREE.BufferAttribute(oriented.colors, 3),
+        )
+        geometry.setIndex(new THREE.Uint32BufferAttribute(oriented.indices, 1))
+        geometry.computeVertexNormals()
+        geometry.computeBoundingBox()
+
+        material = new THREE.MeshStandardMaterial({
+          vertexColors: true,
+          roughness: 0.58,
+          metalness: 0.0,
+          side: THREE.FrontSide,
+        })
+      }
+
       const solidMesh = new THREE.Mesh(geometry, material)
 
       if (geometry.boundingBox) {
@@ -271,15 +354,6 @@ const DepthViewer = forwardRef<DepthViewerHandle, Props>(function DepthViewer(
 
       scene.add(solidMesh)
       disposables.push(geometry, material)
-
-      scene.add(new THREE.AmbientLight(0xffffff, 2.15))
-      scene.add(new THREE.HemisphereLight(0xf6f9ff, 0x3a404d, 0.45))
-      const key = new THREE.DirectionalLight(0xffffff, 0.65)
-      key.position.set(1.8, 2.8, 3.0)
-      scene.add(key)
-      const fill = new THREE.DirectionalLight(0xdce8ff, 0.25)
-      fill.position.set(-2.2, -0.4, -1.6)
-      scene.add(fill)
     } else if (mesh.depth) {
       const texture = createPhotoTexture(mesh.textureSource, texOpts)
       const geometry = buildDepthGeometry({
