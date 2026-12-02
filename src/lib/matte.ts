@@ -18,7 +18,7 @@ import { updateStageBreadcrumb } from './diagnostics'
 import { runIsolatedWorker } from './workerRunner'
 import type { MatteWorkerRequest, MatteWorkerResult } from '../workers/matte.worker'
 
-export type MatteKind = 'u2netp' | 'birefnet-lite'
+export type MatteKind = 'u2netp' | 'rmbg-1.4' | 'birefnet-lite'
 
 export interface MatteProgress {
   stage: 'download' | 'load' | 'infer' | 'done'
@@ -49,6 +49,9 @@ const MODELS: Record<
     approxMb: number
     size: number
     logits: boolean
+    mean: [number, number, number]
+    std: [number, number, number]
+    preferWasm?: boolean
   }
 > = {
   u2netp: {
@@ -58,6 +61,19 @@ const MODELS: Record<
     approxMb: 4.4,
     size: 320,
     logits: false,
+    mean: [0.485, 0.456, 0.406],
+    std: [0.229, 0.224, 0.225],
+  },
+  'rmbg-1.4': {
+    id: 'briaai/RMBG-1.4',
+    file: 'onnx/model_quantized.onnx',
+    label: 'RMBG-1.4',
+    approxMb: 42.3,
+    size: 1024,
+    logits: false,
+    mean: [0.5, 0.5, 0.5],
+    std: [1, 1, 1],
+    preferWasm: true,
   },
   'birefnet-lite': {
     id: 'studioludens/birefnet-lite-512',
@@ -66,11 +82,10 @@ const MODELS: Record<
     approxMb: 94,
     size: 512,
     logits: true,
+    mean: [0.485, 0.456, 0.406],
+    std: [0.229, 0.224, 0.225],
   },
 }
-
-const MEAN = [0.485, 0.456, 0.406]
-const STD = [0.229, 0.224, 0.225]
 
 type OrtModule = typeof import('onnxruntime-web/webgpu')
 type InferenceSession = import('onnxruntime-web').InferenceSession
@@ -119,7 +134,7 @@ function disposeTensor(t: OrtTensor | null | undefined): void {
 /**
  * BiRefNet Lite 512 fp16 peaks at ~2,138 MB of WebAssembly.Memory during CPU/WASM
  * inference (unavoidable jetsam at `matte:infer` on iPhone Safari/WebKit).
- * Desktop/WebGPU keeps BiRefNet Lite; iOS/WASM-forced paths use U²-Net-p (~219 MB WASM).
+ * Desktop/WebGPU can run BiRefNet Lite; iOS/WASM-forced paths avoid it.
  */
 export function canUseBiRefNet(profile: DeviceProfile): boolean {
   if (profile.isIOS || profile.forceWasmML) {
@@ -140,10 +155,37 @@ export function canUseBiRefNet(profile: DeviceProfile): boolean {
   return true
 }
 
-/** Squash to model size, ImageNet-normalize into NCHW. */
+/**
+ * RMBG-1.4 int8 (42.3 MB, 1024²) is a pure CNN IS-Net with ~547 MB WASM peak
+ * (415 MB lower than the Q-chunked TripoSR encoder), giving razor-sharp hair,
+ * hand, and thin-object cutouts on both Desktop and iPhone Safari.
+ */
+export function canUseRmbg14(_profile: DeviceProfile): boolean {
+  const nav =
+    typeof navigator !== 'undefined'
+      ? (navigator as Navigator & { deviceMemory?: number })
+      : null
+  if (
+    nav &&
+    typeof nav.deviceMemory === 'number' &&
+    nav.deviceMemory > 0 &&
+    nav.deviceMemory < 2
+  ) {
+    return false
+  }
+  return true
+}
+
+export function preferredMatteKind(profile: DeviceProfile): MatteKind {
+  return canUseRmbg14(profile) ? 'rmbg-1.4' : 'u2netp'
+}
+
+/** Squash to model size, normalize into NCHW. */
 function canvasToMatteInput(
   source: HTMLCanvasElement,
   size: number,
+  mean: [number, number, number],
+  std: [number, number, number],
 ): Float32Array {
   const scratch = document.createElement('canvas')
   scratch.width = size
@@ -156,14 +198,20 @@ function canvasToMatteInput(
     const data = img.data
     const tensor = new Float32Array(3 * size * size)
     const plane = size * size
+    const m0 = mean[0]
+    const m1 = mean[1]
+    const m2 = mean[2]
+    const s0 = std[0]
+    const s1 = std[1]
+    const s2 = std[2]
     for (let i = 0; i < plane; i++) {
       const p = i * 4
       const r = data[p]! / 255
       const g = data[p + 1]! / 255
       const b = data[p + 2]! / 255
-      tensor[i] = (r - MEAN[0]!) / STD[0]!
-      tensor[plane + i] = (g - MEAN[1]!) / STD[1]!
-      tensor[plane * 2 + i] = (b - MEAN[2]!) / STD[2]!
+      tensor[i] = (r - m0) / s0
+      tensor[plane + i] = (g - m1) / s1
+      tensor[plane * 2 + i] = (b - m2) / s2
     }
     return tensor
   } finally {
@@ -250,7 +298,7 @@ export async function estimateSubjectMatte(
 ): Promise<MatteResult> {
   const kind = options?.kind ?? 'u2netp'
   const m = MODELS[kind]
-  const inputNchw = canvasToMatteInput(source, m.size)
+  const inputNchw = canvasToMatteInput(source, m.size, m.mean, m.std)
 
   if (profile.useIsolatedWorkers && typeof Worker !== 'undefined') {
     const req: MatteWorkerRequest = {
@@ -346,7 +394,10 @@ async function estimateSubjectMatteMainThread(
 
     const ort = await getOrt()
     const preferWebGpu =
-      !profile.forceWasmML && profile.hasWebGPU && !profile.webgpuSoftware
+      !m.preferWasm &&
+      !profile.forceWasmML &&
+      profile.hasWebGPU &&
+      !profile.webgpuSoftware
     const lowPeak = profile.isIOS || profile.forceWasmML || profile.isMobile
     const makeOpts = (providers: string[]): Record<string, unknown> => {
       const opts: Record<string, unknown> = {

@@ -11,7 +11,7 @@ import {
   tripoResolutionFor,
   tripoSlabCellsFor,
 } from '../src/lib/tripoSR.ts'
-import { canUseBiRefNet } from '../src/lib/matte.ts'
+import { canUseBiRefNet, canUseRmbg14, preferredMatteKind } from '../src/lib/matte.ts'
 import { encodeGlb, srgbToLinear, tripoToYUp } from '../src/lib/glbEncode.ts'
 
 describe('memory hygiene utilities', () => {
@@ -139,9 +139,12 @@ describe('iPhone Safari vs Desktop profile parity', () => {
     assert.equal(iphoneProfile.meshGrid, desktopProfile.meshGrid)
     assert.equal(tierForProfile(iphoneProfile), 'quality')
     assert.equal(canRunTripoSR(iphoneProfile), true)
-    // BiRefNet Lite 512 fp16 peaks at ~2,138 MB WASM; iOS uses U²-Net-p (~219 MB WASM).
+    // BiRefNet Lite 512 fp16 peaks at ~2,138 MB WASM; iOS avoids it and uses RMBG-1.4 int8 (~547 MB WASM).
     assert.equal(canUseBiRefNet(iphoneProfile), false)
     assert.equal(canUseBiRefNet(desktopProfile), true)
+    assert.equal(canUseRmbg14(iphoneProfile), true)
+    assert.equal(preferredMatteKind(iphoneProfile), 'rmbg-1.4')
+    assert.equal(preferredMatteKind(desktopProfile), 'rmbg-1.4')
     assert.equal(tripoResolutionFor(iphoneProfile), 256)
     assert.equal(tripoResolutionFor(desktopProfile), 256)
     // Tighter serialized chunk sizes on iOS

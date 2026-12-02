@@ -32,7 +32,15 @@ const HF = 'https://huggingface.co'
 
 const MODELS: Record<
   MatteKind,
-  { id: string; file: string; label: string; approxMb: number; size: number; logits: boolean }
+  {
+    id: string
+    file: string
+    label: string
+    approxMb: number
+    size: number
+    logits: boolean
+    preferWasm?: boolean
+  }
 > = {
   u2netp: {
     id: 'edgetools/u2netp',
@@ -41,6 +49,15 @@ const MODELS: Record<
     approxMb: 4.4,
     size: 320,
     logits: false,
+  },
+  'rmbg-1.4': {
+    id: 'briaai/RMBG-1.4',
+    file: 'onnx/model_quantized.onnx',
+    label: 'RMBG-1.4',
+    approxMb: 42.3,
+    size: 1024,
+    logits: false,
+    preferWasm: true,
   },
   'birefnet-lite': {
     id: 'studioludens/birefnet-lite-512',
@@ -136,7 +153,10 @@ ctx.onmessage = async (ev: MessageEvent<MatteWorkerRequest>) => {
     }
 
     const preferWebGpu =
-      !profile.forceWasmML && profile.hasWebGPU && !profile.webgpuSoftware
+      !m.preferWasm &&
+      !profile.forceWasmML &&
+      profile.hasWebGPU &&
+      !profile.webgpuSoftware
     const lowPeak = profile.isIOS || profile.forceWasmML || profile.isMobile
 
     const makeOpts = (providers: string[]): Record<string, unknown> => {
