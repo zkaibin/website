@@ -139,7 +139,9 @@ describe('iPhone Safari vs Desktop profile parity', () => {
     assert.equal(iphoneProfile.meshGrid, desktopProfile.meshGrid)
     assert.equal(tierForProfile(iphoneProfile), 'quality')
     assert.equal(canRunTripoSR(iphoneProfile), true)
-    assert.equal(canUseBiRefNet(iphoneProfile), true)
+    // BiRefNet Lite 512 fp16 peaks at ~2,138 MB WASM; iOS uses U²-Net-p (~219 MB WASM).
+    assert.equal(canUseBiRefNet(iphoneProfile), false)
+    assert.equal(canUseBiRefNet(desktopProfile), true)
     assert.equal(tripoResolutionFor(iphoneProfile), 256)
     assert.equal(tripoResolutionFor(desktopProfile), 256)
     // Tighter serialized chunk sizes on iOS
