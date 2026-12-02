@@ -27,7 +27,10 @@ import {
   taubinSmoothAsync,
 } from './marchingCubes'
 import { buildTexturedMesh } from './meshPostProcess'
-import { prepareTripoInput } from './tripoPreprocess'
+import {
+  MAX_PROJ_SIZE_DESKTOP,
+  prepareTripoInput,
+} from './tripoPreprocess'
 import {
   fetchBinarySingleBuffer,
   settleMemory,
@@ -172,6 +175,18 @@ export function tripoConstrainedPath(profile: DeviceProfile): boolean {
 /** Target grid resolution: 256³ everywhere via Z-slab chunked streaming. */
 export function tripoResolutionFor(_profile: DeviceProfile): number {
   return TARGET_RESOLUTION
+}
+
+/**
+ * Desktop-class devices bake a 2048² photo projection and UV atlas; phones, iOS and
+ * low-memory devices keep 1024² to stay inside the WebKit WASM/GPU memory budget.
+ */
+export function tripoTextureSizesFor(profile: DeviceProfile): {
+  projSize: number
+  atlasSize: number
+} {
+  const size = profile.preferFallback ? 1024 : MAX_PROJ_SIZE_DESKTOP
+  return { projSize: size, atlasSize: size }
 }
 
 export function tripoBatchSizeFor(profile: DeviceProfile): number {
@@ -322,11 +337,13 @@ export async function generateTripoMesh(
     progress: 12,
     label: 'Stage 1/5: Framing subject on mid-grey…',
   })
+  const texSizes = tripoTextureSizesFor(profile)
   let prepared: ReturnType<typeof prepareTripoInput> | null = prepareTripoInput(
     source,
     matte.alpha,
     matte.width,
     matte.height,
+    texSizes.projSize,
   )
   matte = null
   const projRgb = prepared.projRgb
@@ -457,7 +474,7 @@ export async function generateTripoMesh(
     projRgb,
     projAlpha,
     projSize,
-    atlasSize: 1024,
+    atlasSize: texSizes.atlasSize,
   })
 
   await settleMemory(constrained, profile.isIOS ? 96 : 8)

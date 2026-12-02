@@ -9,6 +9,7 @@ import { releaseCanvas } from './memory'
 
 const INPUT_SIZE = 512
 const MAX_PROJ_SIZE = 1024
+export const MAX_PROJ_SIZE_DESKTOP = 2048
 const SUBJECT_FRACTION = 0.85
 const GREY = 0.5
 
@@ -305,6 +306,7 @@ export function prepareTripoInput(
   alpha: Float32Array,
   alphaWidth: number,
   alphaHeight: number,
+  maxProjSize = MAX_PROJ_SIZE,
 ): TripoPreparedImage {
   const sw = source.width
   const sh = source.height
@@ -433,7 +435,8 @@ export function prepareTripoInput(
     }
     releaseCanvas(resizeCanvas)
 
-    const projSize = Math.min(MAX_PROJ_SIZE, Math.max(INPUT_SIZE, framed))
+    const projSize = Math.min(maxProjSize, Math.max(INPUT_SIZE, framed))
+    const projScale = projSize / 1024
     projCanvas.width = projSize
     projCanvas.height = projSize
     const projCtx = projCanvas.getContext('2d', { willReadFrequently: true })
@@ -455,7 +458,13 @@ export function prepareTripoInput(
       projRgb[i * 3 + 2] = projImg.data[p + 2]!
       projAlpha[i] = projImg.data[p + 3]!
     }
-    bleedForegroundRgb(projRgb, projAlpha, projSize, 2, 16)
+    bleedForegroundRgb(
+      projRgb,
+      projAlpha,
+      projSize,
+      Math.max(2, Math.round(2 * projScale)),
+      Math.max(16, Math.round(16 * projScale)),
+    )
 
     return {
       tensor,
