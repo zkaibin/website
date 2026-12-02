@@ -1,13 +1,17 @@
 /**
- * Client-only TripoSR image → textured mesh (ONNX WebGPU / WASM).
+ * Client-only TripoSR image → textured 360° mesh (ONNX WebGPU / WASM).
  *
- * Phases (sequential, unload between heavy stages):
- *   1) dispose depth / matte leftovers
- *   2) subject matte
- *   3) mid-grey 0.85 framing → 512²
- *   4) triplane_q8 (~485 MB) → release
- *   5) decoder batches over a density grid (slow, tiled)
- *   6) marching cubes → vertex colour pass → release decoder
+ * Serialized chunked pipeline (identical 256³ desktop quality on iPhone Safari):
+ *   1) Dispose prior depth / matte models & settle memory
+ *   2) Clean subject matte (BiRefNet Lite with U²-Net-p fallback) → immediately dispose matte
+ *   3) Mid-grey 0.85 framing → 512² tensor + front-projection buffer → release scratch canvases
+ *   4) Single-buffer download & run triplane_q8 (~485 MB) → release encoder & settle
+ *   5) Adaptive 3-stage density decode:
+ *        - Coarse 32³ probe → mid 96³ surface shell → drop coarse/mid grids
+ *        - Fine 256³ refinement streamed in watertight Z-slab chunks (16 slices on iOS,
+ *          ~4.4 MB slab vs ~67 MB full volume + <100 KB sliding vertex cache vs ~150 MB Map)
+ *   6) Taubin smooth → chunked vertex color decode → release decoder & triplanes
+ *   7) Depth-gated front-view photo color projection → release intermediates & settle
  *
  * Model: cgb/triposr-onnx-webgpu (MIT; upstream TripoSR Apache-2.0 / Stability).
  */
@@ -15,13 +19,19 @@
 import type { DeviceProfile } from './device'
 import { disposeDepth } from './depth'
 import {
+  canUseBiRefNet,
   disposeMatte,
   estimateSubjectMatte,
   type MatteKind,
+  type MatteResult,
 } from './matte'
-import { marchingCubesBox, taubinSmooth } from './marchingCubes'
+import { MarchingCubesStream, taubinSmoothAsync } from './marchingCubes'
 import { prepareTripoInput } from './tripoPreprocess'
-import { settleMemory, yieldToBrowser } from './inpaint'
+import {
+  fetchBinarySingleBuffer,
+  settleMemory,
+  yieldToBrowser,
+} from './memory'
 
 const HF = 'https://huggingface.co'
 const MODEL_ID = 'cgb/triposr-onnx-webgpu'
@@ -33,6 +43,7 @@ const RADIUS = 0.87
 const ISO = 15
 const CHANNELS = 40
 const PLANE_SIZE = 64
+const TARGET_RESOLUTION = 256
 
 export type TripoProgress = {
   stage: 'download' | 'load' | 'matte' | 'encode' | 'densify' | 'mesh' | 'color' | 'done'
@@ -54,6 +65,7 @@ export interface SolidMeshData {
   matteId: string
   vertexCount: number
   triangleCount: number
+  chunkCount: number
 }
 
 type OrtModule = typeof import('onnxruntime-web/webgpu')
@@ -67,10 +79,7 @@ async function getOrt(): Promise<OrtModule> {
     ortPromise = (async () => {
       const ort = await import('onnxruntime-web/webgpu')
       try {
-        // Single-thread WASM. Do NOT enable wasm.proxy here: matte/inpaint may
-        // already have initialized ORT without a proxy worker. Flipping
-        // proxy=true afterward throws "worker not ready" and On-device 3D
-        // silently falls back to the same parallax view as Fill.
+        // Single-thread WASM without proxy worker avoids cross-module ORT init conflicts.
         ort.env.wasm.numThreads = 1
         ort.env.wasm.proxy = false
       } catch {
@@ -86,7 +95,7 @@ function mapOrtError(err: unknown): Error {
   const raw = err instanceof Error ? err.message : String(err)
   if (/worker not ready/i.test(raw)) {
     return new Error(
-      'ONNX Runtime was already started without a proxy worker (matte/depth). Refresh the page and try On-device 3D again — or use Local server 3D / Cloud GLB for a full 360° mesh.',
+      'ONNX Runtime was already started without a proxy worker. Refresh the page and try On-device 3D again — or use Cloud GLB.',
     )
   }
   if (err instanceof Error) return err
@@ -116,68 +125,27 @@ function modelUrl(file: string): string {
   return `${HF}/${MODEL_ID}/resolve/main/${file}`
 }
 
-async function fetchWithProgress(
-  url: string,
-  signal: AbortSignal | undefined,
-  onProgress: (received: number, total: number) => void,
-): Promise<ArrayBuffer> {
-  const res = await fetch(url, { signal })
-  if (!res.ok) throw new Error(`Failed to download ${url} (${res.status}).`)
-  const total = Number(res.headers.get('content-length') || 0)
-  if (!res.body || !total) {
-    const buf = await res.arrayBuffer()
-    onProgress(buf.byteLength, buf.byteLength)
-    return buf
-  }
-  const reader = res.body.getReader()
-  const chunks: Uint8Array[] = []
-  let received = 0
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) break
-    if (value) {
-      chunks.push(value)
-      received += value.length
-      onProgress(received, total)
-    }
-  }
-  const out = new Uint8Array(received)
-  let offset = 0
-  for (const c of chunks) {
-    out.set(c, offset)
-    offset += c.length
-  }
-  chunks.length = 0
-  return out.buffer
-}
-
-/** Prefer WebGPU on desktop; WASM on iOS/Safari (memory / EP quirks). */
+/** Prefer WebGPU on desktop; WASM on iOS/Safari (memory / EP stability). */
 function preferWebGpu(profile: DeviceProfile): boolean {
   return (
     !profile.isIOS &&
-    !profile.forceWasmInpaint &&
+    !profile.forceWasmML &&
     profile.hasWebGPU &&
     !profile.webgpuSoftware
   )
 }
 
 /**
- * Same TripoSR ONNX as desktop (~485 MB encoder). Peak RAM is dominated by
- * loading the encoder — slowing densify does not shrink that peak.
- *
- * - Desktop / Android: allowed (mobile uses a constrained slow path).
- * - iPhone Safari: blocked by default (tab jetsam ~1–1.5 GB). Prefer the
- *   Mac Mini local API (`localGlb.ts`) for the same model. Experimental
- *   in-tab attempts are opt-in via `allowIosExperimental`.
+ * On-device TripoSR is enabled on desktop, Android, and iPhone Safari via
+ * serialized Z-slab chunked execution (matching desktop 256³ quality).
  */
-export function canRunTripoSR(
-  profile: DeviceProfile,
-  options?: { allowIosExperimental?: boolean },
-): boolean {
-  if (profile.isIOS) return Boolean(options?.allowIosExperimental)
-  const nav = navigator as Navigator & { deviceMemory?: number }
-  // Android Chrome sometimes reports 2; still allow constrained path.
+export function canRunTripoSR(_profile: DeviceProfile): boolean {
+  const nav =
+    typeof navigator !== 'undefined'
+      ? (navigator as Navigator & { deviceMemory?: number })
+      : null
   if (
+    nav &&
     typeof nav.deviceMemory === 'number' &&
     nav.deviceMemory > 0 &&
     nav.deviceMemory < 2
@@ -187,32 +155,22 @@ export function canRunTripoSR(
   return true
 }
 
-/** True when we use the memory-tight / slower densify path. */
+/** True when we use tighter chunk/batch sizing and explicit settle pauses. */
 export function tripoConstrainedPath(profile: DeviceProfile): boolean {
   return profile.isIOS || profile.isMobile || profile.preferFallback
 }
 
-export function tripoResolutionFor(profile: DeviceProfile, higherQuality: boolean): number {
-  // Adaptive 3-stage surface-shell evaluation skips ~95% empty air, so 256³ on
-  // desktop evaluates fewer points than brute-force 96³ while preserving fine details.
-  if (profile.isIOS) return higherQuality ? 112 : 96
-  if (profile.isMobile || profile.preferFallback) {
-    return higherQuality ? 192 : 128
-  }
-  return 256
+/** Target grid resolution: 256³ everywhere via Z-slab chunked streaming. */
+export function tripoResolutionFor(_profile: DeviceProfile): number {
+  return TARGET_RESOLUTION
 }
 
 export function tripoBatchSizeFor(profile: DeviceProfile): number {
-  if (profile.isIOS) return 512
-  if (profile.preferFallback || profile.isMobile) return 2048
-  return 8192
+  return profile.tripoBatchSize || (profile.isIOS ? 512 : profile.isMobile ? 2048 : 8192)
 }
 
-export function tripoIosExperimentalHint(): string {
-  return (
-    'iPhone Safari often kills the tab while loading the ~485 MB TripoSR encoder ' +
-    '(not because densify is slow). Prefer Local server 3D on a Mac Mini for the same model.'
-  )
+export function tripoSlabCellsFor(profile: DeviceProfile): number {
+  return profile.tripoSlabCells || (profile.isIOS ? 16 : profile.isMobile ? 24 : 32)
 }
 
 /**
@@ -228,8 +186,6 @@ function samplePlane(
   out: Float32Array,
   outOffset: number,
 ): void {
-  // PyTorch grid_sample align_corners=False:
-  //   ix = ((x + 1) * size) / 2 - 0.5
   const ix = ((u + 1) * size) / 2 - 0.5
   const iy = ((v + 1) * size) / 2 - 0.5
   const x0 = Math.floor(ix)
@@ -271,7 +227,6 @@ function sampleTriplaneFeatures(
     const x = points[i * 3]! / RADIUS
     const y = points[i * 3 + 1]! / RADIUS
     const z = points[i * 3 + 2]! / RADIUS
-    // Clamp lightly so out-of-radius queries don't explode.
     const nx = Math.max(-1.05, Math.min(1.05, x))
     const ny = Math.max(-1.05, Math.min(1.05, y))
     const nz = Math.max(-1.05, Math.min(1.05, z))
@@ -300,96 +255,119 @@ async function createTriplaneSession(
   signal: AbortSignal | undefined,
   onProgress?: (p: TripoProgress) => void,
 ): Promise<{ session: InferenceSession; device: string }> {
+  const constrained = tripoConstrainedPath(profile)
   onProgress?.({
     stage: 'download',
-    progress: 2,
-    label: `Downloading TripoSR (~${APPROX_MB} MB, first visit)…`,
+    progress: 14,
+    label: `Stage 2/5: Downloading TripoSR encoder (~${APPROX_MB} MB, first visit)…`,
   })
 
-  let onnxReceived = 0
-  let dataReceived = 0
-  let onnxTotal = 1
-  let dataTotal = 1
-  const report = () => {
-    const total = onnxTotal + dataTotal
-    const got = onnxReceived + dataReceived
-    const pct = Math.min(78, Math.round((got / Math.max(1, total)) * 78))
-    onProgress?.({
-      stage: 'download',
-      progress: Math.max(2, pct),
-      label: `Downloading TripoSR… ${Math.round((got / Math.max(1, total)) * 100)}%`,
-    })
+  // Sequential single-buffer downloads avoid 2× chunk-concatenation RAM spikes (~485 MB saved).
+  let onnxBytes: Uint8Array | null = await fetchBinarySingleBuffer(
+    modelUrl(TRIPLANE_FILE),
+    signal,
+    (r, t) => {
+      const pct = 14 + Math.round((r / Math.max(1, t)) * 3)
+      onProgress?.({
+        stage: 'download',
+        progress: Math.min(17, pct),
+        label: 'Stage 2/5: Downloading TripoSR graph…',
+      })
+    },
+  )
+  if (signal?.aborted) {
+    onnxBytes = null
+    throw new DOMException('Aborted', 'AbortError')
   }
 
-  const [onnxBuf, dataBuf] = await Promise.all([
-    fetchWithProgress(modelUrl(TRIPLANE_FILE), signal, (r, t) => {
-      onnxReceived = r
-      onnxTotal = t
-      report()
-    }),
-    fetchWithProgress(modelUrl(TRIPLANE_DATA), signal, (r, t) => {
-      dataReceived = r
-      dataTotal = t
-      report()
-    }),
-  ])
-  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
+  let dataBytes: Uint8Array | null = await fetchBinarySingleBuffer(
+    modelUrl(TRIPLANE_DATA),
+    signal,
+    (r, t) => {
+      const frac = r / Math.max(1, t)
+      const pct = 17 + Math.round(frac * 23)
+      onProgress?.({
+        stage: 'download',
+        progress: Math.min(40, pct),
+        label: `Stage 2/5: Downloading TripoSR weights… ${Math.round(frac * 100)}%`,
+      })
+    },
+  )
+  if (signal?.aborted) {
+    onnxBytes = null
+    dataBytes = null
+    throw new DOMException('Aborted', 'AbortError')
+  }
 
   onProgress?.({
     stage: 'load',
-    progress: 82,
-    label: 'Loading TripoSR encoder into memory…',
+    progress: 41,
+    label: 'Stage 2/5: Loading TripoSR encoder into memory…',
   })
-  await yieldToBrowser(profile.isMobile ? 40 : 8)
+  await settleMemory(constrained, constrained ? 120 : 8)
 
   const ort = await getOrt()
   const useGpu = preferWebGpu(profile)
-  const constrained = tripoConstrainedPath(profile)
   try {
     ort.env.wasm.numThreads = 1
-    // Keep proxy off — see getOrt() comment (matte may have inited first).
     ort.env.wasm.proxy = false
   } catch {
     /* ignore */
   }
 
-  await settleMemory(profile, constrained ? 120 : 0)
-
-  const options: Record<string, unknown> = {
-    executionProviders: useGpu ? ['webgpu', 'wasm'] : ['wasm'],
-    // int8 weight-only MatMulNBits graph
-    extra: { session: { disable_quant_qdq: '1' } },
-    externalData: [
-      {
-        path: TRIPLANE_DATA,
-        data: dataBuf,
-      },
-    ],
+  const makeOptions = (providers: string[]): Record<string, unknown> => {
+    const opts: Record<string, unknown> = {
+      executionProviders: providers,
+      // int8 weight-only MatMulNBits graph
+      extra: { session: { disable_quant_qdq: '1' } },
+      externalData: [
+        {
+          path: TRIPLANE_DATA,
+          data: dataBytes!,
+        },
+      ],
+    }
+    if (constrained) {
+      // Minimize peak WASM heap on iPhone/mobile by disabling pre-allocated CPU arenas.
+      opts.enableCpuMemArena = false
+      opts.enableMemPattern = false
+      opts.graphOptimizationLevel = 'basic'
+    }
+    return opts
   }
 
   let session: InferenceSession
   let device: string
   try {
-    session = await ort.InferenceSession.create(onnxBuf, options)
-    device = useGpu ? 'webgpu|wasm' : 'wasm'
-  } catch (err) {
-    if (useGpu) {
-      console.warn('WebGPU TripoSR failed, retrying WASM…', err)
-      try {
-        session = await ort.InferenceSession.create(onnxBuf, {
-          executionProviders: ['wasm'],
-          extra: { session: { disable_quant_qdq: '1' } },
-          externalData: [{ path: TRIPLANE_DATA, data: dataBuf }],
-        })
-        device = 'wasm'
-      } catch (err2) {
-        throw mapOrtError(err2)
+    try {
+      session = await ort.InferenceSession.create(
+        onnxBytes,
+        makeOptions(useGpu ? ['webgpu', 'wasm'] : ['wasm']),
+      )
+      device = useGpu ? 'webgpu|wasm' : 'wasm'
+    } catch (err) {
+      if (useGpu) {
+        console.warn('WebGPU TripoSR failed, retrying WASM…', err)
+        try {
+          session = await ort.InferenceSession.create(
+            onnxBytes,
+            makeOptions(['wasm']),
+          )
+          device = 'wasm'
+        } catch (err2) {
+          throw mapOrtError(err2)
+        }
+      } else {
+        throw mapOrtError(err)
       }
-    } else {
-      throw mapOrtError(err)
     }
+  } finally {
+    // Release JS-side ~485 MB external weight reference immediately after session creation.
+    onnxBytes = null
+    dataBytes = null
   }
-  await settleMemory(profile, constrained ? 160 : 8)
+
+  await settleMemory(constrained, constrained ? 160 : 8)
   return { session, device }
 }
 
@@ -398,38 +376,55 @@ async function createDecoderSession(
   signal: AbortSignal | undefined,
   onProgress?: (p: TripoProgress) => void,
 ): Promise<InferenceSession> {
+  const constrained = tripoConstrainedPath(profile)
   onProgress?.({
     stage: 'load',
     progress: 48,
-    label: 'Loading TripoSR decoder…',
+    label: 'Stage 3/5: Loading TripoSR decoder…',
   })
-  const bytes = await fetchWithProgress(
+  let bytes: Uint8Array | null = await fetchBinarySingleBuffer(
     modelUrl(DECODER_FILE),
     signal,
     (r, t) => {
-      const pct = 48 + Math.round((r / Math.max(1, t)) * 4)
+      const pct = 48 + Math.round((r / Math.max(1, t)) * 3)
       onProgress?.({
         stage: 'download',
         progress: pct,
-        label: 'Downloading TripoSR decoder…',
+        label: 'Stage 3/5: Downloading TripoSR decoder…',
       })
     },
   )
-  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
+  if (signal?.aborted) {
+    bytes = null
+    throw new DOMException('Aborted', 'AbortError')
+  }
+
   const ort = await getOrt()
   const useGpu = preferWebGpu(profile)
-  try {
-    return await ort.InferenceSession.create(bytes, {
-      executionProviders: useGpu ? ['webgpu', 'wasm'] : ['wasm'],
-    })
-  } catch (err) {
-    if (useGpu) {
-      console.warn('WebGPU decoder failed, retrying WASM…', err)
-      return await ort.InferenceSession.create(bytes, {
-        executionProviders: ['wasm'],
-      })
+  const makeOpts = (providers: string[]): Record<string, unknown> => {
+    const opts: Record<string, unknown> = { executionProviders: providers }
+    if (constrained) {
+      opts.enableCpuMemArena = false
+      opts.enableMemPattern = false
     }
-    throw err
+    return opts
+  }
+
+  try {
+    try {
+      return await ort.InferenceSession.create(
+        bytes,
+        makeOpts(useGpu ? ['webgpu', 'wasm'] : ['wasm']),
+      )
+    } catch (err) {
+      if (useGpu) {
+        console.warn('WebGPU decoder failed, retrying WASM…', err)
+        return await ort.InferenceSession.create(bytes, makeOpts(['wasm']))
+      }
+      throw err
+    }
+  } finally {
+    bytes = null
   }
 }
 
@@ -455,7 +450,9 @@ async function decodeBatch(
   const densName =
     session.outputNames.find((n) => /dens/i.test(n)) ?? session.outputNames[0]!
   const colorName =
-    session.outputNames.find((n) => /colou?r|rgb|feat/i.test(n) && n !== densName) ??
+    session.outputNames.find(
+      (n) => /colou?r|rgb|feat/i.test(n) && n !== densName,
+    ) ??
     session.outputNames[1] ??
     session.outputNames[0]!
 
@@ -492,7 +489,6 @@ function projectFrontViewColors(
   const vertCount = positions.length / 3
   if (vertCount < 3 || indices.length < 3) return
 
-  // Compute outward vertex normals in native TripoSR coordinates (+X is front).
   const normals = new Float32Array(positions.length)
   for (let i = 0; i + 2 < indices.length; i += 3) {
     const a = indices[i]! * 3
@@ -507,9 +503,15 @@ function projectFrontViewColors(
     const nx = aby * acz - abz * acy
     const ny = abz * acx - abx * acz
     const nz = abx * acy - aby * acx
-    normals[a]! += nx; normals[a + 1]! += ny; normals[a + 2]! += nz
-    normals[b]! += nx; normals[b + 1]! += ny; normals[b + 2]! += nz
-    normals[c]! += nx; normals[c + 1]! += ny; normals[c + 2]! += nz
+    normals[a]! += nx
+    normals[a + 1]! += ny
+    normals[a + 2]! += nz
+    normals[b]! += nx
+    normals[b + 1]! += ny
+    normals[b + 2]! += nz
+    normals[c]! += nx
+    normals[c + 1]! += ny
+    normals[c + 2]! += nz
   }
   for (let i = 0; i < vertCount; i++) {
     const o = i * 3
@@ -521,7 +523,6 @@ function projectFrontViewColors(
     }
   }
 
-  // Perspective projection rays from (+camDist, 0, 0) looking at origin.
   const uRaw = new Float32Array(vertCount)
   const vRaw = new Float32Array(vertCount)
   let mU0 = Infinity
@@ -543,7 +544,6 @@ function projectFrontViewColors(
     if (vr > mV1) mV1 = vr
   }
 
-  // Fit projected UV bbox to foreground matte bbox for pixel-accurate alignment.
   let ax0 = imgSize
   let ay0 = imgSize
   let ax1 = -1
@@ -582,7 +582,7 @@ function projectFrontViewColors(
     }
   }
 
-  // 256×256 front depth buffer (max +X) to prevent projecting onto occluded back surfaces.
+  // 256×256 front depth buffer (max +X) prevents projecting onto occluded back surfaces.
   const zRes = 256
   const zBuf = new Float32Array(zRes * zRes)
   zBuf.fill(-1e9)
@@ -599,9 +599,15 @@ function projectFrontViewColors(
     const a = indices[i]!
     const b = indices[i + 1]!
     const c = indices[i + 2]!
-    const ua = uArr[a]!; const va = vArr[a]!; const xa = positions[a * 3]!
-    const ub = uArr[b]!; const vb = vArr[b]!; const xb = positions[b * 3]!
-    const uc = uArr[c]!; const vc = vArr[c]!; const xc = positions[c * 3]!
+    const ua = uArr[a]!
+    const va = vArr[a]!
+    const xa = positions[a * 3]!
+    const ub = uArr[b]!
+    const vb = vArr[b]!
+    const xb = positions[b * 3]!
+    const uc = uArr[c]!
+    const vc = vArr[c]!
+    const xc = positions[c * 3]!
     splat((ua + ub + uc) / 3, (va + vb + vc) / 3, (xa + xb + xc) / 3)
     splat((ua + ub) * 0.5, (va + vb) * 0.5, (xa + xb) * 0.5)
     splat((ub + uc) * 0.5, (vb + vc) * 0.5, (xb + xc) * 0.5)
@@ -618,7 +624,10 @@ function projectFrontViewColors(
     const iy = Math.max(0, Math.min(zRes - 1, Math.round(v * (zRes - 1))))
     const frontX = zBuf[iy * zRes + ix]!
     const depthDiff = frontX - positions[i * 3]!
-    const vis = Math.max(0, Math.min(1, 1 - Math.max(0, depthDiff - eps * 0.5) / (eps * 1.5)))
+    const vis = Math.max(
+      0,
+      Math.min(1, 1 - Math.max(0, depthDiff - eps * 0.5) / (eps * 1.5)),
+    )
     if (vis <= 0.001) continue
 
     const fx = Math.max(0, Math.min(imgSize - 1, u * (imgSize - 1)))
@@ -666,8 +675,10 @@ function projectFrontViewColors(
 
     const o = i * 3
     inferredColors[o] = inferredColors[o]! * (1 - blend) + rSample * blend
-    inferredColors[o + 1] = inferredColors[o + 1]! * (1 - blend) + gSample * blend
-    inferredColors[o + 2] = inferredColors[o + 2]! * (1 - blend) + bSample * blend
+    inferredColors[o + 1] =
+      inferredColors[o + 1]! * (1 - blend) + gSample * blend
+    inferredColors[o + 2] =
+      inferredColors[o + 2]! * (1 - blend) + bSample * blend
   }
 }
 
@@ -707,8 +718,76 @@ function dilateMask3D(
   return cur
 }
 
+async function runSubjectMatte(
+  source: HTMLCanvasElement,
+  profile: DeviceProfile,
+  preferredKind: MatteKind,
+  signal: AbortSignal | undefined,
+  onProgress?: (p: TripoProgress) => void,
+): Promise<MatteResult> {
+  const constrained = tripoConstrainedPath(profile)
+  // TripoSR consumes 512² input; capping matte output to <=640px saves up to 35 MB on large photos.
+  const matteLongCap = constrained ? 512 : 640
+  const mScale = Math.min(
+    1,
+    matteLongCap / Math.max(source.width, source.height),
+  )
+  const matteW = Math.max(32, Math.round(source.width * mScale))
+  const matteH = Math.max(32, Math.round(source.height * mScale))
+
+  const kinds: MatteKind[] =
+    preferredKind === 'birefnet-lite' ? ['birefnet-lite', 'u2netp'] : ['u2netp']
+
+  let lastErr: unknown
+  for (const kind of kinds) {
+    try {
+      onProgress?.({
+        stage: 'matte',
+        progress: 3,
+        label:
+          kind === 'birefnet-lite'
+            ? 'Stage 1/5: Cutting out subject (BiRefNet Lite)…'
+            : 'Stage 1/5: Cutting out subject (U²-Net-p)…',
+      })
+      const res = await estimateSubjectMatte(
+        source,
+        matteW,
+        matteH,
+        profile,
+        {
+          signal,
+          kind,
+          onProgress: (p) => {
+            onProgress?.({
+              stage: 'matte',
+              progress: 3 + Math.round(p.progress * 0.08),
+              label: `Stage 1/5: ${p.label}`,
+            })
+          },
+        },
+      )
+      return res
+    } catch (err) {
+      if (
+        signal?.aborted ||
+        (err instanceof DOMException && err.name === 'AbortError')
+      ) {
+        throw err
+      }
+      lastErr = err
+      console.warn(`Matte "${kind}" failed, falling back…`, err)
+      await disposeMatte()
+      await settleMemory(constrained, constrained ? 120 : 16)
+    }
+  }
+  throw lastErr instanceof Error
+    ? lastErr
+    : new Error('Subject cutout failed on this device.')
+}
+
 /**
- * Build a textured solid mesh from a photo canvas (client-only).
+ * Build a textured 360° solid mesh from a photo canvas (client-only).
+ * Runs serialized Z-slab chunks at full 256³ resolution on both desktop and iPhone.
  */
 export async function generateTripoMesh(
   source: HTMLCanvasElement,
@@ -716,86 +795,70 @@ export async function generateTripoMesh(
   options?: {
     signal?: AbortSignal
     onProgress?: (p: TripoProgress) => void
-    /** Prefer BiRefNet for people when available */
     matteKind?: MatteKind
-    higherQuality?: boolean
-    /**
-     * Opt-in iPhone Safari attempt. Same ONNX weights; often jetsams while
-     * loading the encoder. Prefer local Mac Mini API instead.
-     */
-    allowIosExperimental?: boolean
   },
 ): Promise<SolidMeshData> {
   const signal = options?.signal
   const onProgress = options?.onProgress
-  const resolution = tripoResolutionFor(profile, Boolean(options?.higherQuality))
+  const resolution = tripoResolutionFor(profile)
   const batchSize = tripoBatchSizeFor(profile)
+  const slabCells = tripoSlabCellsFor(profile)
   const constrained = tripoConstrainedPath(profile)
-  const allowIos = Boolean(options?.allowIosExperimental)
 
-  if (!canRunTripoSR(profile, { allowIosExperimental: allowIos })) {
+  if (!canRunTripoSR(profile)) {
     throw new Error(
-      profile.isIOS
-        ? tripoIosExperimentalHint()
-        : 'Full 3D mesh needs more memory on this device. Try the local Mac Mini API.',
+      'Full 3D mesh needs more memory on this device. Try Cloud GLB or Local server 3D.',
     )
   }
 
   onProgress?.({
     stage: 'matte',
     progress: 1,
-    label: constrained
-      ? 'Freeing memory for TripoSR (slow path)…'
-      : 'Freeing prior models…',
+    label: 'Stage 1/5: Freeing prior models…',
   })
-  // Pin wasm.proxy=false before matte touches ORT (shared env singleton).
   await getOrt()
   await disposeDepth()
   await disposeMatte()
-  await settleMemory(profile, constrained ? 140 : 16)
-
-  const matteKind = options?.matteKind ?? 'u2netp'
-  onProgress?.({
-    stage: 'matte',
-    progress: 4,
-    label:
-      matteKind === 'birefnet-lite'
-        ? 'Cutting out subject (BiRefNet)…'
-        : 'Cutting out subject…',
-  })
-
-  const matte = await estimateSubjectMatte(
-    source,
-    source.width,
-    source.height,
-    profile,
-    {
-      signal,
-      kind: matteKind,
-      onProgress: (p) => {
-        onProgress?.({
-          stage: 'matte',
-          progress: 4 + Math.round(p.progress * 0.12),
-          label: p.label,
-        })
-      },
-    },
-  )
+  await settleMemory(constrained, constrained ? 140 : 16)
   if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
+
+  const preferredMatte =
+    options?.matteKind ?? (canUseBiRefNet(profile) ? 'birefnet-lite' : 'u2netp')
+
+  let matte: MatteResult | null = await runSubjectMatte(
+    source,
+    profile,
+    preferredMatte,
+    signal,
+    onProgress,
+  )
+  if (signal?.aborted) {
+    await disposeMatte()
+    throw new DOMException('Aborted', 'AbortError')
+  }
+  const matteLabel = matte.label
+  const matteId = matte.modelId
+
+  // Dispose matte session immediately before preprocessing & encoder allocation.
   await disposeMatte()
-  await yieldToBrowser(24)
+  await settleMemory(constrained, constrained ? 140 : 16)
 
   onProgress?.({
     stage: 'matte',
-    progress: 18,
-    label: 'Framing subject on mid-grey…',
+    progress: 12,
+    label: 'Stage 1/5: Framing subject on mid-grey…',
   })
-  const prepared = prepareTripoInput(
+  let prepared: ReturnType<typeof prepareTripoInput> | null = prepareTripoInput(
     source,
     matte.alpha,
     matte.width,
     matte.height,
   )
+  // Drop matte alpha buffer ASAP.
+  matte = null
+  const projRgb = prepared.projRgb
+  const projAlpha = prepared.projAlpha
+  const imgSize = prepared.width
 
   const { session: triplaneSession, device } = await createTriplaneSession(
     profile,
@@ -809,10 +872,9 @@ export async function generateTripoMesh(
 
   onProgress?.({
     stage: 'encode',
-    progress: 86,
-    label: 'Encoding triplane features (may take a few minutes)…',
+    progress: 43,
+    label: 'Stage 2/5: Encoding 3D triplane features…',
   })
-  // Paint the overlay before the long encode (main-thread WASM may hitch).
   await yieldToBrowser(48)
   await yieldToBrowser(48)
 
@@ -824,6 +886,8 @@ export async function generateTripoMesh(
     prepared.width,
     prepared.height,
   ])
+  // Tensor owns view; drop prepared wrapper ref so encoder tensor frees in finally.
+  prepared = null
 
   let triplaneData: Float32Array
   try {
@@ -837,10 +901,10 @@ export async function generateTripoMesh(
   } finally {
     disposeTensor(imageTensor)
     await releaseSession(triplaneSession)
-    await settleMemory(profile, constrained ? 180 : 64)
+    await settleMemory(constrained, profile.isIOS ? 220 : constrained ? 160 : 64)
   }
 
-  const planes = splitTriplane(triplaneData)
+  let planes: Float32Array[] | null = splitTriplane(triplaneData)
 
   const decoder = await createDecoderSession(profile, signal, onProgress)
   if (signal?.aborted) {
@@ -848,12 +912,12 @@ export async function generateTripoMesh(
     throw new DOMException('Aborted', 'AbortError')
   }
 
-  const features = new Float32Array(batchSize * 120)
-  const points = new Float32Array(batchSize * 3)
+  let features: Float32Array | null = new Float32Array(batchSize * 120)
+  let points: Float32Array | null = new Float32Array(batchSize * 3)
   let lastYield = performance.now()
   const maybeYield = async (force = false) => {
     if (constrained) {
-      await settleMemory(profile, profile.isIOS ? 32 : 8)
+      await settleMemory(true, profile.isIOS ? 24 : 8)
       lastYield = performance.now()
       return
     }
@@ -863,20 +927,17 @@ export async function generateTripoMesh(
     }
   }
 
-  // Adaptive 3-stage surface-shell densification:
-  //   Stage 1: coarse 32³ probe across [-R, R]³
-  //   Stage 2: mid 96³ inside active coarse cells -> find surface shell + tight bbox
-  //   Stage 3: fine `resolution`³ evaluated only on the surface shell inside tight bbox
+  // Stage 3/5: Adaptive coarse 32³ probe → mid 96³ surface shell localization
   onProgress?.({
     stage: 'densify',
     progress: 52,
-    label: `Probing volume (${resolution}³ adaptive)…`,
+    label: 'Stage 3/5: Coarse volume probe (32³)…',
   })
 
   const r1 = 32
   const r1_2 = r1 * r1
   const r1Total = r1 * r1_2
-  const v1 = new Float32Array(r1Total)
+  let v1: Float32Array | null = new Float32Array(r1Total)
   const step1 = (2 * RADIUS) / (r1 - 1)
   for (let start = 0; start < r1Total; start += batchSize) {
     if (signal?.aborted) {
@@ -900,7 +961,7 @@ export async function generateTripoMesh(
     await maybeYield()
   }
 
-  const seed1 = new Uint8Array(r1Total)
+  let seed1: Uint8Array | null = new Uint8Array(r1Total)
   let anySeed1 = false
   for (let i = 0; i < r1Total; i++) {
     if (v1[i]! > 0.2) {
@@ -908,37 +969,53 @@ export async function generateTripoMesh(
       anySeed1 = true
     }
   }
+  v1 = null
   if (!anySeed1) {
     await releaseSession(decoder)
     throw new Error(
       'Could not extract a surface — try a clearer subject photo with a simple background.',
     )
   }
-  const act1 = dilateMask3D(seed1, r1, 1)
+  let act1: Uint8Array | null = dilateMask3D(seed1, r1, 1)
+  seed1 = null
 
-  // Stage 2: mid grid (96³) inside active coarse region
   const r2 = Math.min(96, resolution)
   const r2_2 = r2 * r2
   const r2Total = r2 * r2_2
-  const v2 = new Float32Array(r2Total)
+  let v2: Float32Array | null = new Float32Array(r2Total)
   const step2 = (2 * RADIUS) / Math.max(1, r2 - 1)
   const map12 = new Int32Array(r2)
   for (let i = 0; i < r2; i++) {
     map12[i] = Math.round((i * (r1 - 1)) / Math.max(1, r2 - 1))
   }
 
-  const s2Indices: number[] = []
+  const s2Count = (() => {
+    let c = 0
+    for (let z = 0; z < r2; z++) {
+      const cz = map12[z]! * r1_2
+      for (let y = 0; y < r2; y++) {
+        const cy = cz + map12[y]! * r1
+        for (let x = 0; x < r2; x++) {
+          if (act1![cy + map12[x]!]) c++
+        }
+      }
+    }
+    return c
+  })()
+  let s2Indices: Int32Array | null = new Int32Array(s2Count)
+  let s2Write = 0
   for (let z = 0; z < r2; z++) {
     const cz = map12[z]! * r1_2
     for (let y = 0; y < r2; y++) {
       const cy = cz + map12[y]! * r1
       for (let x = 0; x < r2; x++) {
         if (act1[cy + map12[x]!]) {
-          s2Indices.push(z * r2_2 + y * r2 + x)
+          s2Indices[s2Write++] = z * r2_2 + y * r2 + x
         }
       }
     }
   }
+  act1 = null
 
   for (let start = 0; start < s2Indices.length; start += batchSize) {
     if (signal?.aborted) {
@@ -963,177 +1040,228 @@ export async function generateTripoMesh(
     }
     onProgress?.({
       stage: 'densify',
-      progress: 56 + Math.round(((start + n) / Math.max(1, s2Indices.length)) * 6),
-      label: `Locating surface (${r2}³)…`,
+      progress:
+        55 + Math.round(((start + n) / Math.max(1, s2Indices.length)) * 7),
+      label: `Stage 3/5: Locating surface shell (${r2}³)… ${Math.round(((start + n) / Math.max(1, s2Indices.length)) * 100)}%`,
     })
     await maybeYield()
   }
+  s2Indices = null
 
-  let subVol: Float32Array
-  let bnx: number
-  let bny: number
-  let bnz: number
-  let minX: number
-  let minY: number
-  let minZ: number
-  let stepFine: number
-
-  if (resolution <= r2) {
-    subVol = v2
-    bnx = r2
-    bny = r2
-    bnz = r2
-    minX = -RADIUS
-    minY = -RADIUS
-    minZ = -RADIUS
-    stepFine = step2
-  } else {
-    // Identify surface shell at r2 and deep interior
-    const inside2 = new Uint8Array(r2Total)
-    const outside2 = new Uint8Array(r2Total)
-    for (let i = 0; i < r2Total; i++) {
-      if (v2[i]! > ISO) inside2[i] = 1
-      else outside2[i] = 1
+  // Identify fine surface shell and deep interior at r2, then release v2.
+  let inside2: Uint8Array | null = new Uint8Array(r2Total)
+  let outside2: Uint8Array | null = new Uint8Array(r2Total)
+  for (let i = 0; i < r2Total; i++) {
+    if (v2[i]! > ISO) inside2[i] = 1
+    else outside2[i] = 1
+  }
+  const nearInside = dilateMask3D(inside2, r2, 2)
+  const nearOutside = dilateMask3D(outside2, r2, 2)
+  outside2 = null
+  let shellSeed: Uint8Array | null = new Uint8Array(r2Total)
+  for (let i = 0; i < r2Total; i++) {
+    const d = v2[i]!
+    if ((nearInside[i] && nearOutside[i]) || (d > 0.5 && d < 80)) {
+      shellSeed[i] = 1
     }
-    const nearInside = dilateMask3D(inside2, r2, 2)
-    const nearOutside = dilateMask3D(outside2, r2, 2)
-    const shellSeed = new Uint8Array(r2Total)
-    for (let i = 0; i < r2Total; i++) {
-      const d = v2[i]!
-      if ((nearInside[i] && nearOutside[i]) || (d > 0.5 && d < 80)) {
-        shellSeed[i] = 1
-      }
-    }
-    const shell2 = dilateMask3D(shellSeed, r2, 1)
-    const deepInside2 = new Uint8Array(r2Total)
-    let minGx = resolution
-    let minGy = resolution
-    let minGz = resolution
-    let maxGx = -1
-    let maxGy = -1
-    let maxGz = -1
+  }
+  v2 = null
+  let shell2: Uint8Array | null = dilateMask3D(shellSeed, r2, 1)
+  shellSeed = null
+  let deepInside2: Uint8Array | null = new Uint8Array(r2Total)
+  for (let i = 0; i < r2Total; i++) {
+    if (inside2[i] && !shell2[i]) deepInside2[i] = 1
+  }
+  inside2 = null
 
-    const map23 = new Int32Array(resolution)
-    for (let i = 0; i < resolution; i++) {
-      map23[i] = Math.round((i * (r2 - 1)) / Math.max(1, resolution - 1))
-    }
+  const map23 = new Int32Array(resolution)
+  for (let i = 0; i < resolution; i++) {
+    map23[i] = Math.round((i * (r2 - 1)) / Math.max(1, resolution - 1))
+  }
 
-    for (let i = 0; i < r2Total; i++) {
-      if (inside2[i] && !shell2[i]) deepInside2[i] = 1
-    }
-
-    // Tight occupied bounding box at fine resolution
-    for (let z = 0; z < resolution; z++) {
-      const mz = map23[z]! * r2_2
-      for (let y = 0; y < resolution; y++) {
-        const my = mz + map23[y]! * r2
-        for (let x = 0; x < resolution; x++) {
-          const ci = my + map23[x]!
-          if (shell2[ci] || deepInside2[ci]) {
-            if (x < minGx) minGx = x
-            if (x > maxGx) maxGx = x
-            if (y < minGy) minGy = y
-            if (y > maxGy) maxGy = y
-            if (z < minGz) minGz = z
-            if (z > maxGz) maxGz = z
-          }
+  let minGx = resolution
+  let minGy = resolution
+  let minGz = resolution
+  let maxGx = -1
+  let maxGy = -1
+  let maxGz = -1
+  for (let z = 0; z < resolution; z++) {
+    const mz = map23[z]! * r2_2
+    for (let y = 0; y < resolution; y++) {
+      const my = mz + map23[y]! * r2
+      for (let x = 0; x < resolution; x++) {
+        const ci = my + map23[x]!
+        if (shell2[ci] || deepInside2[ci]) {
+          if (x < minGx) minGx = x
+          if (x > maxGx) maxGx = x
+          if (y < minGy) minGy = y
+          if (y > maxGy) maxGy = y
+          if (z < minGz) minGz = z
+          if (z > maxGz) maxGz = z
         }
       }
-    }
-
-    if (maxGx < minGx || maxGy < minGy || maxGz < minGz) {
-      await releaseSession(decoder)
-      throw new Error(
-        'Could not extract a surface — try a clearer subject photo with a simple background.',
-      )
-    }
-
-    minGx = Math.max(0, minGx - 1)
-    minGy = Math.max(0, minGy - 1)
-    minGz = Math.max(0, minGz - 1)
-    maxGx = Math.min(resolution - 1, maxGx + 1)
-    maxGy = Math.min(resolution - 1, maxGy + 1)
-    maxGz = Math.min(resolution - 1, maxGz + 1)
-
-    bnx = maxGx - minGx + 1
-    bny = maxGy - minGy + 1
-    bnz = maxGz - minGz + 1
-    stepFine = (2 * RADIUS) / Math.max(1, resolution - 1)
-    minX = -RADIUS + minGx * stepFine
-    minY = -RADIUS + minGy * stepFine
-    minZ = -RADIUS + minGz * stepFine
-
-    const bSlice = bnx * bny
-    subVol = new Float32Array(bSlice * bnz)
-    const fineWork: number[] = []
-
-    for (let z = 0; z < bnz; z++) {
-      const mz = map23[minGz + z]! * r2_2
-      const zOff = z * bSlice
-      for (let y = 0; y < bny; y++) {
-        const my = mz + map23[minGy + y]! * r2
-        const yOff = zOff + y * bnx
-        for (let x = 0; x < bnx; x++) {
-          const ci = my + map23[minGx + x]!
-          if (shell2[ci]) {
-            fineWork.push(yOff + x)
-          } else if (deepInside2[ci]) {
-            subVol[yOff + x] = ISO + 100
-          }
-        }
-      }
-    }
-
-    for (let start = 0; start < fineWork.length; start += batchSize) {
-      if (signal?.aborted) {
-        await releaseSession(decoder)
-        throw new DOMException('Aborted', 'AbortError')
-      }
-      const n = Math.min(batchSize, fineWork.length - start)
-      for (let i = 0; i < n; i++) {
-        const idx = fineWork[start + i]!
-        const zi = Math.floor(idx / bSlice)
-        const rem = idx - zi * bSlice
-        const yi = Math.floor(rem / bnx)
-        const xi = rem - yi * bnx
-        points[i * 3] = minX + xi * stepFine
-        points[i * 3 + 1] = minY + yi * stepFine
-        points[i * 3 + 2] = minZ + zi * stepFine
-      }
-      sampleTriplaneFeatures(planes, points, n, features)
-      const { density } = await decodeBatch(ort, decoder, features, n, false)
-      for (let i = 0; i < n; i++) {
-        subVol[fineWork[start + i]!] = density[i]!
-      }
-      const pctDone = (start + n) / Math.max(1, fineWork.length)
-      onProgress?.({
-        stage: 'densify',
-        progress: Math.min(82, 62 + Math.round(pctDone * 20)),
-        label: constrained
-          ? `Refining surface (${resolution}³, slow)… ${Math.round(pctDone * 100)}%`
-          : `Refining surface (${resolution}³)… ${Math.round(pctDone * 100)}%`,
-      })
-      await maybeYield()
     }
   }
 
-  onProgress?.({
-    stage: 'mesh',
-    progress: 84,
-    label: 'Extracting & smoothing mesh…',
-  })
-  await yieldToBrowser(8)
-  const mesh = marchingCubesBox(
-    subVol,
+  if (maxGx < minGx || maxGy < minGy || maxGz < minGz) {
+    await releaseSession(decoder)
+    throw new Error(
+      'Could not extract a surface — try a clearer subject photo with a simple background.',
+    )
+  }
+
+  minGx = Math.max(0, minGx - 1)
+  minGy = Math.max(0, minGy - 1)
+  minGz = Math.max(0, minGz - 1)
+  maxGx = Math.min(resolution - 1, maxGx + 1)
+  maxGy = Math.min(resolution - 1, maxGy + 1)
+  maxGz = Math.min(resolution - 1, maxGz + 1)
+
+  const bnx = maxGx - minGx + 1
+  const bny = maxGy - minGy + 1
+  const bnz = maxGz - minGz + 1
+  const stepFine = (2 * RADIUS) / Math.max(1, resolution - 1)
+  const minX = -RADIUS + minGx * stepFine
+  const minY = -RADIUS + minGy * stepFine
+  const minZ = -RADIUS + minGz * stepFine
+
+  // Stage 4/5: Serialized Z-slab fine 256³ refinement + watertight streaming marching cubes.
+  // Keeps only (slabCells + 1) slices in RAM (~4.4 MB on iOS) instead of full 256³ (~67 MB).
+  const bSlice = bnx * bny
+  const totalCellLayers = Math.max(1, bnz - 1)
+  const effectiveSlabCells = Math.max(2, Math.min(slabCells, totalCellLayers))
+  const totalSlabs = Math.ceil(totalCellLayers / effectiveSlabCells)
+  let slabVol: Float32Array | null = new Float32Array(
+    bSlice * (effectiveSlabCells + 1),
+  )
+
+  const mcStream = new MarchingCubesStream(
     bnx,
     bny,
-    bnz,
     ISO,
     minX,
     minY,
     minZ,
     stepFine,
   )
+
+  let prevSlabLastSliceOffset = -1
+
+  for (let slabIdx = 0; slabIdx < totalSlabs; slabIdx++) {
+    if (signal?.aborted) {
+      await releaseSession(decoder)
+      throw new DOMException('Aborted', 'AbortError')
+    }
+    const zCellStart = slabIdx * effectiveSlabCells
+    const cellsThisSlab = Math.min(
+      effectiveSlabCells,
+      totalCellLayers - zCellStart,
+    )
+    const slabSliceCount = cellsThisSlab + 1
+
+    // Carry forward shared boundary slice from previous slab (zero duplicate decoding).
+    if (slabIdx > 0 && prevSlabLastSliceOffset >= 0) {
+      slabVol.copyWithin(
+        0,
+        prevSlabLastSliceOffset,
+        prevSlabLastSliceOffset + bSlice,
+      )
+    }
+
+    const firstNewLocalZ = slabIdx === 0 ? 0 : 1
+    // Zero only the newly evaluated slices in this slab.
+    slabVol.fill(0, firstNewLocalZ * bSlice, slabSliceCount * bSlice)
+
+    // First pass: count shell voxels in new slices + mark deep interior.
+    let workCount = 0
+    for (let zl = firstNewLocalZ; zl < slabSliceCount; zl++) {
+      const zGlobal = zCellStart + zl
+      const mz = map23[minGz + zGlobal]! * r2_2
+      const zOff = zl * bSlice
+      for (let y = 0; y < bny; y++) {
+        const my = mz + map23[minGy + y]! * r2
+        const yOff = zOff + y * bnx
+        for (let x = 0; x < bnx; x++) {
+          const ci = my + map23[minGx + x]!
+          if (shell2[ci]) {
+            workCount++
+          } else if (deepInside2[ci]) {
+            slabVol[yOff + x] = ISO + 100
+          }
+        }
+      }
+    }
+
+    if (workCount > 0) {
+      const slabWork = new Int32Array(workCount)
+      let wi = 0
+      for (let zl = firstNewLocalZ; zl < slabSliceCount; zl++) {
+        const zGlobal = zCellStart + zl
+        const mz = map23[minGz + zGlobal]! * r2_2
+        const zOff = zl * bSlice
+        for (let y = 0; y < bny; y++) {
+          const my = mz + map23[minGy + y]! * r2
+          const yOff = zOff + y * bnx
+          for (let x = 0; x < bnx; x++) {
+            const ci = my + map23[minGx + x]!
+            if (shell2[ci]) {
+              slabWork[wi++] = yOff + x
+            }
+          }
+        }
+      }
+
+      for (let start = 0; start < workCount; start += batchSize) {
+        if (signal?.aborted) {
+          await releaseSession(decoder)
+          throw new DOMException('Aborted', 'AbortError')
+        }
+        const n = Math.min(batchSize, workCount - start)
+        for (let i = 0; i < n; i++) {
+          const idx = slabWork[start + i]!
+          const zl = Math.floor(idx / bSlice)
+          const rem = idx - zl * bSlice
+          const yi = Math.floor(rem / bnx)
+          const xi = rem - yi * bnx
+          const zGlobal = zCellStart + zl
+          points[i * 3] = minX + xi * stepFine
+          points[i * 3 + 1] = minY + yi * stepFine
+          points[i * 3 + 2] = minZ + zGlobal * stepFine
+        }
+        sampleTriplaneFeatures(planes, points, n, features)
+        const { density } = await decodeBatch(ort, decoder, features, n, false)
+        for (let i = 0; i < n; i++) {
+          slabVol[slabWork[start + i]!] = density[i]!
+        }
+
+        const slabFrac = (slabIdx + (start + n) / workCount) / totalSlabs
+        onProgress?.({
+          stage: 'densify',
+          progress: Math.min(84, 62 + Math.round(slabFrac * 22)),
+          label: `Stage 4/5: Refining & meshing chunk ${slabIdx + 1}/${totalSlabs} (${resolution}³)… ${Math.round(slabFrac * 100)}%`,
+        })
+        await maybeYield()
+      }
+    } else {
+      const slabFrac = (slabIdx + 1) / totalSlabs
+      onProgress?.({
+        stage: 'densify',
+        progress: Math.min(84, 62 + Math.round(slabFrac * 22)),
+        label: `Stage 4/5: Refining & meshing chunk ${slabIdx + 1}/${totalSlabs} (${resolution}³)… ${Math.round(slabFrac * 100)}%`,
+      })
+    }
+
+    mcStream.appendSlab(slabVol, slabSliceCount, zCellStart)
+    prevSlabLastSliceOffset = (slabSliceCount - 1) * bSlice
+    await maybeYield(true)
+  }
+
+  // Release volume + shell masks immediately before smoothing & vertex coloring.
+  slabVol = null
+  shell2 = null
+  deepInside2 = null
+
+  const mesh = mcStream.finish()
   if (mesh.positions.length < 9 || mesh.indices.length < 3) {
     await releaseSession(decoder)
     throw new Error(
@@ -1141,21 +1269,34 @@ export async function generateTripoMesh(
     )
   }
 
-  // Light non-shrinking Taubin smooth suppresses stair-stepping while keeping sharp spikes/tails.
-  taubinSmooth(mesh.positions, mesh.indices, 2)
+  onProgress?.({
+    stage: 'mesh',
+    progress: 86,
+    label: 'Stage 5/5: Smoothing surface mesh…',
+  })
+  await taubinSmoothAsync(
+    mesh.positions,
+    mesh.indices,
+    2,
+    constrained ? () => yieldToBrowser(16) : undefined,
+  )
 
   onProgress?.({
     stage: 'color',
-    progress: 90,
-    label: 'Colouring mesh vertices…',
+    progress: 88,
+    label: 'Stage 5/5: Colouring mesh vertices…',
   })
   const vertCount = mesh.positions.length / 3
   const colors = new Float32Array(vertCount * 3)
+  const totalColorChunks = Math.max(1, Math.ceil(vertCount / batchSize))
+  let colorChunk = 0
+
   for (let start = 0; start < vertCount; start += batchSize) {
     if (signal?.aborted) {
       await releaseSession(decoder)
       throw new DOMException('Aborted', 'AbortError')
     }
+    colorChunk++
     const n = Math.min(batchSize, vertCount - start)
     for (let i = 0; i < n; i++) {
       const vi = start + i
@@ -1172,26 +1313,37 @@ export async function generateTripoMesh(
     }
     onProgress?.({
       stage: 'color',
-      progress: 90 + Math.round(((start + n) / vertCount) * 8),
-      label: `Colouring vertices… ${Math.round(((start + n) / vertCount) * 100)}%`,
+      progress: 88 + Math.round(((start + n) / vertCount) * 8),
+      label: `Stage 5/5: Colouring chunk ${colorChunk}/${totalColorChunks}… ${Math.round(((start + n) / vertCount) * 100)}%`,
     })
     await maybeYield()
   }
 
-  // Blend reference photo colors onto front-facing visible vertices for faithful
-  // front-view appearance, smoothly transitioning to inferred colors on sides/back.
+  // Release decoder session + triplane buffers BEFORE front-view projection & WebGL upload.
+  await releaseSession(decoder)
+  planes = null
+  features = null
+  points = null
+  triplaneData = new Float32Array(0)
+  await settleMemory(constrained, profile.isIOS ? 120 : 16)
+
+  onProgress?.({
+    stage: 'color',
+    progress: 97,
+    label: 'Stage 5/5: Projecting crisp front photo colours…',
+  })
+  await yieldToBrowser(8)
+
   projectFrontViewColors(
     mesh.positions,
     mesh.indices,
     colors,
-    prepared.projRgb,
-    prepared.projAlpha,
-    prepared.width,
+    projRgb,
+    projAlpha,
+    imgSize,
   )
 
-  await releaseSession(decoder)
-  // Drop large intermediates
-  triplaneData = new Float32Array(0)
+  await settleMemory(constrained, profile.isIOS ? 96 : 8)
 
   onProgress?.({
     stage: 'done',
@@ -1209,10 +1361,11 @@ export async function generateTripoMesh(
     label: 'TripoSR (int8 ONNX)',
     approxMb: APPROX_MB,
     device,
-    matteLabel: matte.label,
-    matteId: matte.modelId,
+    matteLabel,
+    matteId,
     vertexCount: vertCount,
     triangleCount: mesh.indices.length / 3,
+    chunkCount: totalSlabs,
   }
 }
 

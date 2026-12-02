@@ -7,6 +7,7 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "lint": "oxlint",
+    "test": "node --import ./tests/ts-resolve.mjs --test tests/*.test.ts && node scripts/smoke-glb-export.mjs",
     "preview": "vite preview",
     "api": "cd server && python -m photo3d_api"
   },

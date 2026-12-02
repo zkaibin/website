@@ -13,18 +13,13 @@ import {
   type IngestedImage,
 } from './lib/ingest'
 import type { DepthProgress } from './lib/depth'
-import type { FillProgress } from './lib/fillPipeline'
 import {
   canRunTripoSR,
   generateTripoMesh,
-  tripoIosExperimentalHint,
   tripoModelApproxMb,
   type TripoProgress,
 } from './lib/tripoSR'
-import {
-  generateCloudGlb,
-  type CloudGlbProgress,
-} from './lib/cloudGlb'
+import { generateCloudGlb, type CloudGlbProgress } from './lib/cloudGlb'
 import {
   generateLocalGlb,
   normalizeLocalApiBase,
@@ -34,31 +29,24 @@ import {
 import { solidMeshToGlbBlob } from './lib/glbExport'
 import { downloadBlob } from './lib/capture'
 import { canUseBiRefNet } from './lib/matte'
+import { releaseCanvas, settleMemory } from './lib/memory'
 
 type AppPhase =
   | 'landing'
   | 'processing'
   | 'explore'
-  | 'filling'
   | 'meshing'
   | 'clouding'
   | 'localing'
   | 'error'
 
-const FILL_PREF_KEY = 'photo3d-auto-fill'
-const HQ_FILL_PREF_KEY = 'photo3d-hq-fill'
-const PORTRAIT_FILL_PREF_KEY = 'photo3d-portrait-fill'
 const LOCAL_API_PREF_KEY = 'photo3d-local-api-url'
 
 export default function App() {
   const [phase, setPhase] = useState<AppPhase>('landing')
   const [profile, setProfile] = useState<DeviceProfile | null>(null)
   const [progress, setProgress] = useState<
-    | DepthProgress
-    | FillProgress
-    | TripoProgress
-    | CloudGlbProgress
-    | LocalGlbProgress
+    DepthProgress | TripoProgress | CloudGlbProgress | LocalGlbProgress
   >({
     stage: 'download',
     progress: 0,
@@ -75,6 +63,7 @@ export default function App() {
     resolution: number
     vertexCount: number
     triangleCount: number
+    chunkCount: number
   } | null>(null)
   const [useGlb, setUseGlb] = useState(true)
   const [cloudMeta, setCloudMeta] = useState<{
@@ -90,57 +79,13 @@ export default function App() {
     device: string
     dtype: string
     fileName: string
-  } | null>(null)
-  const [fillMeta, setFillMeta] = useState<{
-    modelId: string
-    modelLabel: string
-    approxMb: number
-    device: string
-    generative: boolean
-    matteId: string
-    matteLabel: string
-    matteApproxMb: number
-    hasMid: boolean
-    higherQuality: boolean
-    personPath: boolean
-    oneTile: boolean
-    tileContent: number
-    tileCount: number
-    fillPath: string
-    personGateReason: string
+    tiled: boolean
+    chunkCount: number
   } | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
   const [exportingGlb, setExportingGlb] = useState(false)
-  const [useLayers, setUseLayers] = useState(true)
-  const [showMask, setShowMask] = useState(false)
-  const [fillToast, setFillToast] = useState<string | null>(null)
-  const [autoFill, setAutoFill] = useState(() => {
-    try {
-      return localStorage.getItem(FILL_PREF_KEY) === '1'
-    } catch {
-      return false
-    }
-  })
-  const [higherQuality, setHigherQuality] = useState(() => {
-    try {
-      return localStorage.getItem(HQ_FILL_PREF_KEY) === '1'
-    } catch {
-      return false
-    }
-  })
-  /** Manual portrait override: auto | force | off */
-  const [portraitFill, setPortraitFill] = useState<'auto' | 'force' | 'off'>(
-    () => {
-      try {
-        const v = localStorage.getItem(PORTRAIT_FILL_PREF_KEY)
-        if (v === 'force' || v === 'off' || v === 'auto') return v
-      } catch {
-        /* ignore */
-      }
-      return 'auto'
-    },
-  )
+  const [statusToast, setStatusToast] = useState<string | null>(null)
   const [localApiUrl, setLocalApiUrl] = useState(() => {
     try {
       return localStorage.getItem(LOCAL_API_PREF_KEY) || ''
@@ -152,22 +97,20 @@ export default function App() {
 
   const imageRef = useRef<IngestedImage | null>(null)
   const cancelRef = useRef(false)
-  const fillAbortRef = useRef<AbortController | null>(null)
   const meshAbortRef = useRef<AbortController | null>(null)
   const cloudAbortRef = useRef<AbortController | null>(null)
   const localAbortRef = useRef<AbortController | null>(null)
   const viewerRef = useRef<DepthViewerHandle>(null)
-  const baseMeshRef = useRef<ViewerMeshData | null>(null)
 
   useEffect(() => {
     void detectDevice().then(setProfile)
   }, [])
 
   useEffect(() => {
-    if (!fillToast) return
-    const t = window.setTimeout(() => setFillToast(null), 4200)
+    if (!statusToast) return
+    const t = window.setTimeout(() => setStatusToast(null), 4200)
     return () => window.clearTimeout(t)
-  }, [fillToast])
+  }, [statusToast])
 
   useEffect(() => {
     const base = normalizeLocalApiBase(localApiUrl)
@@ -227,6 +170,7 @@ export default function App() {
           matteLabel: 'none',
           vertexCount: 4,
           triangleCount: 4,
+          chunkCount: 1,
         },
       })
       setSolidMeta({
@@ -238,24 +182,25 @@ export default function App() {
         resolution: 8,
         vertexCount: 4,
         triangleCount: 4,
+        chunkCount: 1,
       })
       setMeta({
         model: 'demo',
         device: 'cpu',
         dtype: 'fp32',
         fileName: 'demo-solid.png',
+        tiled: false,
+        chunkCount: 1,
       })
       setUseSolid(true)
       setPhase('explore')
-      setFillToast('Dev fixture solid loaded — try Download GLB.')
+      setStatusToast('Dev fixture solid loaded — try Download GLB.')
     }, 0)
     return () => window.clearTimeout(id)
   }, [])
 
   const resetToLanding = useCallback(() => {
     cancelRef.current = true
-    fillAbortRef.current?.abort()
-    fillAbortRef.current = null
     meshAbortRef.current?.abort()
     meshAbortRef.current = null
     cloudAbortRef.current?.abort()
@@ -264,175 +209,29 @@ export default function App() {
     localAbortRef.current = null
     disposeIngested(imageRef.current)
     imageRef.current = null
-    baseMeshRef.current = null
-    setMesh(null)
+    setMesh((prev) => {
+      releaseCanvas(prev?.textureSource)
+      return null
+    })
     setMeta(null)
-    setFillMeta(null)
     setSolidMeta(null)
     setCloudMeta((prev) => {
       if (prev?.objectUrl) URL.revokeObjectURL(prev.objectUrl)
       return null
     })
     setError(null)
-    setUseLayers(true)
     setUseSolid(true)
     setUseGlb(true)
-    setShowMask(false)
     setPhase('landing')
   }, [])
 
-  const applyFillResult = useCallback(
-    (
-      base: ViewerMeshData,
-      fill: Awaited<
-        ReturnType<typeof import('./lib/fillPipeline').runOcclusionFill>
-      >,
-    ) => {
-      const next: ViewerMeshData = {
-        ...base,
-        fgDepth: base.depth,
-        fgDepthWidth: base.depthWidth,
-        fgDepthHeight: base.depthHeight,
-        layers: {
-          backgroundTexture: fill.backgroundTexture,
-          backgroundDepth: fill.backgroundDepth,
-          depthWidth: fill.depthWidth,
-          depthHeight: fill.depthHeight,
-          foregroundDrop: fill.foregroundDrop,
-          dropWidth: base.depthWidth,
-          dropHeight: base.depthHeight,
-          backgroundWorldScale: fill.backgroundWorldScale,
-          softAlpha: fill.softAlpha,
-          softAlphaWidth: base.depthWidth,
-          softAlphaHeight: base.depthHeight,
-          mid: fill.midLayer
-            ? {
-                texture: fill.midLayer.texture,
-                depth: fill.midLayer.depth,
-                depthWidth: fill.midLayer.depthWidth,
-                depthHeight: fill.midLayer.depthHeight,
-                drop: fill.midLayer.drop,
-                dropWidth: fill.midLayer.dropWidth,
-                dropHeight: fill.midLayer.dropHeight,
-                worldScale: fill.midLayer.worldScale,
-                coverage: fill.midLayer.coverage,
-              }
-            : undefined,
-          modelLabel: fill.modelLabel,
-          modelId: fill.modelId,
-          approxMb: fill.approxMb,
-          device: fill.device,
-          generative: fill.generative,
-          matteLabel: fill.matteLabel,
-          matteId: fill.matteId,
-        },
-      }
-      ;(next as ViewerMeshData & { maskPreview?: HTMLCanvasElement }).maskPreview =
-        fill.maskPreview
-      setMesh(next)
-      setFillMeta({
-        modelId: fill.modelId,
-        modelLabel: fill.modelLabel,
-        approxMb: fill.approxMb,
-        device: fill.device,
-        generative: fill.generative,
-        matteId: fill.matteId,
-        matteLabel: fill.matteLabel,
-        matteApproxMb: fill.matteApproxMb,
-        hasMid: Boolean(fill.midLayer),
-        higherQuality: fill.higherQuality,
-        personPath: fill.personPath,
-        oneTile: fill.oneTile,
-        tileContent: fill.tileContent,
-        tileCount: fill.tileCount,
-        fillPath: fill.fillPath,
-        personGateReason: fill.personGate.reason,
-      })
-      setUseLayers(true)
-    },
-    [],
-  )
-
-  const runFill = useCallback(
-    async (base?: ViewerMeshData) => {
-      if (!profile) return
-      const source = base ?? baseMeshRef.current ?? mesh
-      if (!source) return
-
-      fillAbortRef.current?.abort()
-      const ac = new AbortController()
-      fillAbortRef.current = ac
-      cancelRef.current = false
-
-      setPhase('filling')
-      setProgress({
-        stage: 'edges',
-        progress: 2,
-        label: higherQuality
-          ? 'Higher-quality fill (on-device, may take several minutes)…'
-          : 'Fill stays on-device — detecting layers…',
-      })
-      setFillToast(null)
-
-      try {
-        const { runOcclusionFill } = await import('./lib/fillPipeline')
-        const fill = await runOcclusionFill({
-          textureSource: source.textureSource,
-          depth: source.fgDepth ?? source.depth,
-          depthWidth: source.fgDepthWidth ?? source.depthWidth,
-          depthHeight: source.fgDepthHeight ?? source.depthHeight,
-          profile,
-          higherQuality,
-          personGateMode: portraitFill,
-          signal: ac.signal,
-          onProgress: (p) => {
-            if (!ac.signal.aborted) setProgress(p)
-          },
-        })
-        if (ac.signal.aborted) return
-        applyFillResult(source, fill)
-        setPhase('explore')
-        const midNote = fill.midLayer ? ' Mid-layer enabled.' : ''
-        const pathNote = fill.personPath
-          ? ' Person path (H1).'
-          : ''
-        setFillToast(
-          fill.generative
-            ? `Occlusion fill ready — orbit to reveal behind/side content.${pathNote}${midNote}`
-            : 'Soft fill ready (heuristic). Local model unavailable.',
-        )
-      } catch (err) {
-        if (err instanceof DOMException && err.name === 'AbortError') {
-          setPhase('explore')
-          setFillToast('Fill cancelled — original mesh kept.')
-          return
-        }
-        console.error(err)
-        setPhase('explore')
-        setFillToast(
-          err instanceof Error
-            ? `Fill failed: ${err.message}`
-            : 'Fill failed — original mesh kept.',
-        )
-      } finally {
-        if (fillAbortRef.current === ac) fillAbortRef.current = null
-      }
-    },
-    [profile, mesh, applyFillResult, higherQuality, portraitFill],
-  )
-
   const runSolidMesh = useCallback(async () => {
     if (!profile || !mesh) return
-    const iosExperimental = profile.isIOS
-    if (!canRunTripoSR(profile, { allowIosExperimental: iosExperimental })) {
-      setFillToast(tripoIosExperimentalHint())
-      return
-    }
-    if (iosExperimental) {
-      const ok = window.confirm(
-        `${tripoIosExperimentalHint()}\n\nTry in-tab anyway? (Often reloads the page.) Prefer Local server 3D if your Mac Mini API is running.`,
+    if (!canRunTripoSR(profile)) {
+      setStatusToast(
+        'This device reports less than 2 GB RAM. Try Cloud GLB or Local server 3D.',
       )
-      if (!ok) return
+      return
     }
 
     meshAbortRef.current?.abort()
@@ -440,28 +239,32 @@ export default function App() {
     meshAbortRef.current = ac
     setPhase('meshing')
     setProgress({
-      stage: 'download',
+      stage: 'matte',
       progress: 1,
-      label: `Preparing TripoSR (~${tripoModelApproxMb()} MB on first visit)…`,
+      label: `Preparing chunked on-device 3D (~${tripoModelApproxMb()} MB on first visit)…`,
     })
-    setFillToast(null)
+    setStatusToast(null)
 
     try {
-      // Desktop matte is disposed before TripoSR loads, so always prefer
-      // BiRefNet Lite when supported (much cleaner hair/tails/illustrations than U²-Net-p).
+      // Wait for React to unmount DepthViewer and release its WebGL context
+      // before allocating ONNX Runtime WASM/WebGPU buffers.
+      await settleMemory(
+        profile.isIOS || profile.isMobile,
+        profile.isIOS ? 180 : 32,
+      )
+      if (ac.signal.aborted) throw new DOMException('Aborted', 'AbortError')
+
       const matteKind = canUseBiRefNet(profile) ? 'birefnet-lite' : 'u2netp'
 
       const solid = await generateTripoMesh(mesh.textureSource, profile, {
         signal: ac.signal,
-        higherQuality,
         matteKind,
-        allowIosExperimental: iosExperimental,
         onProgress: (p) => {
           if (!ac.signal.aborted) setProgress(p)
         },
       })
 
-      if (ac.signal.aborted) return
+      if (ac.signal.aborted) throw new DOMException('Aborted', 'AbortError')
 
       setMesh((prev) =>
         prev
@@ -479,6 +282,7 @@ export default function App() {
                 matteLabel: solid.matteLabel,
                 vertexCount: solid.vertexCount,
                 triangleCount: solid.triangleCount,
+                chunkCount: solid.chunkCount,
               },
             }
           : prev,
@@ -492,16 +296,20 @@ export default function App() {
         resolution: solid.resolution,
         vertexCount: solid.vertexCount,
         triangleCount: solid.triangleCount,
+        chunkCount: solid.chunkCount,
       })
       setUseSolid(true)
       setPhase('explore')
-      setFillToast(
+      setStatusToast(
         `3D model ready — drag for full 360° (${solid.triangleCount.toLocaleString()} tris).`,
       )
     } catch (err) {
-      if (ac.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+      if (
+        ac.signal.aborted ||
+        (err instanceof DOMException && err.name === 'AbortError')
+      ) {
         setPhase('explore')
-        setFillToast('3D mesh cancelled — parallax view kept.')
+        setStatusToast('3D mesh cancelled — parallax view kept.')
         return
       }
       console.error(err)
@@ -509,16 +317,16 @@ export default function App() {
       const detail =
         err instanceof Error
           ? err.message
-          : '3D mesh failed — parallax / fill view kept (not a 360° model).'
-      setFillToast(
+          : '3D mesh failed — parallax view kept (not a 360° model).'
+      setStatusToast(
         /parallax|Local server|Cloud GLB|refresh/i.test(detail)
           ? detail
-          : `${detail} — still showing parallax/fill (not a full 360° model).`,
+          : `${detail} — still showing parallax view (not a full 360° model).`,
       )
     } finally {
       if (meshAbortRef.current === ac) meshAbortRef.current = null
     }
-  }, [profile, mesh, higherQuality])
+  }, [profile, mesh])
 
   const runCloudGlb = useCallback(async () => {
     if (!mesh) return
@@ -531,19 +339,18 @@ export default function App() {
       progress: 1,
       label: 'Preparing cloud GLB (Hunyuan3D-2 on Hugging Face)…',
     })
-    setFillToast(null)
+    setStatusToast(null)
 
     try {
       const result = await generateCloudGlb(mesh.textureSource, {
         signal: ac.signal,
-        higherQuality,
         onProgress: (prog) => {
           if (!ac.signal.aborted) setProgress(prog)
         },
       })
       if (ac.signal.aborted) {
         URL.revokeObjectURL(result.objectUrl)
-        return
+        throw new DOMException('Aborted', 'AbortError')
       }
 
       setCloudMeta((prev) => {
@@ -577,7 +384,7 @@ export default function App() {
       const faces = result.faceCount
         ? ` · ${result.faceCount.toLocaleString()} faces`
         : ''
-      setFillToast(
+      setStatusToast(
         `Cloud GLB ready — drag for full 360°${faces}. Photo was uploaded to Hugging Face.`,
       )
     } catch (err) {
@@ -586,12 +393,12 @@ export default function App() {
         (err instanceof DOMException && err.name === 'AbortError')
       ) {
         setPhase('explore')
-        setFillToast('Cloud GLB cancelled — local view kept.')
+        setStatusToast('Cloud GLB cancelled — local view kept.')
         return
       }
       console.error(err)
       setPhase('explore')
-      setFillToast(
+      setStatusToast(
         err instanceof Error
           ? err.message
           : 'Cloud GLB failed — local view kept.',
@@ -599,13 +406,13 @@ export default function App() {
     } finally {
       if (cloudAbortRef.current === ac) cloudAbortRef.current = null
     }
-  }, [mesh, higherQuality])
+  }, [mesh])
 
   const runLocalGlb = useCallback(async () => {
     if (!mesh) return
     const base = normalizeLocalApiBase(localApiUrl)
     if (!base) {
-      setFillToast(
+      setStatusToast(
         'Set Local API URL below (Mac Mini LAN IP, e.g. http://192.168.1.20:8787).',
       )
       return
@@ -620,19 +427,19 @@ export default function App() {
       progress: 1,
       label: 'Connecting to local TripoSR API…',
     })
-    setFillToast(null)
+    setStatusToast(null)
 
     try {
       const result = await generateLocalGlb(mesh.textureSource, base, {
         signal: ac.signal,
-        resolution: higherQuality ? 128 : profile?.isMobile ? 72 : 96,
+        resolution: 256,
         onProgress: (prog) => {
           if (!ac.signal.aborted) setProgress(prog)
         },
       })
       if (ac.signal.aborted) {
         URL.revokeObjectURL(result.objectUrl)
-        return
+        throw new DOMException('Aborted', 'AbortError')
       }
 
       setCloudMeta((prev) => {
@@ -661,7 +468,7 @@ export default function App() {
       setPhase('explore')
       const secs =
         result.seconds !== undefined ? ` · ${result.seconds.toFixed(0)}s` : ''
-      setFillToast(
+      setStatusToast(
         `Local TripoSR GLB ready${secs} — same ONNX model as desktop. Photo stayed on your LAN.`,
       )
     } catch (err) {
@@ -670,25 +477,25 @@ export default function App() {
         (err instanceof DOMException && err.name === 'AbortError')
       ) {
         setPhase('explore')
-        setFillToast('Local 3D cancelled — view kept.')
+        setStatusToast('Local 3D cancelled — view kept.')
         return
       }
       console.error(err)
       setPhase('explore')
-      setFillToast(
+      setStatusToast(
         err instanceof Error ? err.message : 'Local 3D failed — view kept.',
       )
     } finally {
       if (localAbortRef.current === ac) localAbortRef.current = null
     }
-  }, [mesh, localApiUrl, higherQuality, profile])
+  }, [mesh, localApiUrl])
 
   const runPipeline = useCallback(
     async (file: File) => {
       if (!profile) return
       cancelRef.current = false
       setError(null)
-      setFillMeta(null)
+      setSolidMeta(null)
       setPhase('processing')
       setProgress({
         stage: 'download',
@@ -698,8 +505,10 @@ export default function App() {
 
       disposeIngested(imageRef.current)
       imageRef.current = null
-      baseMeshRef.current = null
-      setMesh(null)
+      setMesh((prev) => {
+        releaseCanvas(prev?.textureSource)
+        return null
+      })
 
       try {
         const ingested = await ingestFile(file, profile.maxTextureEdge)
@@ -733,13 +542,13 @@ export default function App() {
 
         setProgress({
           stage: 'infer',
-          progress: 92,
-          label: 'Sculpting depth mesh…',
+          progress: 96,
+          label: 'Building 3D depth preview…',
         })
 
         const textureSource = bitmapToCanvas(ingested.bitmap)
         const fileName = ingested.fileName
-        // Drop ImageBitmap ASAP — textureSource owns pixels; keeps fill peak lower.
+        // Drop ImageBitmap immediately — textureSource owns pixels.
         disposeIngested(ingested)
         imageRef.current = null
 
@@ -751,22 +560,22 @@ export default function App() {
           meshGrid: profile.meshGrid,
         }
 
-        await new Promise((r) => setTimeout(r, 30))
-        if (cancelRef.current) return
+        await settleMemory(profile.isIOS || profile.isMobile, 24)
+        if (cancelRef.current) {
+          releaseCanvas(textureSource)
+          return
+        }
 
-        baseMeshRef.current = nextMesh
         setMesh(nextMesh)
         setMeta({
           model: depth.modelId,
           device: depth.device,
           dtype: depth.dtype,
           fileName,
+          tiled: depth.tiled,
+          chunkCount: depth.chunkCount,
         })
         setPhase('explore')
-
-        if (autoFill) {
-          void runFill(nextMesh)
-        }
       } catch (err) {
         if (cancelRef.current) return
         console.error(err)
@@ -778,7 +587,7 @@ export default function App() {
         setPhase('error')
       }
     },
-    [profile, autoFill, runFill],
+    [profile],
   )
 
   const onSave = async () => {
@@ -801,19 +610,15 @@ export default function App() {
     try {
       const blob = await solidMeshToGlbBlob(mesh.solid)
       await downloadBlob(blob, glbFileName())
-      setFillToast('GLB downloaded from on-device mesh.')
+      setStatusToast('GLB downloaded from on-device mesh.')
     } catch (err) {
       console.error(err)
-      setFillToast(
+      setStatusToast(
         err instanceof Error ? err.message : 'GLB export failed.',
       )
     } finally {
       setExportingGlb(false)
     }
-  }
-
-  const cancelFill = () => {
-    fillAbortRef.current?.abort()
   }
 
   const cancelMeshing = () => {
@@ -842,55 +647,12 @@ export default function App() {
     }
   }
 
-  const toggleAutoFill = () => {
-    setAutoFill((v) => {
-      const next = !v
-      try {
-        localStorage.setItem(FILL_PREF_KEY, next ? '1' : '0')
-      } catch {
-        /* ignore */
-      }
-      return next
-    })
-  }
-
-  const toggleHigherQuality = () => {
-    setHigherQuality((v) => {
-      const next = !v
-      try {
-        localStorage.setItem(HQ_FILL_PREF_KEY, next ? '1' : '0')
-      } catch {
-        /* ignore */
-      }
-      return next
-    })
-  }
-
-  const cyclePortraitFill = () => {
-    setPortraitFill((v) => {
-      const next = v === 'auto' ? 'force' : v === 'force' ? 'off' : 'auto'
-      try {
-        localStorage.setItem(PORTRAIT_FILL_PREF_KEY, next)
-      } catch {
-        /* ignore */
-      }
-      return next
-    })
-  }
-
-  const hasLayers = Boolean(mesh?.layers)
   const hasSolid = Boolean(mesh?.solid)
   const hasGlb = Boolean(mesh?.glb)
   const showGlb = hasGlb && useGlb
   const showSolid = !showGlb && hasSolid && useSolid
-  const canMesh = Boolean(
-    profile &&
-      canRunTripoSR(profile, { allowIosExperimental: profile.isIOS }),
-  )
+  const canMesh = Boolean(profile && canRunTripoSR(profile))
   const showLocalApi = Boolean(normalizeLocalApiBase(localApiUrl))
-  const maskPreview = (
-    mesh as (ViewerMeshData & { maskPreview?: HTMLCanvasElement }) | null
-  )?.maskPreview
 
   return (
     <div className="app">
@@ -899,7 +661,6 @@ export default function App() {
       )}
 
       {(phase === 'processing' ||
-        phase === 'filling' ||
         phase === 'meshing' ||
         phase === 'clouding' ||
         phase === 'localing') && (
@@ -907,15 +668,13 @@ export default function App() {
           label={progress.label}
           progress={progress.progress}
           title={
-            phase === 'filling'
-              ? 'Filling occlusions'
-              : phase === 'meshing'
-                ? 'Building 3D model'
-                : phase === 'clouding'
-                  ? 'Cloud GLB conversion'
-                  : phase === 'localing'
-                    ? 'Local TripoSR (Mac Mini)'
-                    : 'Building your space'
+            phase === 'meshing'
+              ? 'Building 3D model'
+              : phase === 'clouding'
+                ? 'Cloud GLB conversion'
+                : phase === 'localing'
+                  ? 'Local TripoSR (LAN)'
+                  : 'Building your space'
           }
           privacyNote={
             phase === 'clouding'
@@ -924,24 +683,20 @@ export default function App() {
                 ? 'Same TripoSR ONNX as desktop — runs on your local API (LAN). Photo does not go to Hugging Face.'
                 : phase === 'meshing'
                   ? profile?.isIOS
-                    ? 'Experimental iPhone path — same ~485 MB TripoSR encoder; Safari often kills the tab while loading. Prefer Local server 3D.'
-                    : 'On-device TripoSR — first run ~485 MB, then tiled densify (slow on mobile). Cancel keeps the parallax view.'
-                  : phase === 'filling'
-                    ? higherQuality
-                      ? 'On-device only — higher quality may take several minutes. Cancel keeps the original mesh.'
-                      : 'On-device only — your photo is never uploaded.'
-                    : undefined
+                    ? 'Serialized chunked on-device 3D (256³ desktop quality) — runs step by step to keep memory low. Cancel keeps the parallax view.'
+                    : 'On-device TripoSR (256³ chunked) — first run ~485 MB, stays in your browser. Cancel keeps the parallax view.'
+                  : profile?.useTiledDepth
+                    ? 'Chunked on-device depth estimation — stays in your browser.'
+                    : 'On-device depth estimation — your photo is never uploaded.'
           }
           onCancel={
-            phase === 'filling'
-              ? cancelFill
-              : phase === 'meshing'
-                ? cancelMeshing
-                : phase === 'clouding'
-                  ? cancelClouding
-                  : phase === 'localing'
-                    ? cancelLocaling
-                    : cancelProcessing
+            phase === 'meshing'
+              ? cancelMeshing
+              : phase === 'clouding'
+                ? cancelClouding
+                : phase === 'localing'
+                  ? cancelLocaling
+                  : cancelProcessing
           }
         />
       )}
@@ -952,7 +707,11 @@ export default function App() {
             <p className="process-brand">Photo3D</p>
             <h2>Couldn’t build this view</h2>
             <p>{error}</p>
-            <button type="button" className="btn primary" onClick={resetToLanding}>
+            <button
+              type="button"
+              className="btn primary"
+              onClick={resetToLanding}
+            >
               Try another photo
             </button>
           </div>
@@ -964,17 +723,9 @@ export default function App() {
           <DepthViewer
             ref={viewerRef}
             mesh={mesh}
-            useLayers={useLayers && hasLayers}
-            enhancedOrbit={useLayers && hasLayers}
             useSolid={showSolid}
             useGlb={showGlb}
           />
-
-          {showMask && maskPreview && (
-            <div className="mask-debug" aria-hidden>
-              <img src={maskPreview.toDataURL('image/jpeg', 0.7)} alt="" />
-            </div>
-          )}
 
           <header className="explore-bar">
             <div className="explore-brand">
@@ -986,7 +737,7 @@ export default function App() {
                     : 'Drag for full 360° · cloud GLB from Hunyuan3D-2'
                   : showSolid
                     ? 'Drag for full 360° · scroll to dolly · generative mesh stays on-device'
-                    : 'Drag to orbit · Local server / Cloud GLB / on-device 3D for full 360°'}
+                    : 'Drag to orbit · use On-device 3D or Cloud GLB for full 360°'}
               </span>
             </div>
             <div className="explore-actions">
@@ -997,7 +748,7 @@ export default function App() {
                   onClick={() => void runLocalGlb()}
                   title={
                     localApiOk
-                      ? 'Same TripoSR ONNX as desktop, on your Mac Mini'
+                      ? 'Same TripoSR ONNX as desktop, on your LAN server'
                       : 'API URL set — will probe on click'
                   }
                 >
@@ -1047,7 +798,7 @@ export default function App() {
                   className="btn ghost"
                   onClick={() => void runSolidMesh()}
                 >
-                  {profile?.isIOS ? 'On-device 3D (risky)' : 'On-device 3D'}
+                  On-device 3D
                 </button>
               )}
               {hasSolid && !showGlb && (
@@ -1057,33 +808,6 @@ export default function App() {
                   onClick={() => setUseSolid((v) => !v)}
                 >
                   {useSolid ? 'Use parallax view' : 'Use on-device 3D'}
-                </button>
-              )}
-              {!hasLayers && !showSolid && !showGlb && (
-                <button
-                  type="button"
-                  className="btn ghost"
-                  onClick={() => void runFill()}
-                >
-                  Fill occlusions
-                </button>
-              )}
-              {hasLayers && !showSolid && !showGlb && (
-                <button
-                  type="button"
-                  className="btn ghost"
-                  onClick={() => setUseLayers((v) => !v)}
-                >
-                  {useLayers ? 'Use original mesh' : 'Use filled layers'}
-                </button>
-              )}
-              {hasLayers && maskPreview && (
-                <button
-                  type="button"
-                  className="btn ghost"
-                  onClick={() => setShowMask((v) => !v)}
-                >
-                  {showMask ? 'Hide fill mask' : 'Show fill mask'}
                 </button>
               )}
               <button
@@ -1111,9 +835,9 @@ export default function App() {
             </div>
           </header>
 
-          {fillToast && (
-            <div className="fill-toast" role="status">
-              {fillToast}
+          {statusToast && (
+            <div className="status-toast" role="status">
+              {statusToast}
             </div>
           )}
 
@@ -1121,23 +845,13 @@ export default function App() {
             <p>
               {showGlb
                 ? cloudMeta?.providerId === 'photo3d-local-api'
-                  ? 'Local TripoSR ONNX (same model as desktop) via your Mac Mini / LAN API. Photo stayed on your network.'
+                  ? 'Local TripoSR ONNX (same model as desktop) via your LAN API. Photo stayed on your network.'
                   : 'Cloud GLB via Hunyuan3D-2 on Hugging Face — photo was uploaded to a public Space. Free, no API key; HF queues/GPU limits apply. Not measured photogrammetry.'
                 : showSolid
-                ? 'Generative solid mesh (TripoSR) from one photo — invented unseen sides, full 360° orbit, all on-device. Download GLB for Quick Look / Blender. Not measured photogrammetry.'
-                : hasLayers && useLayers
-                  ? fillMeta?.personPath
-                    ? fillMeta.hasMid
-                      ? 'H1 person fill: stronger matte, clean hole, sequential invent, optional mid plane — all on-device.'
-                      : 'H1 person fill: clean hole + sequential micro-tile invent across the silhouette. Photos never leave this browser.'
-                    : fillMeta?.hasMid
-                      ? 'Three-layer fill: soft matte FG, optional mid plane, and fuller body invent on the background — all on-device.'
-                      : 'Fuller occlusion fill: soft subject matte + invented background across most of the silhouette. Photos never leave this browser.'
-                  : profile?.isIOS
-                    ? 'Parallax preview on iPhone. For desktop-quality TripoSR, set Local API URL (Mac Mini) below — Safari cannot hold the ~485 MB encoder reliably.'
-                    : 'Parallax 3D from one photo. Use Local server 3D (same TripoSR), Cloud GLB, or on-device 3D — or Fill occlusions locally.'}
+                  ? 'Generative 360° solid mesh (TripoSR 256³) built on-device. Download GLB for Quick Look / Blender. Not measured photogrammetry.'
+                  : 'Parallax depth preview built on-device. Choose On-device 3D (private, 256³ chunked) or Cloud GLB (free HF Space) for full 360° viewing.'}
             </p>
-            <label className="fill-pref local-api-pref">
+            <label className="local-api-pref">
               <span>Local API URL</span>
               <input
                 type="url"
@@ -1147,7 +861,10 @@ export default function App() {
                 onChange={(e) => onLocalApiUrlChange(e.target.value)}
                 aria-label="Local Photo3D API base URL"
               />
-              <span className="local-api-status" data-ok={localApiOk ? '1' : '0'}>
+              <span
+                className="local-api-status"
+                data-ok={localApiOk ? '1' : '0'}
+              >
                 {normalizeLocalApiBase(localApiUrl)
                   ? localApiOk
                     ? 'reachable'
@@ -1157,14 +874,17 @@ export default function App() {
             </label>
             {meta && (
               <p className="attribution">
-                Depth: {meta.model.split('/').pop()} · {meta.dtype} · {meta.device}{' '}
-                · Depth Anything V2 (Apache-2.0) via Transformers.js / ONNX
+                Depth: {meta.model.split('/').pop()} · {meta.dtype} ·{' '}
+                {meta.device}
+                {meta.tiled ? ` · ${meta.chunkCount} chunks` : ''} · Depth
+                Anything V2 (Apache-2.0) via Transformers.js / ONNX
               </p>
             )}
             {solidMeta && (
               <p className="attribution">
                 3D: {solidMeta.modelLabel} (~{solidMeta.approxMb} MB) ·{' '}
                 {solidMeta.device} · res {solidMeta.resolution}³ ·{' '}
+                {solidMeta.chunkCount} slabs ·{' '}
                 {solidMeta.vertexCount.toLocaleString()} verts ·{' '}
                 {solidMeta.triangleCount.toLocaleString()} tris · matte{' '}
                 {solidMeta.matteLabel} · TripoSR (MIT) via ONNX Runtime Web
@@ -1172,7 +892,9 @@ export default function App() {
             )}
             {cloudMeta && (
               <p className="attribution">
-                {cloudMeta.providerId === 'photo3d-local-api' ? 'Local' : 'Cloud'}{' '}
+                {cloudMeta.providerId === 'photo3d-local-api'
+                  ? 'Local'
+                  : 'Cloud'}{' '}
                 GLB: {cloudMeta.providerLabel} ·{' '}
                 {(cloudMeta.byteLength / (1024 * 1024)).toFixed(1)} MB
                 {cloudMeta.vertexCount
@@ -1186,67 +908,6 @@ export default function App() {
                   : ' · photo uploaded to HF Space · Hunyuan community license'}
               </p>
             )}
-            {fillMeta && (
-              <p className="attribution">
-                Matte: {fillMeta.matteLabel}
-                {fillMeta.matteApproxMb > 0
-                  ? ` (~${fillMeta.matteApproxMb} MB)`
-                  : ''}{' '}
-                · Fill: {fillMeta.modelLabel}
-                {fillMeta.approxMb > 0 ? ` (~${fillMeta.approxMb} MB)` : ''} ·{' '}
-                {fillMeta.device}
-                {fillMeta.generative ? ' · LaMa (Apache-2.0)' : ''}
-                {fillMeta.personPath ? ' · person-gate' : ''}
-                {fillMeta.oneTile
-                  ? ' · one-tile'
-                  : fillMeta.tileCount > 1
-                    ? ` · seq-tiles ${fillMeta.tileContent}px×${fillMeta.tileCount}`
-                    : fillMeta.tileContent > 0
-                      ? ` · tile ${fillMeta.tileContent}px`
-                      : ''}
-                {fillMeta.hasMid ? ' · mid-layer' : ''}
-                {fillMeta.higherQuality ? ' · higher quality' : ''} ·{' '}
-                {fillMeta.fillPath} · on-device
-              </p>
-            )}
-            <p className="attribution fill-pref">
-              <label>
-                <input
-                  type="checkbox"
-                  checked={autoFill}
-                  onChange={toggleAutoFill}
-                />{' '}
-                Auto-fill after depth (remembers preference)
-              </label>
-            </p>
-            <p className="attribution fill-pref">
-              <label>
-                <input
-                  type="checkbox"
-                  checked={higherQuality}
-                  onChange={toggleHigherQuality}
-                />{' '}
-                Higher quality fill (slower; more sequential micro-tiles on phone)
-              </label>
-            </p>
-            <p className="attribution fill-pref">
-              <button
-                type="button"
-                className="btn ghost"
-                onClick={cyclePortraitFill}
-              >
-                Portrait fill:{' '}
-                {portraitFill === 'auto'
-                  ? 'auto'
-                  : portraitFill === 'force'
-                    ? 'force on'
-                    : 'off'}
-              </button>
-              <span>
-                {' '}
-                (auto gate → BiRefNet H1; force/off override)
-              </span>
-            </p>
           </footer>
         </section>
       )}

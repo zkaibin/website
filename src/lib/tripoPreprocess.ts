@@ -1,8 +1,10 @@
 /**
  * TripoSR subject framing: clean matte → square → 0.85 frame → mid-grey composite → 512².
  * Also exports foreground-dilated raw RGB + alpha at 512² for fringe-free front-view
- * vertex color projection.
+ * vertex color projection. Explicitly releases all intermediate canvases before returning.
  */
+
+import { releaseCanvas } from './memory'
 
 const INPUT_SIZE = 512
 const SUBJECT_FRACTION = 0.85
@@ -11,8 +13,6 @@ const GREY = 0.5
 export interface TripoPreparedImage {
   /** NCHW float32 RGB in 0..1, shape [1,3,512,512] */
   tensor: Float32Array
-  /** Preview canvas (512²) for debugging */
-  canvas: HTMLCanvasElement
   /** Foreground-bled sRGB [512*512*3] in 0..1 for front-view color projection */
   projRgb: Float32Array
   /** Soft foreground alpha [512*512] in 0..1 aligned with projRgb */
@@ -95,18 +95,21 @@ function cleanSubjectMatte(
   if (!keptAny) return alpha
 
   // Dilate kept proxy mask by 2px so soft borders / fine hair tips stay intact.
+  let nextKeep = new Uint8Array(ds * ds)
   for (let step = 0; step < 2; step++) {
-    const next = keep.slice()
+    nextKeep.set(keep)
     for (let y = 0; y < ds; y++) {
       for (let x = 0; x < ds; x++) {
         if (!keep[y * ds + x]) continue
-        if (x > 0) next[y * ds + x - 1] = 1
-        if (x + 1 < ds) next[y * ds + x + 1] = 1
-        if (y > 0) next[(y - 1) * ds + x] = 1
-        if (y + 1 < ds) next[(y + 1) * ds + x] = 1
+        if (x > 0) nextKeep[y * ds + x - 1] = 1
+        if (x + 1 < ds) nextKeep[y * ds + x + 1] = 1
+        if (y > 0) nextKeep[(y - 1) * ds + x] = 1
+        if (y + 1 < ds) nextKeep[(y + 1) * ds + x] = 1
       }
     }
-    keep = next
+    const swap = keep
+    keep = nextKeep
+    nextKeep = swap
   }
 
   const out = new Float32Array(width * height)
@@ -148,8 +151,8 @@ function alphaBounds(
 }
 
 /**
- * Dilate opaque foreground RGB outward into transparent background pixels so
- * bilinear sampling near silhouette edges never pulls white paper or grey fringe.
+ * Dilate opaque foreground RGB outward into transparent background pixels using
+ * two ping-pong buffers (avoids repeated full-frame slice allocations).
  */
 function bleedForegroundRgb(
   rgb: Float32Array,
@@ -157,15 +160,18 @@ function bleedForegroundRgb(
   size: number,
   iters = 6,
 ): void {
-  const valid = new Uint8Array(size * size)
-  for (let i = 0; i < size * size; i++) {
-    if (alpha[i]! >= 0.75) valid[i] = 1
+  const n = size * size
+  let curValid = new Uint8Array(n)
+  for (let i = 0; i < n; i++) {
+    if (alpha[i]! >= 0.75) curValid[i] = 1
   }
-  let curRgb = rgb
-  let curValid = valid
+  let nextValid = new Uint8Array(n)
+  let curRgb: Float32Array = rgb
+  let nextRgb: Float32Array = new Float32Array(rgb.length)
+
   for (let it = 0; it < iters; it++) {
-    const nextRgb = curRgb.slice()
-    const nextValid = curValid.slice()
+    nextRgb.set(curRgb)
+    nextValid.set(curValid)
     let changed = false
     for (let y = 0; y < size; y++) {
       for (let x = 0; x < size; x++) {
@@ -177,19 +183,31 @@ function bleedForegroundRgb(
         let cnt = 0
         if (x > 0 && curValid[idx - 1]) {
           const o = (idx - 1) * 3
-          r += curRgb[o]!; g += curRgb[o + 1]!; b += curRgb[o + 2]!; cnt++
+          r += curRgb[o]!
+          g += curRgb[o + 1]!
+          b += curRgb[o + 2]!
+          cnt++
         }
         if (x + 1 < size && curValid[idx + 1]) {
           const o = (idx + 1) * 3
-          r += curRgb[o]!; g += curRgb[o + 1]!; b += curRgb[o + 2]!; cnt++
+          r += curRgb[o]!
+          g += curRgb[o + 1]!
+          b += curRgb[o + 2]!
+          cnt++
         }
         if (y > 0 && curValid[idx - size]) {
           const o = (idx - size) * 3
-          r += curRgb[o]!; g += curRgb[o + 1]!; b += curRgb[o + 2]!; cnt++
+          r += curRgb[o]!
+          g += curRgb[o + 1]!
+          b += curRgb[o + 2]!
+          cnt++
         }
         if (y + 1 < size && curValid[idx + size]) {
           const o = (idx + size) * 3
-          r += curRgb[o]!; g += curRgb[o + 1]!; b += curRgb[o + 2]!; cnt++
+          r += curRgb[o]!
+          g += curRgb[o + 1]!
+          b += curRgb[o + 2]!
+          cnt++
         }
         if (cnt > 0) {
           const o = idx * 3
@@ -201,16 +219,19 @@ function bleedForegroundRgb(
         }
       }
     }
+    const swapRgb = curRgb
     curRgb = nextRgb
+    nextRgb = swapRgb
+    const swapValid = curValid
     curValid = nextValid
+    nextValid = swapValid
     if (!changed) break
   }
   if (curRgb !== rgb) rgb.set(curRgb)
 }
 
 /**
- * Build the TripoSR encoder input from a photo canvas + soft alpha matte
- * (same resolution as the canvas pixels, or will be sampled via drawImage).
+ * Build the TripoSR encoder input from a photo canvas + soft alpha matte.
  */
 export function prepareTripoInput(
   source: HTMLCanvasElement,
@@ -255,7 +276,6 @@ export function prepareTripoInput(
   a = cleanSubjectMatte(a, sw, sh)
 
   const bounds = alphaBounds(a, sw, sh, 0.25)
-  // Fallback: use full frame if matte is empty.
   const box = bounds ?? { minX: 0, minY: 0, maxX: sw - 1, maxY: sh - 1 }
   const bw = box.maxX - box.minX + 1
   const bh = box.maxY - box.minY + 1
@@ -268,117 +288,118 @@ export function prepareTripoInput(
   const y0 = Math.round(cy - framed / 2)
 
   const cut = document.createElement('canvas')
-  cut.width = framed
-  cut.height = framed
-  const cutCtx = cut.getContext('2d', { willReadFrequently: true })
-  if (!cutCtx) throw new Error('2D canvas unavailable for TripoSR cutout.')
-  const cutImg = cutCtx.createImageData(framed, framed)
-  const cd = cutImg.data
-
   const rawCut = document.createElement('canvas')
-  rawCut.width = framed
-  rawCut.height = framed
-  const rawCtx = rawCut.getContext('2d', { willReadFrequently: true })
-  if (!rawCtx) throw new Error('2D canvas unavailable for TripoSR projection.')
-  const rawImg = rawCtx.createImageData(framed, framed)
-  const rd = rawImg.data
-
-  for (let y = 0; y < framed; y++) {
-    const sy = y0 + y
-    for (let x = 0; x < framed; x++) {
-      const sx = x0 + x
-      const di = (y * framed + x) * 4
-      if (sx < 0 || sy < 0 || sx >= sw || sy >= sh) {
-        cd[di] = Math.round(GREY * 255)
-        cd[di + 1] = Math.round(GREY * 255)
-        cd[di + 2] = Math.round(GREY * 255)
-        cd[di + 3] = 255
-        rd[di] = 128
-        rd[di + 1] = 128
-        rd[di + 2] = 128
-        rd[di + 3] = 0
-        continue
-      }
-      const si = (sy * sw + sx) * 4
-      const al = a[sy * sw + sx]!
-      const r = srcImg.data[si]! / 255
-      const g = srcImg.data[si + 1]! / 255
-      const b = srcImg.data[si + 2]! / 255
-      const outR = r * al + (1 - al) * GREY
-      const outG = g * al + (1 - al) * GREY
-      const outB = b * al + (1 - al) * GREY
-      cd[di] = Math.round(outR * 255)
-      cd[di + 1] = Math.round(outG * 255)
-      cd[di + 2] = Math.round(outB * 255)
-      cd[di + 3] = 255
-      rd[di] = srcImg.data[si]!
-      rd[di + 1] = srcImg.data[si + 1]!
-      rd[di + 2] = srcImg.data[si + 2]!
-      rd[di + 3] = Math.round(al * 255)
-    }
-  }
-  cutCtx.putImageData(cutImg, 0, 0)
-  rawCtx.putImageData(rawImg, 0, 0)
-
-  const canvas = document.createElement('canvas')
-  canvas.width = INPUT_SIZE
-  canvas.height = INPUT_SIZE
-  const ctx = canvas.getContext('2d', { willReadFrequently: true })
-  if (!ctx) throw new Error('2D canvas unavailable for TripoSR resize.')
-  ctx.imageSmoothingEnabled = true
-  ctx.imageSmoothingQuality = 'high'
-  ctx.fillStyle = `rgb(${Math.round(GREY * 255)},${Math.round(GREY * 255)},${Math.round(GREY * 255)})`
-  ctx.fillRect(0, 0, INPUT_SIZE, INPUT_SIZE)
-  ctx.drawImage(cut, 0, 0, INPUT_SIZE, INPUT_SIZE)
-
-  const img = ctx.getImageData(0, 0, INPUT_SIZE, INPUT_SIZE)
-  const plane = INPUT_SIZE * INPUT_SIZE
-  const tensor = new Float32Array(3 * plane)
-  for (let i = 0; i < plane; i++) {
-    const p = i * 4
-    tensor[i] = img.data[p]! / 255
-    tensor[plane + i] = img.data[p + 1]! / 255
-    tensor[plane * 2 + i] = img.data[p + 2]! / 255
-  }
-
-  // Downscale RGBA cutout for front-view color projection and bleed foreground
-  // colors into transparent neighbors to avoid paper/background edge halos.
+  const resizeCanvas = document.createElement('canvas')
   const projCanvas = document.createElement('canvas')
-  projCanvas.width = INPUT_SIZE
-  projCanvas.height = INPUT_SIZE
-  const projCtx = projCanvas.getContext('2d', { willReadFrequently: true })
-  if (!projCtx) throw new Error('2D canvas unavailable for projection resize.')
-  projCtx.imageSmoothingEnabled = true
-  projCtx.imageSmoothingQuality = 'high'
-  projCtx.clearRect(0, 0, INPUT_SIZE, INPUT_SIZE)
-  projCtx.drawImage(rawCut, 0, 0, INPUT_SIZE, INPUT_SIZE)
-  const projImg = projCtx.getImageData(0, 0, INPUT_SIZE, INPUT_SIZE)
 
-  const projRgb = new Float32Array(plane * 3)
-  const projAlpha = new Float32Array(plane)
-  for (let i = 0; i < plane; i++) {
-    const p = i * 4
-    projRgb[i * 3] = projImg.data[p]! / 255
-    projRgb[i * 3 + 1] = projImg.data[p + 1]! / 255
-    projRgb[i * 3 + 2] = projImg.data[p + 2]! / 255
-    projAlpha[i] = projImg.data[p + 3]! / 255
-  }
-  bleedForegroundRgb(projRgb, projAlpha, INPUT_SIZE, 6)
+  try {
+    cut.width = framed
+    cut.height = framed
+    const cutCtx = cut.getContext('2d', { willReadFrequently: true })
+    if (!cutCtx) throw new Error('2D canvas unavailable for TripoSR cutout.')
+    const cutImg = cutCtx.createImageData(framed, framed)
+    const cd = cutImg.data
 
-  cut.width = 0
-  cut.height = 0
-  rawCut.width = 0
-  rawCut.height = 0
-  projCanvas.width = 0
-  projCanvas.height = 0
+    rawCut.width = framed
+    rawCut.height = framed
+    const rawCtx = rawCut.getContext('2d', { willReadFrequently: true })
+    if (!rawCtx) throw new Error('2D canvas unavailable for TripoSR projection.')
+    const rawImg = rawCtx.createImageData(framed, framed)
+    const rd = rawImg.data
 
-  return {
-    tensor,
-    canvas,
-    projRgb,
-    projAlpha,
-    width: INPUT_SIZE,
-    height: INPUT_SIZE,
+    for (let y = 0; y < framed; y++) {
+      const sy = y0 + y
+      for (let x = 0; x < framed; x++) {
+        const sx = x0 + x
+        const di = (y * framed + x) * 4
+        if (sx < 0 || sy < 0 || sx >= sw || sy >= sh) {
+          cd[di] = Math.round(GREY * 255)
+          cd[di + 1] = Math.round(GREY * 255)
+          cd[di + 2] = Math.round(GREY * 255)
+          cd[di + 3] = 255
+          rd[di] = 128
+          rd[di + 1] = 128
+          rd[di + 2] = 128
+          rd[di + 3] = 0
+          continue
+        }
+        const si = (sy * sw + sx) * 4
+        const al = a[sy * sw + sx]!
+        const r = srcImg.data[si]! / 255
+        const g = srcImg.data[si + 1]! / 255
+        const b = srcImg.data[si + 2]! / 255
+        const outR = r * al + (1 - al) * GREY
+        const outG = g * al + (1 - al) * GREY
+        const outB = b * al + (1 - al) * GREY
+        cd[di] = Math.round(outR * 255)
+        cd[di + 1] = Math.round(outG * 255)
+        cd[di + 2] = Math.round(outB * 255)
+        cd[di + 3] = 255
+        rd[di] = srcImg.data[si]!
+        rd[di + 1] = srcImg.data[si + 1]!
+        rd[di + 2] = srcImg.data[si + 2]!
+        rd[di + 3] = Math.round(al * 255)
+      }
+    }
+    cutCtx.putImageData(cutImg, 0, 0)
+    rawCtx.putImageData(rawImg, 0, 0)
+
+    resizeCanvas.width = INPUT_SIZE
+    resizeCanvas.height = INPUT_SIZE
+    const ctx = resizeCanvas.getContext('2d', { willReadFrequently: true })
+    if (!ctx) throw new Error('2D canvas unavailable for TripoSR resize.')
+    ctx.imageSmoothingEnabled = true
+    ctx.imageSmoothingQuality = 'high'
+    ctx.fillStyle = `rgb(${Math.round(GREY * 255)},${Math.round(GREY * 255)},${Math.round(GREY * 255)})`
+    ctx.fillRect(0, 0, INPUT_SIZE, INPUT_SIZE)
+    ctx.drawImage(cut, 0, 0, INPUT_SIZE, INPUT_SIZE)
+    releaseCanvas(cut)
+
+    const img = ctx.getImageData(0, 0, INPUT_SIZE, INPUT_SIZE)
+    const plane = INPUT_SIZE * INPUT_SIZE
+    const tensor = new Float32Array(3 * plane)
+    for (let i = 0; i < plane; i++) {
+      const p = i * 4
+      tensor[i] = img.data[p]! / 255
+      tensor[plane + i] = img.data[p + 1]! / 255
+      tensor[plane * 2 + i] = img.data[p + 2]! / 255
+    }
+    releaseCanvas(resizeCanvas)
+
+    projCanvas.width = INPUT_SIZE
+    projCanvas.height = INPUT_SIZE
+    const projCtx = projCanvas.getContext('2d', { willReadFrequently: true })
+    if (!projCtx) throw new Error('2D canvas unavailable for projection resize.')
+    projCtx.imageSmoothingEnabled = true
+    projCtx.imageSmoothingQuality = 'high'
+    projCtx.clearRect(0, 0, INPUT_SIZE, INPUT_SIZE)
+    projCtx.drawImage(rawCut, 0, 0, INPUT_SIZE, INPUT_SIZE)
+    releaseCanvas(rawCut)
+
+    const projImg = projCtx.getImageData(0, 0, INPUT_SIZE, INPUT_SIZE)
+    const projRgb = new Float32Array(plane * 3)
+    const projAlpha = new Float32Array(plane)
+    for (let i = 0; i < plane; i++) {
+      const p = i * 4
+      projRgb[i * 3] = projImg.data[p]! / 255
+      projRgb[i * 3 + 1] = projImg.data[p + 1]! / 255
+      projRgb[i * 3 + 2] = projImg.data[p + 2]! / 255
+      projAlpha[i] = projImg.data[p + 3]! / 255
+    }
+    bleedForegroundRgb(projRgb, projAlpha, INPUT_SIZE, 6)
+
+    return {
+      tensor,
+      projRgb,
+      projAlpha,
+      width: INPUT_SIZE,
+      height: INPUT_SIZE,
+    }
+  } finally {
+    releaseCanvas(cut)
+    releaseCanvas(rawCut)
+    releaseCanvas(resizeCanvas)
+    releaseCanvas(projCanvas)
   }
 }
 

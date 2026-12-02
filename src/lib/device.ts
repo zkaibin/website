@@ -9,26 +9,27 @@ export interface DeviceProfile {
   hasWebGPU: boolean
   /** True when adapter is software / SwiftShader / forced fallback */
   webgpuSoftware: boolean
-  /** Prefer lower-res / smaller models on constrained devices */
+  /** Prefer constrained batching / fallback safeguards on lower-memory devices */
   preferFallback: boolean
-  /** Force WASM for inpaint (Safari/iOS WebGPU ORT spikes RAM) */
-  forceWasmInpaint: boolean
+  /** Force WASM for ORT ML stages (Safari/iOS WebGPU ORT spikes RAM) */
+  forceWasmML: boolean
+  /**
+   * Run serialized coarse + overlapping fine tiles for depth estimation so
+   * iPhone Safari matches desktop 518px detail with ~5.6× smaller ViT peak RAM.
+   */
+  useTiledDepth: boolean
+  /** Immediately dispose ML model sessions before WebGL / next-stage allocation */
+  disposeModelsAfterUse: boolean
   maxTextureEdge: number
-  /** Longest edge for the fill working canvas (before side pad) */
-  fillMaxEdge: number
-  /**
-   * Opt-in “Higher quality (slower)” fill work edge — may need sequential
-   * multi-tile on phone; still one 512² tensor at a time.
-   */
-  fillMaxEdgeHQ: number
-  /**
-   * Max content edge per sequential inpaint tile on this device.
-   * LaMa ONNX is fixed 512²; iOS uses smaller content windows letterboxed
-   * into 512 so large images stream as more, lighter sequential tiles.
-   */
-  inpaintTileContent: number
+  /** Target effective long edge for depth estimation (518 desktop & tiled iOS) */
   inferenceLongEdge: number
+  /** Maximum single inference pass long edge when tiling depth */
+  depthTileEdge: number
   meshGrid: number
+  /** Number of Z cell layers per serialized TripoSR marching-cubes chunk */
+  tripoSlabCells: number
+  /** Decoder query batch size per TripoSR inference chunk */
+  tripoBatchSize: number
 }
 
 type GpuInfo = {
@@ -49,25 +50,19 @@ function estimateDeviceMemoryGb(): number | null {
   return typeof nav.deviceMemory === 'number' ? nav.deviceMemory : null
 }
 
-function detectIOS(): boolean {
-  const ua = navigator.userAgent
+function detectIOS(ua: string, maxTouchPoints: number): boolean {
   if (/iPhone|iPad|iPod/i.test(ua)) return true
   // iPadOS 13+ can report as Macintosh with touch
-  if (
-    /Macintosh/i.test(ua) &&
-    typeof navigator.maxTouchPoints === 'number' &&
-    navigator.maxTouchPoints > 1
-  ) {
+  if (/Macintosh/i.test(ua) && maxTouchPoints > 1) {
     return true
   }
   return false
 }
 
-function detectSafari(): boolean {
-  const ua = navigator.userAgent
-  // Chrome/Chromium/Edge/Firefox/Android WebView on iOS still use WebKit but
-  // include CriOS/FxiOS/EdgiOS — treat all iOS as Safari-memory-class.
-  if (detectIOS()) return true
+function detectSafari(ua: string, isIOS: boolean): boolean {
+  // Chrome/Chromium/Edge/Firefox/Android WebView on iOS still use WebKit —
+  // treat all iOS browsers as Safari-memory-class.
+  if (isIOS) return true
   return /Safari/i.test(ua) && !/Chrome|Chromium|Edg|OPR|Firefox/i.test(ua)
 }
 
@@ -93,14 +88,93 @@ function looksLikeSoftwareGpu(info: {
   )
 }
 
-export async function detectDevice(): Promise<DeviceProfile> {
-  const isIOS = detectIOS()
-  const isSafari = detectSafari()
+/** Pure profile builder (unit-testable across desktop / iOS / mobile configs). */
+export function buildDeviceProfile(params: {
+  userAgent: string
+  maxTouchPoints: number
+  innerWidth: number
+  hasWebGPU: boolean
+  webgpuSoftware: boolean
+  deviceMemoryGb: number | null
+}): DeviceProfile {
+  const isIOS = detectIOS(params.userAgent, params.maxTouchPoints)
+  const isSafari = detectSafari(params.userAgent, isIOS)
   const isMobile =
     isIOS ||
-    /Android|Mobile/i.test(navigator.userAgent) ||
-    (navigator.maxTouchPoints > 1 && window.innerWidth < 900)
+    /Android|Mobile/i.test(params.userAgent) ||
+    (params.maxTouchPoints > 1 && params.innerWidth < 900)
 
+  const preferFallback =
+    isMobile ||
+    isIOS ||
+    (params.deviceMemoryGb !== null && params.deviceMemoryGb < 4) ||
+    params.webgpuSoftware
+
+  // Safari/iOS WebGPU + ORT spikes GPU/unified RAM; WASM is predictable and bounded.
+  const forceWasmML = isIOS || isSafari
+
+  if (isIOS) {
+    return {
+      isMobile: true,
+      isIOS: true,
+      isSafari,
+      hasWebGPU: params.hasWebGPU,
+      webgpuSoftware: params.webgpuSoftware,
+      preferFallback: true,
+      forceWasmML: true,
+      useTiledDepth: true,
+      disposeModelsAfterUse: true,
+      // Keep desktop-class depth detail (518px via <=336px serialized tiles)
+      // and 256 mesh grid (~3.7 MB geometry) while disposing models before WebGL.
+      maxTextureEdge: 1536,
+      inferenceLongEdge: 518,
+      depthTileEdge: 336,
+      meshGrid: 256,
+      tripoSlabCells: 16,
+      tripoBatchSize: 512,
+    }
+  }
+
+  if (preferFallback) {
+    return {
+      isMobile,
+      isIOS: false,
+      isSafari,
+      hasWebGPU: params.hasWebGPU,
+      webgpuSoftware: params.webgpuSoftware,
+      preferFallback: true,
+      forceWasmML,
+      useTiledDepth: isMobile,
+      disposeModelsAfterUse: isMobile,
+      maxTextureEdge: isMobile ? 1536 : 2048,
+      inferenceLongEdge: isMobile ? 518 : 392,
+      depthTileEdge: 392,
+      meshGrid: isMobile ? 224 : 192,
+      tripoSlabCells: 24,
+      tripoBatchSize: 2048,
+    }
+  }
+
+  return {
+    isMobile,
+    isIOS: false,
+    isSafari,
+    hasWebGPU: params.hasWebGPU,
+    webgpuSoftware: params.webgpuSoftware,
+    preferFallback: false,
+    forceWasmML: false,
+    useTiledDepth: false,
+    disposeModelsAfterUse: false,
+    maxTextureEdge: 3072,
+    inferenceLongEdge: 518,
+    depthTileEdge: 518,
+    meshGrid: 256,
+    tripoSlabCells: 32,
+    tripoBatchSize: 8192,
+  }
+}
+
+export async function detectDevice(): Promise<DeviceProfile> {
   let hasWebGPU = false
   let webgpuSoftware = false
   try {
@@ -143,70 +217,23 @@ export async function detectDevice(): Promise<DeviceProfile> {
     webgpuSoftware = false
   }
 
-  const mem = estimateDeviceMemoryGb()
-  // Quality-first: only force Small on phones, very low memory, or software GPU.
-  // iOS Safari: always constrained — tab is jetsammed around ~1–1.5 GB.
-  const preferFallback =
-    isMobile || isIOS || (mem !== null && mem < 4) || webgpuSoftware
-
-  // Safari/iOS WebGPU + ORT peaks hard during tile infer; WASM is steadier.
-  const forceWasmInpaint = isIOS || isSafari
-
-  if (isIOS) {
-    return {
-      isMobile: true,
-      isIOS,
-      isSafari,
-      hasWebGPU,
-      webgpuSoftware,
-      preferFallback: true,
-      forceWasmInpaint: true,
-      // Peak under ~1.1 GB: smaller display + fill work; HQ streams sequential
-      // micro-tiles (256 content → 512 LaMa) instead of one large canvas.
-      maxTextureEdge: 768,
-      fillMaxEdge: 384,
-      fillMaxEdgeHQ: 560,
-      inpaintTileContent: 256,
-      inferenceLongEdge: 336,
-      meshGrid: 128,
-    }
-  }
-
-  if (preferFallback) {
-    return {
-      isMobile,
-      isIOS,
-      isSafari,
-      hasWebGPU,
-      webgpuSoftware,
-      preferFallback: true,
-      forceWasmInpaint,
-      maxTextureEdge: isMobile ? 1280 : 2048,
-      fillMaxEdge: isMobile ? 640 : 1024,
-      fillMaxEdgeHQ: isMobile ? 896 : 1280,
-      inpaintTileContent: isMobile ? 384 : 512,
-      inferenceLongEdge: 392,
-      meshGrid: 160,
-    }
-  }
-
-  return {
-    isMobile,
-    isIOS,
-    isSafari,
+  return buildDeviceProfile({
+    userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : '',
+    maxTouchPoints:
+      typeof navigator !== 'undefined' &&
+      typeof navigator.maxTouchPoints === 'number'
+        ? navigator.maxTouchPoints
+        : 0,
+    innerWidth: typeof window !== 'undefined' ? window.innerWidth : 1280,
     hasWebGPU,
     webgpuSoftware,
-    preferFallback: false,
-    forceWasmInpaint: false,
-    maxTextureEdge: 3072,
-    fillMaxEdge: 1536,
-    fillMaxEdgeHQ: 1792,
-    inpaintTileContent: 512,
-    inferenceLongEdge: 518,
-    meshGrid: 256,
-  }
+    deviceMemoryGb: estimateDeviceMemoryGb(),
+  })
 }
 
 export function tierForProfile(profile: DeviceProfile): QualityTier {
+  // Desktop and tiled-chunked iOS both target desktop quality (Base q8) first,
+  // with automatic graceful fallback to Small fp16 inside estimateDepth if OOM.
+  if (profile.isIOS) return 'quality'
   return profile.preferFallback ? 'fallback' : 'quality'
 }

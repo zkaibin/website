@@ -34,11 +34,11 @@ export default function UploadHero({ disabled, onFile }: Props) {
       <div className="hero-grain" aria-hidden="true" />
 
       <div className="hero-content">
-        <p className="hero-kicker">On-device 3D</p>
+        <p className="hero-kicker">On-device &amp; Cloud 3D</p>
         <h1 className="brand">Photo3D</h1>
         <p className="hero-lede">
-          Drop a photo. Parallax depth, occlusion fill, or a generative 360°
-          mesh — all run in your browser. Nothing is uploaded for inference.
+          Drop a photo. Generate a full 360° 3D model on-device in your browser
+          or via free Cloud GLB — then orbit and download as GLB.
         </p>
 
         <div
@@ -76,7 +76,7 @@ export default function UploadHero({ disabled, onFile }: Props) {
         />
 
         <p className="privacy-note">
-          Processing stays on-device. Photos are never uploaded for inference.
+          On-device depth &amp; 3D stay in your browser. Cloud GLB is opt-in.
         </p>
       </div>
     </section>
