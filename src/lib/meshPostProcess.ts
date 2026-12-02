@@ -359,6 +359,129 @@ function samplePhotoBilinear(
   )
 }
 
+const SIDE_FILL_ITERS = 240
+const SIDE_LOWPASS_ITERS = 30
+const SIDE_DETAIL_WEIGHT = 0.2
+const SIDE_CHROMA_GAIN = 1.3
+
+/** Uniform 1-ring relaxation of an RGB per-vertex field (Jacobi, `iters` passes). */
+function adjacencyMeanRgb(
+  vals: Float32Array,
+  indices: Uint32Array,
+  vertCount: number,
+  iters: number,
+): Float32Array {
+  const deg = new Float32Array(vertCount)
+  for (let i = 0; i < indices.length; i++) deg[indices[i]!]! += 2
+  let cur = Float32Array.from(vals)
+  let next = new Float32Array(vals.length)
+  for (let it = 0; it < iters; it++) {
+    next.fill(0)
+    for (let f = 0; f + 2 < indices.length; f += 3) {
+      const a = indices[f]! * 3
+      const b = indices[f + 1]! * 3
+      const c = indices[f + 2]! * 3
+      for (let k = 0; k < 3; k++) {
+        next[a + k]! += cur[b + k]! + cur[c + k]!
+        next[b + k]! += cur[a + k]! + cur[c + k]!
+        next[c + k]! += cur[a + k]! + cur[b + k]!
+      }
+    }
+    for (let v = 0; v < vertCount; v++) {
+      const inv = 1 / Math.max(1, deg[v]!)
+      const o = v * 3
+      next[o]! *= inv
+      next[o + 1]! *= inv
+      next[o + 2]! *= inv
+    }
+    const swap = cur
+    cur = next
+    next = swap
+  }
+  return cur
+}
+
+/**
+ * Extend the front photo colour onto back/side vertices. Front-visible vertices
+ * (knownW > 0.5) are clamped to the photo colour and the rest harmonically relax toward
+ * their neighbours; only the chroma of that fill is kept, and luminance comes from the
+ * low-passed TripoSR colour plus a small detail residual.
+ */
+export function extendFrontColors(
+  baseRgb: Float32Array,
+  photoRgb: Float32Array,
+  knownW: Float32Array,
+  indices: Uint32Array,
+  vertCount: number,
+): Float32Array {
+  let knownCount = 0
+  for (let i = 0; i < vertCount; i++) if (knownW[i]! > 0.5) knownCount++
+  if (knownCount === 0 || knownCount === vertCount) return Float32Array.from(baseRgb)
+
+  const baseLp = adjacencyMeanRgb(baseRgb, indices, vertCount, SIDE_LOWPASS_ITERS)
+  const known = new Uint8Array(vertCount)
+  let cur = new Float32Array(vertCount * 3)
+  for (let i = 0; i < vertCount; i++) {
+    const o = i * 3
+    known[i] = knownW[i]! > 0.5 ? 1 : 0
+    const src = known[i] ? photoRgb : baseLp
+    cur[o] = src[o]!
+    cur[o + 1] = src[o + 1]!
+    cur[o + 2] = src[o + 2]!
+  }
+  let next = new Float32Array(vertCount * 3)
+  const deg = new Float32Array(vertCount)
+  for (let i = 0; i < indices.length; i++) deg[indices[i]!]! += 2
+
+  for (let it = 0; it < SIDE_FILL_ITERS; it++) {
+    next.fill(0)
+    for (let f = 0; f + 2 < indices.length; f += 3) {
+      const a = indices[f]! * 3
+      const b = indices[f + 1]! * 3
+      const c = indices[f + 2]! * 3
+      for (let k = 0; k < 3; k++) {
+        next[a + k]! += cur[b + k]! + cur[c + k]!
+        next[b + k]! += cur[a + k]! + cur[c + k]!
+        next[c + k]! += cur[a + k]! + cur[b + k]!
+      }
+    }
+    for (let v = 0; v < vertCount; v++) {
+      const o = v * 3
+      if (known[v]) {
+        next[o] = photoRgb[o]!
+        next[o + 1] = photoRgb[o + 1]!
+        next[o + 2] = photoRgb[o + 2]!
+      } else {
+        const inv = 1 / Math.max(1, deg[v]!)
+        next[o]! *= inv
+        next[o + 1]! *= inv
+        next[o + 2]! *= inv
+      }
+    }
+    const swap = cur
+    cur = next
+    next = swap
+  }
+
+  const out = new Float32Array(vertCount * 3)
+  for (let v = 0; v < vertCount; v++) {
+    const o = v * 3
+    const lumBase =
+      0.299 * baseLp[o]! + 0.587 * baseLp[o + 1]! + 0.114 * baseLp[o + 2]!
+    const lumDetail =
+      0.299 * (baseRgb[o]! - baseLp[o]!) +
+      0.587 * (baseRgb[o + 1]! - baseLp[o + 1]!) +
+      0.114 * (baseRgb[o + 2]! - baseLp[o + 2]!)
+    const lumFill = 0.299 * cur[o]! + 0.587 * cur[o + 1]! + 0.114 * cur[o + 2]!
+    const base = lumBase + SIDE_DETAIL_WEIGHT * lumDetail
+    for (let k = 0; k < 3; k++) {
+      const chroma = (cur[o + k]! - lumFill) * SIDE_CHROMA_GAIN
+      out[o + k] = clamp01(base + chroma)
+    }
+  }
+  return out
+}
+
 function percentileFromHistogram(hist: Uint32Array, total: number, p: number): number {
   const target = Math.max(0, Math.min(total - 1, Math.floor(total * p)))
   let acc = 0
@@ -654,7 +777,16 @@ export function buildTexturedMesh(params: {
   }
 
   // 3) Front-to-back color calibration + multi-scale crevice AO
-  const calTripo = calibrateTripoColors(tripoColors, photoVerts, calWeights)
+  const calibrated = calibrateTripoColors(tripoColors, photoVerts, calWeights)
+  const sideRgb = extendFrontColors(calibrated, photoVerts, calWeights, indices, vertCount)
+  const calTripo = new Float32Array(vertCount * 3)
+  for (let i = 0; i < vertCount; i++) {
+    const mix = smoothstep(0.05, 0.5, calWeights[i]!)
+    const o = i * 3
+    for (let k = 0; k < 3; k++) {
+      calTripo[o + k] = mix * calibrated[o + k]! + (1 - mix) * sideRgb[o + k]!
+    }
+  }
   const aoVert = computeCreviceAo(positionsNative, indices, normalsNative)
   const calTripoAo = new Float32Array(vertCount * 3)
   const fallbackVertColors = new Float32Array(vertCount * 3)

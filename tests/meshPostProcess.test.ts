@@ -6,6 +6,7 @@ import {
   calibrateTripoColors,
   computeCreviceAo,
   computeSmoothVertexNormals,
+  extendFrontColors,
 } from '../src/lib/meshPostProcess.ts'
 import { encodeTexturedGlb } from '../src/lib/glbEncode.ts'
 
@@ -77,6 +78,44 @@ describe('meshPostProcess & textured GLB export', () => {
     }
     // The pinch crease between the two merged spheres should register genuine crevice darkening
     assert.ok(minAo < 0.96, `expected crevice darkening < 0.96, got ${minAo}`)
+  })
+
+  it('extends front photo chroma onto back vertices while keeping TripoSR luminance', () => {
+    const mesh = buildNativeTestMesh()
+    const vertCount = mesh.positions.length / 3
+    const base = new Float32Array(vertCount * 3)
+    const photo = new Float32Array(vertCount * 3)
+    const known = new Float32Array(vertCount)
+    for (let i = 0; i < vertCount; i++) {
+      const o = i * 3
+      const frontFacing = mesh.positions[o]! > 0.05
+      known[i] = frontFacing ? 1 : 0
+      // Speckled grey TripoSR colour everywhere; photo is a saturated red on the front
+      const speckle = ((i * 2654435761) >>> 0) / 4294967296
+      base[o] = 0.45 + 0.2 * speckle
+      base[o + 1] = 0.45 + 0.2 * (1 - speckle)
+      base[o + 2] = 0.45
+      photo[o] = 0.9
+      photo[o + 1] = 0.2
+      photo[o + 2] = 0.15
+    }
+    const out = extendFrontColors(base, photo, known, mesh.indices, vertCount)
+    let backRedness = 0
+    let backCount = 0
+    for (let i = 0; i < vertCount; i++) {
+      const o = i * 3
+      for (let k = 0; k < 3; k++) {
+        assert.ok(out[o + k]! >= 0 && out[o + k]! <= 1)
+      }
+      if (known[i]) continue
+      backRedness += out[o]! - out[o + 1]!
+      backCount++
+    }
+    assert.ok(backCount > 0)
+    assert.ok(
+      backRedness / backCount > 0.1,
+      `back vertices should inherit the front photo chroma, got ${backRedness / backCount}`,
+    )
   })
 
   it('bakes a 10-chart UV texture atlas and encodes a valid textured glTF 2.0 GLB', () => {
