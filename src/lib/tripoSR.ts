@@ -26,6 +26,7 @@ import {
   settleMemory,
   yieldToBrowser,
 } from './memory'
+import { rewriteAttentionQChunks } from './onnxAttentionChunker'
 import { updateStageBreadcrumb } from './diagnostics'
 import { runIsolatedWorker } from './workerRunner'
 import type {
@@ -826,6 +827,15 @@ async function runEncoderMainThread(
     },
   )
 
+  if (!useGpu || constrained) {
+    updateStageBreadcrumb(
+      'tripo:encoder:patch-attention',
+      'Rewriting attention into 32 Q-chunks',
+    )
+    const patched = rewriteAttentionQChunks(onnxBytes, 32)
+    onnxBytes = patched.bytes
+  }
+
   updateStageBreadcrumb('tripo:encoder:create-session', 'Creating main-thread encoder session')
   const ort = await getOrt()
   const extData = [{ path: TRIPLANE_DATA, data: dataBytes }]
@@ -834,6 +844,7 @@ async function runEncoderMainThread(
   const makeOpts = (providers: string[]): Record<string, unknown> => {
     const opts: Record<string, unknown> = {
       executionProviders: providers,
+      executionMode: 'sequential',
       extra: { session: { disable_quant_qdq: '1' } },
       externalData: extData,
       enableMemPattern: true,
