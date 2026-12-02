@@ -2,6 +2,9 @@ import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   MarchingCubesStream,
+  StreamingVolumeSmoother,
+  bilateralNormalSmoothAsync,
+  keepMainComponents,
   marchingCubesBox,
   taubinSmooth,
   taubinSmoothAsync,
@@ -148,6 +151,94 @@ describe('MarchingCubesStream Z-slab chunking', () => {
     assert.equal(yields, 4, '2 iterations × (lambda + mu) = 4 yield points')
     for (let i = 0; i < meshA.positions.length; i++) {
       assert.ok(Math.abs(meshA.positions[i]! - meshB.positions[i]!) < 1e-6)
+    }
+  })
+
+  it('StreamingVolumeSmoother produces watertight meshes matching full-volume 5-tap smoothing', () => {
+    const nx = 24
+    const ny = 24
+    const nz = 24
+    const vol = buildTestVolume(nx, ny, nz)
+    const slice = nx * ny
+    const step = 1.74 / 23
+
+    // Reference full-volume 5-tap binomial [1,4,6,4,1]/16 smoothing along X, Y, Z
+    const smoothAxis = (src: Float32Array, axis: 0 | 1 | 2): Float32Array => {
+      const dst = new Float32Array(src.length)
+      for (let z = 0; z < nz; z++) {
+        for (let y = 0; y < ny; y++) {
+          for (let x = 0; x < nx; x++) {
+            const get = (dx: number, dy: number, dz: number) => {
+              const cx = Math.max(0, Math.min(nx - 1, x + dx))
+              const cy = Math.max(0, Math.min(ny - 1, y + dy))
+              const cz = Math.max(0, Math.min(nz - 1, z + dz))
+              return src[cz * slice + cy * nx + cx]!
+            }
+            const o = z * slice + y * nx + x
+            if (axis === 0) {
+              dst[o] =
+                (get(-2, 0, 0) + 4 * get(-1, 0, 0) + 6 * get(0, 0, 0) + 4 * get(1, 0, 0) + get(2, 0, 0)) *
+                0.0625
+            } else if (axis === 1) {
+              dst[o] =
+                (get(0, -2, 0) + 4 * get(0, -1, 0) + 6 * get(0, 0, 0) + 4 * get(0, 1, 0) + get(0, 2, 0)) *
+                0.0625
+            } else {
+              dst[o] =
+                (get(0, 0, -2) + 4 * get(0, 0, -1) + 6 * get(0, 0, 0) + 4 * get(0, 0, 1) + get(0, 0, 2)) *
+                0.0625
+            }
+          }
+        }
+      }
+      return dst
+    }
+    const refVol = smoothAxis(smoothAxis(smoothAxis(vol, 0), 1), 2)
+    const refMesh = marchingCubesBox(refVol, nx, ny, nz, 20, -0.87, -0.87, -0.87, step)
+
+    const stream = new MarchingCubesStream(nx, ny, 20, -0.87, -0.87, -0.87, step)
+    const smoother = new StreamingVolumeSmoother(nx, ny, stream)
+    for (let z = 0; z < nz; z++) {
+      smoother.pushSlice(vol.subarray(z * slice, (z + 1) * slice))
+    }
+    smoother.flush()
+    const streamedMesh = stream.finish()
+
+    assert.equal(streamedMesh.positions.length, refMesh.positions.length)
+    assert.equal(streamedMesh.indices.length, refMesh.indices.length)
+    assert.equal(countBoundaryEdges(streamedMesh.indices), 0)
+    for (let i = 0; i < refMesh.positions.length; i++) {
+      assert.ok(Math.abs(streamedMesh.positions[i]! - refMesh.positions[i]!) < 1e-6)
+    }
+  })
+
+  it('keepMainComponents drops tiny floating fragments and bilateralNormalSmoothAsync smooths noise', async () => {
+    const vol = buildTestVolume(22, 22, 22)
+    const main = marchingCubesBox(vol, 22, 22, 22, 20, -0.87, -0.87, -0.87, 0.08)
+    const mainVerts = main.positions.length / 3
+    // Append a disconnected 3-vertex floating dust triangle
+    const combinedPos = new Float32Array((mainVerts + 3) * 3)
+    combinedPos.set(main.positions)
+    combinedPos.set([0.8, 0.8, 0.8, 0.82, 0.8, 0.8, 0.8, 0.82, 0.8], main.positions.length)
+    const combinedIdx = new Uint32Array(main.indices.length + 3)
+    combinedIdx.set(main.indices)
+    combinedIdx.set([mainVerts, mainVerts + 1, mainVerts + 2], main.indices.length)
+
+    const cleaned = keepMainComponents(combinedPos, combinedIdx, 0.01)
+    assert.equal(cleaned.positions.length, main.positions.length)
+    assert.equal(cleaned.indices.length, main.indices.length)
+
+    // Perturb vertices slightly and verify bilateral normal denoising runs & yields cleanly
+    for (let i = 0; i < cleaned.positions.length; i++) {
+      cleaned.positions[i]! += (((i * 1103515245) & 255) / 255 - 0.5) * 0.008
+    }
+    let yields = 0
+    await bilateralNormalSmoothAsync(cleaned.positions, cleaned.indices, 3, 3, 0.35, async () => {
+      yields++
+    })
+    assert.equal(yields, 7, '1 adjacency yield + 3 normal + 3 position yields')
+    for (let i = 0; i < cleaned.positions.length; i++) {
+      assert.ok(Number.isFinite(cleaned.positions[i]!))
     }
   })
 })
