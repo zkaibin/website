@@ -18,7 +18,7 @@ from typing import Callable
 
 import numpy as np
 import onnxruntime as ort
-from PIL import Image
+from PIL import Image, ImageOps
 
 from .marching_cubes import (
   bilateral_normal_smooth,
@@ -722,6 +722,71 @@ def _compute_crevice_ao(
   ).astype(np.float32)
 
 
+def _adjacency_mean(
+  vals: np.ndarray, faces: np.ndarray, iters: int
+) -> np.ndarray:
+  """Iterated 1-ring neighbour average (uniform Laplacian relaxation) on per-vertex values."""
+  n = int(vals.shape[0])
+  f0, f1, f2 = faces[:, 0], faces[:, 1], faces[:, 2]
+  adj_u = np.concatenate((f0, f1, f2, f1, f2, f0))
+  adj_v = np.concatenate((f1, f2, f0, f0, f1, f2))
+  deg = np.bincount(adj_u, minlength=n).astype(np.float32)
+  inv_deg = (1.0 / np.maximum(1.0, deg))[:, None]
+  out = vals.astype(np.float32).copy()
+  for _ in range(iters):
+    acc = np.zeros_like(out)
+    np.add.at(acc, adj_u, out[adj_v])
+    out = acc * inv_deg
+  return out
+
+
+# Back/side colours: harmonic extension of the front photo (chroma) over the mesh,
+# with TripoSR luminance low-passed to remove hallucinated speckle.
+SIDE_FILL_ITERS = 240
+SIDE_LOWPASS_ITERS = 30
+SIDE_DETAIL_WEIGHT = 0.2
+SIDE_CHROMA_GAIN = 1.3
+
+
+def _extend_front_colors(
+  base_rgb: np.ndarray,
+  photo_rgb: np.ndarray,
+  known_w: np.ndarray,
+  faces: np.ndarray,
+) -> np.ndarray:
+  """
+  Extend the front photo colour onto back/side vertices. Front-visible vertices
+  (known_w > 0.5) are clamped to the photo colour and the rest harmonically relax toward
+  their neighbours; only the chroma of that fill is kept, and luminance comes from the
+  low-passed TripoSR colour (plus a small detail residual). Result: the skirt, top and
+  scooter keep their real hues around the body without TripoSR's speckle.
+  """
+  known = known_w > 0.5
+  n = base_rgb.shape[0]
+  if not np.any(known) or np.all(known):
+    return base_rgb.copy()
+  base_lp = _adjacency_mean(base_rgb, faces, SIDE_LOWPASS_ITERS)
+  fill = np.where(known[:, None], photo_rgb, base_lp).astype(np.float32)
+  f0, f1, f2 = faces[:, 0], faces[:, 1], faces[:, 2]
+  adj_u = np.concatenate((f0, f1, f2, f1, f2, f0))
+  adj_v = np.concatenate((f1, f2, f0, f0, f1, f2))
+  deg = np.bincount(adj_u, minlength=n).astype(np.float32)
+  inv_deg = (1.0 / np.maximum(1.0, deg))[:, None]
+  unknown = ~known
+  for _ in range(SIDE_FILL_ITERS):
+    acc = np.zeros_like(fill)
+    np.add.at(acc, adj_u, fill[adj_v])
+    avg = acc * inv_deg
+    fill[unknown] = avg[unknown]
+  lum_w = np.array([0.299, 0.587, 0.114], dtype=np.float32)
+  lum_base = (base_lp @ lum_w)[:, None]
+  lum_detail = ((base_rgb - base_lp) @ lum_w)[:, None]
+  lum_fill = (fill @ lum_w)[:, None]
+  chroma = (fill - lum_fill) * SIDE_CHROMA_GAIN
+  out = lum_base + SIDE_DETAIL_WEIGHT * lum_detail + chroma
+  return np.clip(out, 0.0, 1.0).astype(np.float32)
+
+
 def _bake_textured_mesh(
   pos_native: np.ndarray,
   faces: np.ndarray,
@@ -767,7 +832,11 @@ def _bake_textured_mesh(
 
   n_w = _smoothstep(0.15, 0.50, normals_native[:, 0])
   a_w = _smoothstep(0.45, 0.85, alpha_v)
-  cal_tripo = _calibrate_tripo_colors(tripo_colors, photo_v, n_w * front_vis * a_w)
+  cal_w = n_w * front_vis * a_w
+  cal_tripo = _calibrate_tripo_colors(tripo_colors, photo_v, cal_w)
+  side_rgb = _extend_front_colors(cal_tripo, photo_v, cal_w, faces)
+  side_mix = _smoothstep(0.05, 0.50, cal_w)[:, None]
+  cal_tripo = (side_mix * cal_tripo + (1.0 - side_mix) * side_rgb).astype(np.float32)
   ao_vert = _compute_crevice_ao(pos_native, faces, normals_native)
   cal_tripo_ao = np.clip(
     cal_tripo * (1.0 - 0.85 * (1.0 - ao_vert))[:, None], 0.0, 1.0
@@ -1045,6 +1114,7 @@ def image_to_glb(
   """Run TripoSR ONNX with BiRefNet matte, adaptive 3-stage densification, and front color projection."""
   resolution = int(max(48, min(256, resolution)))
   batch_size = int(max(256, min(16384, batch_size)))
+  image = ImageOps.exif_transpose(image) or image
 
   _load_sessions(on_progress)
   assert _triplane_session is not None and _decoder_session is not None
