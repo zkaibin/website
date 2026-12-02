@@ -10,6 +10,7 @@ import {
   tripoBatchSizeFor,
   tripoResolutionFor,
   tripoSlabCellsFor,
+  tripoTextureSizesFor,
 } from '../src/lib/tripoSR.ts'
 import { canUseBiRefNet, canUseRmbg14, preferredMatteKind } from '../src/lib/matte.ts'
 import { encodeGlb, srgbToLinear, tripoToYUp } from '../src/lib/glbEncode.ts'
@@ -151,6 +152,7 @@ describe('iPhone Safari vs Desktop profile parity', () => {
     assert.ok(iphoneProfile.depthTileEdge < desktopProfile.depthTileEdge)
     assert.ok(tripoSlabCellsFor(iphoneProfile) < tripoSlabCellsFor(desktopProfile))
     assert.ok(tripoBatchSizeFor(iphoneProfile) < tripoBatchSizeFor(desktopProfile))
+    assert.deepEqual(tripoTextureSizesFor(iphoneProfile), { projSize: 1024, atlasSize: 1024 })
 
     // Explicit ?ep=webgpu override flips forceWasmML for testing on iOS 26
     const iosWebGpuOverride = buildDeviceProfile({
@@ -174,6 +176,7 @@ describe('iPhone Safari vs Desktop profile parity', () => {
     assert.equal(desktopProfile.forceWasmML, false)
     assert.equal(tierForProfile(desktopProfile), 'quality')
     assert.equal(desktopProfile.maxTextureEdge, 3072)
+    assert.deepEqual(tripoTextureSizesFor(desktopProfile), { projSize: 2048, atlasSize: 2048 })
     assert.equal(desktopProfile.meshGrid, 256)
   })
 })

@@ -7,7 +7,7 @@ import numpy as np
 from PIL import Image
 
 INPUT_SIZE = 512
-MAX_PROJ_SIZE = 1024
+MAX_PROJ_SIZE = 2048
 SUBJECT_FRACTION = 0.85
 GREY = 0.5
 
@@ -151,9 +151,11 @@ def _alpha_bounds(
 def prepare_tripo_bundle(
   image: Image.Image,
   alpha: np.ndarray | None = None,
+  max_proj_size: int = MAX_PROJ_SIZE,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
   """
-  Return (tensor [1,3,512,512], proj_rgb [512,512,3], proj_alpha [512,512]) in 0..1.
+  Return (tensor [1,3,512,512], proj_rgb [P,P,3], proj_alpha [P,P]) in 0..1 where
+  P = min(max_proj_size, subject frame size).
   """
   rgb = np.asarray(image.convert('RGB'), dtype=np.float32) / 255.0
   h, w, _ = rgb.shape
@@ -201,7 +203,8 @@ def prepare_tripo_bundle(
   arr = np.asarray(resized, dtype=np.float32) / 255.0
   tensor = np.transpose(arr, (2, 0, 1))[None, ...].astype(np.float32)
 
-  proj_size = min(MAX_PROJ_SIZE, max(INPUT_SIZE, framed))
+  proj_size = min(max_proj_size, max(INPUT_SIZE, framed))
+  scale = proj_size / 1024.0
   raw_img = Image.fromarray((np.clip(cut_raw, 0, 1) * 255).astype(np.uint8), mode='RGB')
   proj_rgb = (
     np.asarray(raw_img.resize((proj_size, proj_size), Image.Resampling.LANCZOS), dtype=np.float32)
@@ -212,7 +215,12 @@ def prepare_tripo_bundle(
     np.asarray(alpha_img.resize((proj_size, proj_size), Image.Resampling.BILINEAR), dtype=np.float32)
     / 255.0
   )
-  proj_rgb = _bleed_foreground_rgb(proj_rgb, proj_alpha, erode_px=2, iters=16)
+  proj_rgb = _bleed_foreground_rgb(
+    proj_rgb,
+    proj_alpha,
+    erode_px=max(2, round(2 * scale)),
+    iters=max(16, round(16 * scale)),
+  )
   return tensor, proj_rgb, proj_alpha
 
 

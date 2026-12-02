@@ -1110,8 +1110,10 @@ def image_to_glb(
   resolution: int = 256,
   batch_size: int = 8192,
   on_progress: ProgressCb | None = None,
+  proj_size: int = 2048,
+  atlas_size: int = 2048,
 ) -> bytes:
-  """Run TripoSR ONNX with BiRefNet matte, adaptive 3-stage densification, and front color projection."""
+  """Run TripoSR ONNX with RMBG matte, adaptive 3-stage densification, and UV texture baking."""
   resolution = int(max(48, min(256, resolution)))
   batch_size = int(max(256, min(16384, batch_size)))
   image = ImageOps.exif_transpose(image) or image
@@ -1122,7 +1124,9 @@ def image_to_glb(
   if on_progress:
     on_progress('prep', 74, 'Cutting out & framing subject on mid-grey…')
   alpha = _estimate_matte(image)
-  tensor, proj_rgb, proj_alpha = prepare_tripo_bundle(image, alpha)
+  tensor, proj_rgb, proj_alpha = prepare_tripo_bundle(
+    image, alpha, max_proj_size=proj_size
+  )
 
   if on_progress:
     on_progress('encode', 78, 'Encoding triplane features…')
@@ -1273,7 +1277,7 @@ def image_to_glb(
   if on_progress:
     on_progress('color', 97, 'Baking 1024² UV texture & crevice shading…')
   pos_out, norm_out, uv_out, faces_out, atlas_srgb = _bake_textured_mesh(
-    positions, faces, colors, proj_rgb, proj_alpha, atlas_size=1024
+    positions, faces, colors, proj_rgb, proj_alpha, atlas_size=atlas_size
   )
   glb = _encode_textured_glb(pos_out, norm_out, uv_out, faces_out, atlas_srgb, roughness=0.58)
 
