@@ -19,16 +19,22 @@ import onnxruntime as ort
 from PIL import Image
 
 from .marching_cubes import marching_cubes_box, taubin_smooth
-from .preprocess import prepare_tripo_input
+from .preprocess import prepare_tripo_bundle
 
 HF = 'https://huggingface.co'
 MODEL_ID = 'cgb/triposr-onnx-webgpu'
 TRIPLANE_FILE = 'triplane_q8.onnx'
 TRIPLANE_DATA = 'triplane_q8.onnx.data'
 DECODER_FILE = 'decoder.onnx'
+MATTE_REPO = 'studioludens/birefnet-lite-512'
+MATTE_REMOTE = 'onnx/model_fp16.onnx'
+MATTE_FILE = 'birefnet_fp16.onnx'
+MATTE_SIZE = 512
+MATTE_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+MATTE_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 APPROX_MB = 485
 RADIUS = 0.87
-ISO = 25.0
+ISO = 15.0
 CHANNELS = 40
 PLANE_SIZE = 64
 
@@ -38,6 +44,7 @@ _lock = threading.Lock()
 _cache_dir: Path | None = None
 _triplane_session: ort.InferenceSession | None = None
 _decoder_session: ort.InferenceSession | None = None
+_matte_session: ort.InferenceSession | None = None
 _device_label = 'cpu'
 
 
@@ -94,11 +101,17 @@ def ensure_models(on_progress: ProgressCb | None = None) -> Path:
     if on_progress:
       on_progress('download', 5, f'Fetching {name}…')
     _download(f'{base}/{name}', cache / name, on_progress)
+  if on_progress:
+    on_progress('download', 68, f'Fetching {MATTE_FILE}…')
+  try:
+    _download(f'{HF}/{MATTE_REPO}/resolve/main/{MATTE_REMOTE}', cache / MATTE_FILE, on_progress)
+  except Exception:
+    pass
   return cache
 
 
 def _load_sessions(on_progress: ProgressCb | None = None) -> None:
-  global _triplane_session, _decoder_session, _device_label, _cache_dir
+  global _triplane_session, _decoder_session, _matte_session, _device_label, _cache_dir
   with _lock:
     if _triplane_session is not None and _decoder_session is not None:
       return
@@ -116,6 +129,27 @@ def _load_sessions(on_progress: ProgressCb | None = None) -> None:
     _decoder_session = ort.InferenceSession(
       str(cache / DECODER_FILE), sess_options=so, providers=providers
     )
+    matte_path = cache / MATTE_FILE
+    if matte_path.exists() and matte_path.stat().st_size > 0:
+      try:
+        _matte_session = ort.InferenceSession(
+          str(matte_path), sess_options=so, providers=providers
+        )
+      except Exception:
+        _matte_session = None
+
+
+def _estimate_matte(image: Image.Image) -> np.ndarray | None:
+  if _matte_session is None:
+    return None
+  sq = image.convert('RGB').resize((MATTE_SIZE, MATTE_SIZE), Image.Resampling.BILINEAR)
+  arr = (np.asarray(sq, dtype=np.float32) / 255.0 - MATTE_MEAN) / MATTE_STD
+  x = np.transpose(arr, (2, 0, 1))[None, ...].astype(np.float32)
+  inp = _matte_session.get_inputs()[0]
+  if 'float16' in inp.type:
+    x = x.astype(np.float16)
+  raw = np.asarray(_matte_session.run(None, {inp.name: x})[0], dtype=np.float32).squeeze()
+  return (1.0 / (1.0 + np.exp(-np.clip(raw, -50.0, 50.0)))).astype(np.float32)
 
 
 def _sample_triplane_features(
@@ -366,14 +400,100 @@ def _decode_density_points(
   return dens
 
 
+def _smoothstep(e0: float, e1: float, val: np.ndarray) -> np.ndarray:
+  t = np.clip((val - e0) / max(1e-6, e1 - e0), 0.0, 1.0)
+  return (t * t * (3.0 - 2.0 * t)).astype(np.float32)
+
+
+def _project_front_colors(
+  positions: np.ndarray,
+  faces: np.ndarray,
+  inferred_colors: np.ndarray,
+  proj_rgb: np.ndarray,
+  proj_alpha: np.ndarray,
+  cam_d: float = 1.9,
+) -> np.ndarray:
+  """
+  Project front reference photo colors onto camera-facing, front-visible vertices
+  in native TripoSR coordinates (+X front, +Y right, +Z up), blending smoothly into
+  inferred colors on sides and back. Matches browser tripoSR.ts.
+  """
+  h, w = proj_alpha.shape
+  normals = _compute_vertex_normals(positions, faces)
+  denom = np.maximum(0.25, cam_d - positions[:, 0])
+  u_raw = positions[:, 1] / denom
+  v_raw = -positions[:, 2] / denom
+
+  ay, ax = np.where(proj_alpha >= 0.35)
+  if ax.size > 0 and float(u_raw.max() - u_raw.min()) > 1e-6 and float(v_raw.max() - v_raw.min()) > 1e-6:
+    a_u0, a_u1 = ax.min() / max(1, w - 1), ax.max() / max(1, w - 1)
+    a_v0, a_v1 = ay.min() / max(1, h - 1), ay.max() / max(1, h - 1)
+    u = a_u0 + (u_raw - u_raw.min()) / (u_raw.max() - u_raw.min()) * (a_u1 - a_u0)
+    v = a_v0 + (v_raw - v_raw.min()) / (v_raw.max() - v_raw.min()) * (a_v1 - a_v0)
+  else:
+    focal = 0.5 / np.tan(np.deg2rad(40.0) * 0.5)
+    u = 0.5 + u_raw * focal
+    v = 0.5 + v_raw * focal
+
+  z_res = 256
+  zbuf = np.full((z_res, z_res), -1e9, dtype=np.float32)
+  pu = np.clip(u * (z_res - 1), 0.0, z_res - 1)
+  pv = np.clip(v * (z_res - 1), 0.0, z_res - 1)
+  iu = np.round(pu).astype(np.int32)
+  iv = np.round(pv).astype(np.int32)
+  np.maximum.at(zbuf, (iv, iu), positions[:, 0])
+  f0, f1, f2 = faces[:, 0], faces[:, 1], faces[:, 2]
+  for w0, w1, w2 in ((1 / 3, 1 / 3, 1 / 3), (0.5, 0.5, 0.0), (0.0, 0.5, 0.5), (0.5, 0.0, 0.5)):
+    mu = np.round(w0 * pu[f0] + w1 * pu[f1] + w2 * pu[f2]).astype(np.int32)
+    mv = np.round(w0 * pv[f0] + w1 * pv[f1] + w2 * pv[f2]).astype(np.int32)
+    mx = w0 * positions[f0, 0] + w1 * positions[f1, 0] + w2 * positions[f2, 0]
+    np.maximum.at(zbuf, (mv, mu), mx)
+
+  eps = 0.045
+  front_x = zbuf[iv, iu]
+  visible = np.clip(
+    1.0 - np.maximum(0.0, (front_x - positions[:, 0]) - eps * 0.5) / (eps * 1.5),
+    0.0,
+    1.0,
+  ).astype(np.float32)
+
+  fx = np.clip(u * (w - 1), 0.0, w - 1)
+  fy = np.clip(v * (h - 1), 0.0, h - 1)
+  x0 = np.floor(fx).astype(np.int32)
+  y0 = np.floor(fy).astype(np.int32)
+  x1 = np.minimum(w - 1, x0 + 1)
+  y1 = np.minimum(h - 1, y0 + 1)
+  tx = (fx - x0)[:, None].astype(np.float32)
+  ty = (fy - y0)[:, None].astype(np.float32)
+
+  sampled_rgb = (
+    proj_rgb[y0, x0] * (1.0 - tx) * (1.0 - ty)
+    + proj_rgb[y0, x1] * tx * (1.0 - ty)
+    + proj_rgb[y1, x0] * (1.0 - tx) * ty
+    + proj_rgb[y1, x1] * tx * ty
+  )
+  tx1, ty1 = tx[:, 0], ty[:, 0]
+  sampled_a = (
+    proj_alpha[y0, x0] * (1.0 - tx1) * (1.0 - ty1)
+    + proj_alpha[y0, x1] * tx1 * (1.0 - ty1)
+    + proj_alpha[y1, x0] * (1.0 - tx1) * ty1
+    + proj_alpha[y1, x1] * tx1 * ty1
+  )
+
+  n_weight = _smoothstep(0.10, 0.45, normals[:, 0])
+  a_weight = _smoothstep(0.45, 0.85, sampled_a)
+  blend = (n_weight * visible * a_weight)[:, None]
+  return (inferred_colors * (1.0 - blend) + sampled_rgb * blend).astype(np.float32)
+
+
 def image_to_glb(
   image: Image.Image,
   *,
-  resolution: int = 192,
+  resolution: int = 256,
   batch_size: int = 8192,
   on_progress: ProgressCb | None = None,
 ) -> bytes:
-  """Run TripoSR ONNX with adaptive 3-stage densification and return binary GLB bytes."""
+  """Run TripoSR ONNX with BiRefNet matte, adaptive 3-stage densification, and front color projection."""
   resolution = int(max(48, min(256, resolution)))
   batch_size = int(max(256, min(16384, batch_size)))
 
@@ -381,8 +501,9 @@ def image_to_glb(
   assert _triplane_session is not None and _decoder_session is not None
 
   if on_progress:
-    on_progress('prep', 74, 'Framing subject on mid-grey…')
-  tensor = prepare_tripo_input(image)
+    on_progress('prep', 74, 'Cutting out & framing subject on mid-grey…')
+  alpha = _estimate_matte(image)
+  tensor, proj_rgb, proj_alpha = prepare_tripo_bundle(image, alpha)
 
   if on_progress:
     on_progress('encode', 78, 'Encoding triplane features…')
@@ -508,8 +629,8 @@ def image_to_glb(
       'Could not extract a surface — try a clearer subject photo with a simple background.'
     )
 
-  # Non-shrinking Taubin smooth suppresses marching-cubes terracing before color sampling.
-  positions = taubin_smooth(positions, faces, iterations=4)
+  # Light non-shrinking Taubin smooth suppresses stair-stepping while keeping sharp spikes/tails.
+  positions = taubin_smooth(positions, faces, iterations=2)
 
   if on_progress:
     on_progress('color', 90, 'Colouring mesh vertices…')
@@ -527,6 +648,8 @@ def image_to_glb(
         90 + int(end / max(1, vert_count) * 8),
         f'Colouring vertices… {int(end / max(1, vert_count) * 100)}%',
       )
+
+  colors = _project_front_colors(positions, faces, colors, proj_rgb, proj_alpha)
 
   # Convert TripoSR (+X front, +Y right, +Z up) -> glTF / Three.js Y-up (+Z front)
   # via cyclic proper rotation (x, y, z) -> (y, z, x) (det = +1, preserves winding),

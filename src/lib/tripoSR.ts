@@ -30,7 +30,7 @@ const TRIPLANE_DATA = 'triplane_q8.onnx.data'
 const DECODER_FILE = 'decoder.onnx'
 const APPROX_MB = 485
 const RADIUS = 0.87
-const ISO = 25
+const ISO = 15
 const CHANNELS = 40
 const PLANE_SIZE = 64
 
@@ -193,14 +193,13 @@ export function tripoConstrainedPath(profile: DeviceProfile): boolean {
 }
 
 export function tripoResolutionFor(profile: DeviceProfile, higherQuality: boolean): number {
-  // Adaptive 3-stage surface-shell evaluation skips ~95% empty air, so higher
-  // target resolutions evaluate fewer points than brute-force 96³.
+  // Adaptive 3-stage surface-shell evaluation skips ~95% empty air, so 256³ on
+  // desktop evaluates fewer points than brute-force 96³ while preserving fine details.
   if (profile.isIOS) return higherQuality ? 112 : 96
   if (profile.isMobile || profile.preferFallback) {
-    return higherQuality ? 160 : 128
+    return higherQuality ? 192 : 128
   }
-  if (higherQuality) return 256
-  return 192
+  return 256
 }
 
 export function tripoBatchSizeFor(profile: DeviceProfile): number {
@@ -469,6 +468,207 @@ async function decodeBatch(
   disposeTensor(densT)
   if (colorT !== densT) disposeTensor(colorT)
   return { density, color }
+}
+
+function smoothstep(e0: number, e1: number, x: number): number {
+  const t = Math.max(0, Math.min(1, (x - e0) / Math.max(1e-6, e1 - e0)))
+  return t * t * (3 - 2 * t)
+}
+
+/**
+ * Project front reference photo colors onto camera-facing, front-visible vertices
+ * in TripoSR native coordinates (+X front, +Y right, +Z up), smoothly blending
+ * into TripoSR's inferred colors on the sides and back.
+ */
+function projectFrontViewColors(
+  positions: Float32Array,
+  indices: Uint32Array,
+  inferredColors: Float32Array,
+  projRgb: Float32Array,
+  projAlpha: Float32Array,
+  imgSize: number,
+  camDist = 1.9,
+): void {
+  const vertCount = positions.length / 3
+  if (vertCount < 3 || indices.length < 3) return
+
+  // Compute outward vertex normals in native TripoSR coordinates (+X is front).
+  const normals = new Float32Array(positions.length)
+  for (let i = 0; i + 2 < indices.length; i += 3) {
+    const a = indices[i]! * 3
+    const b = indices[i + 1]! * 3
+    const c = indices[i + 2]! * 3
+    const abx = positions[b]! - positions[a]!
+    const aby = positions[b + 1]! - positions[a + 1]!
+    const abz = positions[b + 2]! - positions[a + 2]!
+    const acx = positions[c]! - positions[a]!
+    const acy = positions[c + 1]! - positions[a + 1]!
+    const acz = positions[c + 2]! - positions[a + 2]!
+    const nx = aby * acz - abz * acy
+    const ny = abz * acx - abx * acz
+    const nz = abx * acy - aby * acx
+    normals[a]! += nx; normals[a + 1]! += ny; normals[a + 2]! += nz
+    normals[b]! += nx; normals[b + 1]! += ny; normals[b + 2]! += nz
+    normals[c]! += nx; normals[c + 1]! += ny; normals[c + 2]! += nz
+  }
+  for (let i = 0; i < vertCount; i++) {
+    const o = i * 3
+    const len = Math.hypot(normals[o]!, normals[o + 1]!, normals[o + 2]!)
+    if (len > 1e-8) {
+      normals[o] = normals[o]! / len
+      normals[o + 1] = normals[o + 1]! / len
+      normals[o + 2] = normals[o + 2]! / len
+    }
+  }
+
+  // Perspective projection rays from (+camDist, 0, 0) looking at origin.
+  const uRaw = new Float32Array(vertCount)
+  const vRaw = new Float32Array(vertCount)
+  let mU0 = Infinity
+  let mU1 = -Infinity
+  let mV0 = Infinity
+  let mV1 = -Infinity
+  for (let i = 0; i < vertCount; i++) {
+    const x = positions[i * 3]!
+    const y = positions[i * 3 + 1]!
+    const z = positions[i * 3 + 2]!
+    const denom = Math.max(0.25, camDist - x)
+    const ur = y / denom
+    const vr = -z / denom
+    uRaw[i] = ur
+    vRaw[i] = vr
+    if (ur < mU0) mU0 = ur
+    if (ur > mU1) mU1 = ur
+    if (vr < mV0) mV0 = vr
+    if (vr > mV1) mV1 = vr
+  }
+
+  // Fit projected UV bbox to foreground matte bbox for pixel-accurate alignment.
+  let ax0 = imgSize
+  let ay0 = imgSize
+  let ax1 = -1
+  let ay1 = -1
+  for (let y = 0; y < imgSize; y++) {
+    const row = y * imgSize
+    for (let x = 0; x < imgSize; x++) {
+      if (projAlpha[row + x]! >= 0.35) {
+        if (x < ax0) ax0 = x
+        if (x > ax1) ax1 = x
+        if (y < ay0) ay0 = y
+        if (y > ay1) ay1 = y
+      }
+    }
+  }
+
+  const uArr = new Float32Array(vertCount)
+  const vArr = new Float32Array(vertCount)
+  const invSize = 1 / Math.max(1, imgSize - 1)
+  if (ax1 > ax0 && ay1 > ay0 && mU1 > mU0 + 1e-6 && mV1 > mV0 + 1e-6) {
+    const aU0 = ax0 * invSize
+    const aU1 = ax1 * invSize
+    const aV0 = ay0 * invSize
+    const aV1 = ay1 * invSize
+    const sU = (aU1 - aU0) / (mU1 - mU0)
+    const sV = (aV1 - aV0) / (mV1 - mV0)
+    for (let i = 0; i < vertCount; i++) {
+      uArr[i] = aU0 + (uRaw[i]! - mU0) * sU
+      vArr[i] = aV0 + (vRaw[i]! - mV0) * sV
+    }
+  } else {
+    const focal = 0.5 / Math.tan((40 * Math.PI) / 360)
+    for (let i = 0; i < vertCount; i++) {
+      uArr[i] = 0.5 + uRaw[i]! * focal
+      vArr[i] = 0.5 + vRaw[i]! * focal
+    }
+  }
+
+  // 256×256 front depth buffer (max +X) to prevent projecting onto occluded back surfaces.
+  const zRes = 256
+  const zBuf = new Float32Array(zRes * zRes)
+  zBuf.fill(-1e9)
+  const splat = (u: number, v: number, xVal: number) => {
+    const ix = Math.max(0, Math.min(zRes - 1, Math.round(u * (zRes - 1))))
+    const iy = Math.max(0, Math.min(zRes - 1, Math.round(v * (zRes - 1))))
+    const idx = iy * zRes + ix
+    if (xVal > zBuf[idx]!) zBuf[idx] = xVal
+  }
+  for (let i = 0; i < vertCount; i++) {
+    splat(uArr[i]!, vArr[i]!, positions[i * 3]!)
+  }
+  for (let i = 0; i + 2 < indices.length; i += 3) {
+    const a = indices[i]!
+    const b = indices[i + 1]!
+    const c = indices[i + 2]!
+    const ua = uArr[a]!; const va = vArr[a]!; const xa = positions[a * 3]!
+    const ub = uArr[b]!; const vb = vArr[b]!; const xb = positions[b * 3]!
+    const uc = uArr[c]!; const vc = vArr[c]!; const xc = positions[c * 3]!
+    splat((ua + ub + uc) / 3, (va + vb + vc) / 3, (xa + xb + xc) / 3)
+    splat((ua + ub) * 0.5, (va + vb) * 0.5, (xa + xb) * 0.5)
+    splat((ub + uc) * 0.5, (vb + vc) * 0.5, (xb + xc) * 0.5)
+    splat((ua + uc) * 0.5, (va + vc) * 0.5, (xa + xc) * 0.5)
+  }
+
+  const eps = 0.045
+  for (let i = 0; i < vertCount; i++) {
+    const nx = normals[i * 3]!
+    if (nx <= 0.1) continue
+    const u = uArr[i]!
+    const v = vArr[i]!
+    const ix = Math.max(0, Math.min(zRes - 1, Math.round(u * (zRes - 1))))
+    const iy = Math.max(0, Math.min(zRes - 1, Math.round(v * (zRes - 1))))
+    const frontX = zBuf[iy * zRes + ix]!
+    const depthDiff = frontX - positions[i * 3]!
+    const vis = Math.max(0, Math.min(1, 1 - Math.max(0, depthDiff - eps * 0.5) / (eps * 1.5)))
+    if (vis <= 0.001) continue
+
+    const fx = Math.max(0, Math.min(imgSize - 1, u * (imgSize - 1)))
+    const fy = Math.max(0, Math.min(imgSize - 1, v * (imgSize - 1)))
+    const x0 = Math.floor(fx)
+    const y0 = Math.floor(fy)
+    const x1 = Math.min(imgSize - 1, x0 + 1)
+    const y1 = Math.min(imgSize - 1, y0 + 1)
+    const tx = fx - x0
+    const ty = fy - y0
+    const w00 = (1 - tx) * (1 - ty)
+    const w10 = tx * (1 - ty)
+    const w01 = (1 - tx) * ty
+    const w11 = tx * ty
+
+    const i00 = y0 * imgSize + x0
+    const i10 = y0 * imgSize + x1
+    const i01 = y1 * imgSize + x0
+    const i11 = y1 * imgSize + x1
+    const aSample =
+      projAlpha[i00]! * w00 +
+      projAlpha[i10]! * w10 +
+      projAlpha[i01]! * w01 +
+      projAlpha[i11]! * w11
+    const aWeight = smoothstep(0.45, 0.85, aSample)
+    if (aWeight <= 0.001) continue
+
+    const nWeight = smoothstep(0.1, 0.45, nx)
+    const blend = nWeight * vis * aWeight
+    const rSample =
+      projRgb[i00 * 3]! * w00 +
+      projRgb[i10 * 3]! * w10 +
+      projRgb[i01 * 3]! * w01 +
+      projRgb[i11 * 3]! * w11
+    const gSample =
+      projRgb[i00 * 3 + 1]! * w00 +
+      projRgb[i10 * 3 + 1]! * w10 +
+      projRgb[i01 * 3 + 1]! * w01 +
+      projRgb[i11 * 3 + 1]! * w11
+    const bSample =
+      projRgb[i00 * 3 + 2]! * w00 +
+      projRgb[i10 * 3 + 2]! * w10 +
+      projRgb[i01 * 3 + 2]! * w01 +
+      projRgb[i11 * 3 + 2]! * w11
+
+    const o = i * 3
+    inferredColors[o] = inferredColors[o]! * (1 - blend) + rSample * blend
+    inferredColors[o + 1] = inferredColors[o + 1]! * (1 - blend) + gSample * blend
+    inferredColors[o + 2] = inferredColors[o + 2]! * (1 - blend) + bSample * blend
+  }
 }
 
 function dilateMask3D(
@@ -941,8 +1141,8 @@ export async function generateTripoMesh(
     )
   }
 
-  // Non-shrinking Taubin smooth suppresses marching-cubes terracing before color sampling.
-  taubinSmooth(mesh.positions, mesh.indices, 4)
+  // Light non-shrinking Taubin smooth suppresses stair-stepping while keeping sharp spikes/tails.
+  taubinSmooth(mesh.positions, mesh.indices, 2)
 
   onProgress?.({
     stage: 'color',
@@ -977,6 +1177,17 @@ export async function generateTripoMesh(
     })
     await maybeYield()
   }
+
+  // Blend reference photo colors onto front-facing visible vertices for faithful
+  // front-view appearance, smoothly transitioning to inferred colors on sides/back.
+  projectFrontViewColors(
+    mesh.positions,
+    mesh.indices,
+    colors,
+    prepared.projRgb,
+    prepared.projAlpha,
+    prepared.width,
+  )
 
   await releaseSession(decoder)
   // Drop large intermediates

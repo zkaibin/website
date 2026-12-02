@@ -33,7 +33,6 @@ import {
 } from './lib/localGlb'
 import { solidMeshToGlbBlob } from './lib/glbExport'
 import { downloadBlob } from './lib/capture'
-import { evaluatePersonGate } from './lib/personGate'
 import { canUseBiRefNet } from './lib/matte'
 
 type AppPhase =
@@ -448,15 +447,9 @@ export default function App() {
     setFillToast(null)
 
     try {
-      const gate = evaluatePersonGate(
-        mesh.depth,
-        mesh.depthWidth,
-        mesh.depthHeight,
-        mesh.textureSource,
-        portraitFill,
-      )
-      const matteKind =
-        gate.isPerson && canUseBiRefNet(profile) ? 'birefnet-lite' : 'u2netp'
+      // Desktop matte is disposed before TripoSR loads, so always prefer
+      // BiRefNet Lite when supported (much cleaner hair/tails/illustrations than U²-Net-p).
+      const matteKind = canUseBiRefNet(profile) ? 'birefnet-lite' : 'u2netp'
 
       const solid = await generateTripoMesh(mesh.textureSource, profile, {
         signal: ac.signal,
@@ -525,7 +518,7 @@ export default function App() {
     } finally {
       if (meshAbortRef.current === ac) meshAbortRef.current = null
     }
-  }, [profile, mesh, higherQuality, portraitFill])
+  }, [profile, mesh, higherQuality])
 
   const runCloudGlb = useCallback(async () => {
     if (!mesh) return
