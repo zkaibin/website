@@ -34,7 +34,7 @@ import {
 } from './lib/localGlb'
 import { solidMeshToGlbBlob } from './lib/glbExport'
 import { downloadBlob } from './lib/capture'
-import { canUseBiRefNet } from './lib/matte'
+import { preferredMatteKind } from './lib/matte'
 import { releaseCanvas, settleMemory } from './lib/memory'
 import {
   beginRunBreadcrumb,
@@ -410,7 +410,7 @@ export default function App() {
       )
       if (ac.signal.aborted) throw new DOMException('Aborted', 'AbortError')
 
-      const matteKind = canUseBiRefNet(profile) ? 'birefnet-lite' : 'u2netp'
+      const matteKind = preferredMatteKind(profile)
 
       const solid = await generateTripoMesh(mesh.textureSource, profile, {
         signal: ac.signal,
@@ -439,8 +439,13 @@ export default function App() {
               ...prev,
               solid: {
                 positions: solid.positions,
+                normals: solid.normals,
+                uvs: solid.uvs,
                 colors: solid.colors,
                 indices: solid.indices,
+                atlasRgba: solid.atlasRgba,
+                atlasSize: solid.atlasSize,
+                alreadyYUp: solid.alreadyYUp,
                 resolution: solid.resolution,
                 modelLabel: solid.label,
                 modelId: solid.modelId,

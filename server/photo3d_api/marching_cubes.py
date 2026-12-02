@@ -185,3 +185,150 @@ def taubin_smooth(
       pos[valid] += weight * (avg[valid] - pos[valid])
 
   return pos
+
+
+def smooth_volume_binomial(volume: np.ndarray) -> np.ndarray:
+  """
+  Separable 5-tap binomial [1,4,6,4,1]/16 smoothing along X, Y, Z (matching
+  2 passes of [0.25, 0.5, 0.25] / browser StreamingVolumeSmoother).
+  """
+  cur = np.asarray(volume, dtype=np.float32)
+  for axis in (2, 1, 0):
+    p = np.pad(
+      cur,
+      tuple((2, 2) if a == axis else (0, 0) for a in range(3)),
+      mode='edge',
+    )
+    if axis == 2:
+      cur = (
+        p[:, :, :-4]
+        + 4.0 * p[:, :, 1:-3]
+        + 6.0 * p[:, :, 2:-2]
+        + 4.0 * p[:, :, 3:-1]
+        + p[:, :, 4:]
+      ) * 0.0625
+    elif axis == 1:
+      cur = (
+        p[:, :-4, :]
+        + 4.0 * p[:, 1:-3, :]
+        + 6.0 * p[:, 2:-2, :]
+        + 4.0 * p[:, 3:-1, :]
+        + p[:, 4:, :]
+      ) * 0.0625
+    else:
+      cur = (
+        p[:-4, :, :]
+        + 4.0 * p[1:-3, :, :]
+        + 6.0 * p[2:-2, :, :]
+        + 4.0 * p[3:-1, :, :]
+        + p[4:, :, :]
+      ) * 0.0625
+  return cur.astype(np.float32)
+
+
+def keep_main_components(
+  positions: np.ndarray, faces: np.ndarray, min_ratio: float = 0.01
+) -> tuple[np.ndarray, np.ndarray]:
+  """Drop tiny disconnected floating fragments (< max(16, largest * min_ratio) verts)."""
+  n = int(positions.shape[0])
+  if n < 3 or faces.shape[0] < 1:
+    return positions, faces
+  parent = np.arange(n, dtype=np.int32)
+
+  def find(x: int) -> int:
+    r = x
+    while parent[r] != r:
+      r = int(parent[r])
+    cur = x
+    while parent[cur] != r:
+      nxt = int(parent[cur])
+      parent[cur] = r
+      cur = nxt
+    return r
+
+  for a, b, c in faces.tolist():
+    ra, rb, rc = find(a), find(b), find(c)
+    if ra != rb:
+      parent[rb] = ra
+    if ra != rc:
+      parent[rc] = ra
+
+  roots = np.array([find(i) for i in range(n)], dtype=np.int32)
+  uniq, counts = np.unique(roots, return_counts=True)
+  threshold = max(16, int(int(counts.max()) * min_ratio))
+  if int(counts.min()) >= threshold:
+    return positions, faces
+
+  keep_roots = set(uniq[counts >= threshold].tolist())
+  keep_face = np.array([int(roots[a]) in keep_roots for a in faces[:, 0]], dtype=bool)
+  f_kept = faces[keep_face]
+  if f_kept.shape[0] == 0:
+    return positions, faces
+  used = np.unique(f_kept)
+  remap = np.full(n, -1, dtype=np.int32)
+  remap[used] = np.arange(used.size, dtype=np.int32)
+  return positions[used].copy(), remap[f_kept].astype(np.uint32)
+
+
+def bilateral_normal_smooth(
+  positions: np.ndarray,
+  faces: np.ndarray,
+  normal_iters: int = 4,
+  pos_iters: int = 4,
+  sigma_s: float = 0.35,
+) -> np.ndarray:
+  """
+  Feature-preserving bilateral face-normal denoising (Zheng et al.) + vertex
+  position update (Sun et al.), matching browser bilateralNormalSmoothAsync.
+  """
+  pos = np.asarray(positions, dtype=np.float32).copy()
+  n_verts = int(pos.shape[0])
+  n_faces = int(faces.shape[0])
+  if n_verts < 3 or n_faces < 2:
+    return pos
+
+  f0, f1, f2 = faces[:, 0], faces[:, 1], faces[:, 2]
+  edges = np.concatenate(
+    (
+      np.stack((np.minimum(f0, f1), np.maximum(f0, f1)), axis=1),
+      np.stack((np.minimum(f1, f2), np.maximum(f1, f2)), axis=1),
+      np.stack((np.minimum(f2, f0), np.maximum(f2, f0)), axis=1),
+    ),
+    axis=0,
+  )
+  f_ids = np.tile(np.arange(n_faces, dtype=np.int32), 3)
+  keys = edges[:, 0].astype(np.int64) * n_verts + edges[:, 1].astype(np.int64)
+  order = np.argsort(keys)
+  keys_s = keys[order]
+  f_s = f_ids[order]
+  same = keys_s[:-1] == keys_s[1:]
+  fa = f_s[:-1][same]
+  fb = f_s[1:][same]
+  src_f = np.concatenate((fa, fb))
+  dst_f = np.concatenate((fb, fa))
+
+  v0, v1, v2 = pos[f0], pos[f1], pos[f2]
+  cross = np.cross(v1 - v0, v2 - v0)
+  areas = 0.5 * np.linalg.norm(cross, axis=1)
+  fn = cross / np.maximum(1e-10, 2.0 * areas[:, None])
+
+  inv_2s2 = 1.0 / (2.0 * sigma_s * sigma_s)
+  for _ in range(normal_iters):
+    ndot = np.clip((fn[src_f] * fn[dst_f]).sum(1), -1.0, 1.0)
+    w = areas[dst_f] * np.exp(-2.0 * (1.0 - ndot) * inv_2s2)
+    acc = fn * areas[:, None]
+    np.add.at(acc, src_f, fn[dst_f] * w[:, None])
+    fn = acc / np.maximum(1e-10, np.linalg.norm(acc, axis=1, keepdims=True))
+
+  deg = np.bincount(faces.ravel(), minlength=n_verts).astype(np.float32)
+  inv_deg = (1.0 / np.maximum(1.0, deg))[:, None]
+  for _ in range(pos_iters):
+    c = (pos[f0] + pos[f1] + pos[f2]) / 3.0
+    delta = np.zeros_like(pos)
+    for fi_v in (f0, f1, f2):
+      diff = c - pos[fi_v]
+      proj = (diff * fn).sum(1, keepdims=True) * fn
+      np.add.at(delta, fi_v, proj)
+    pos += delta * inv_deg
+
+  return pos

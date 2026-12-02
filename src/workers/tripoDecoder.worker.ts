@@ -9,7 +9,13 @@
 
 import type { DeviceProfile } from '../lib/device'
 import type { TripoProgress } from '../lib/tripoSR'
-import { MarchingCubesStream, taubinSmoothAsync } from '../lib/marchingCubes'
+import {
+  MarchingCubesStream,
+  StreamingVolumeSmoother,
+  bilateralNormalSmoothAsync,
+  keepMainComponents,
+  taubinSmoothAsync,
+} from '../lib/marchingCubes'
 import { fetchBinarySingleBuffer, settleMemory, yieldToBrowser } from '../lib/memory'
 
 export interface TripoDecoderRequest {
@@ -31,7 +37,7 @@ const HF = 'https://huggingface.co'
 const MODEL_ID = 'cgb/triposr-onnx-webgpu'
 const DECODER_FILE = 'decoder.onnx'
 const RADIUS = 0.87
-const ISO = 15
+const ISO = 20
 const CHANNELS = 40
 const PLANE_SIZE = 64
 
@@ -456,12 +462,12 @@ ctx.onmessage = async (ev: MessageEvent<TripoDecoderRequest>) => {
       )
     }
 
-    minGx = Math.max(0, minGx - 1)
-    minGy = Math.max(0, minGy - 1)
-    minGz = Math.max(0, minGz - 1)
-    maxGx = Math.min(resolution - 1, maxGx + 1)
-    maxGy = Math.min(resolution - 1, maxGy + 1)
-    maxGz = Math.min(resolution - 1, maxGz + 1)
+    minGx = Math.max(0, minGx - 2)
+    minGy = Math.max(0, minGy - 2)
+    minGz = Math.max(0, minGz - 2)
+    maxGx = Math.min(resolution - 1, maxGx + 2)
+    maxGy = Math.min(resolution - 1, maxGy + 2)
+    maxGz = Math.min(resolution - 1, maxGz + 2)
 
     const bnx = maxGx - minGx + 1
     const bny = maxGy - minGy + 1
@@ -471,13 +477,13 @@ ctx.onmessage = async (ev: MessageEvent<TripoDecoderRequest>) => {
     const minY = -RADIUS + minGy * stepFine
     const minZ = -RADIUS + minGz * stepFine
 
-    // Stage 4: Serialized Z-slab 256³ refinement + watertight streaming marching cubes
+    // Stage 4: Serialized Z-slab 256³ refinement + streaming 3D binomial density
+    // smoothing + watertight marching cubes (constant low slab RAM).
     const bSlice = bnx * bny
-    const totalCellLayers = Math.max(1, bnz - 1)
-    const effectiveSlabCells = Math.max(2, Math.min(slabCells, totalCellLayers))
-    const totalSlabs = Math.ceil(totalCellLayers / effectiveSlabCells)
+    const effectiveSlabSlices = Math.max(2, Math.min(slabCells, bnz))
+    const totalSlabs = Math.ceil(bnz / effectiveSlabSlices)
     let slabVol: Float32Array | null = new Float32Array(
-      bSlice * (effectiveSlabCells + 1),
+      bSlice * effectiveSlabSlices,
     )
 
     const mcStream = new MarchingCubesStream(
@@ -489,35 +495,22 @@ ctx.onmessage = async (ev: MessageEvent<TripoDecoderRequest>) => {
       minZ,
       stepFine,
     )
+    const volSmoother = new StreamingVolumeSmoother(bnx, bny, mcStream)
 
-    let prevSlabLastSliceOffset = -1
     for (let slabIdx = 0; slabIdx < totalSlabs; slabIdx++) {
       postStage(
         `tripo:decoder:slab-${slabIdx + 1}/${totalSlabs}`,
-        `Z-slab ${slabIdx + 1}/${totalSlabs} (${bnx}×${bny}×${effectiveSlabCells})`,
+        `Z-slab ${slabIdx + 1}/${totalSlabs} (${bnx}×${bny}×${effectiveSlabSlices})`,
         ep,
       )
-      const zCellStart = slabIdx * effectiveSlabCells
-      const cellsThisSlab = Math.min(
-        effectiveSlabCells,
-        totalCellLayers - zCellStart,
-      )
-      const slabSliceCount = cellsThisSlab + 1
+      const zSliceStart = slabIdx * effectiveSlabSlices
+      const slabSliceCount = Math.min(effectiveSlabSlices, bnz - zSliceStart)
 
-      if (slabIdx > 0 && prevSlabLastSliceOffset >= 0) {
-        slabVol.copyWithin(
-          0,
-          prevSlabLastSliceOffset,
-          prevSlabLastSliceOffset + bSlice,
-        )
-      }
-
-      const firstNewLocalZ = slabIdx === 0 ? 0 : 1
-      slabVol.fill(0, firstNewLocalZ * bSlice, slabSliceCount * bSlice)
+      slabVol.fill(0, 0, slabSliceCount * bSlice)
 
       let workCount = 0
-      for (let zl = firstNewLocalZ; zl < slabSliceCount; zl++) {
-        const zGlobal = zCellStart + zl
+      for (let zl = 0; zl < slabSliceCount; zl++) {
+        const zGlobal = zSliceStart + zl
         const mz = map23[minGz + zGlobal]! * r2_2
         const zOff = zl * bSlice
         for (let y = 0; y < bny; y++) {
@@ -534,8 +527,8 @@ ctx.onmessage = async (ev: MessageEvent<TripoDecoderRequest>) => {
       if (workCount > 0) {
         const slabWork = new Int32Array(workCount)
         let wi = 0
-        for (let zl = firstNewLocalZ; zl < slabSliceCount; zl++) {
-          const zGlobal = zCellStart + zl
+        for (let zl = 0; zl < slabSliceCount; zl++) {
+          const zGlobal = zSliceStart + zl
           const mz = map23[minGz + zGlobal]! * r2_2
           const zOff = zl * bSlice
           for (let y = 0; y < bny; y++) {
@@ -556,7 +549,7 @@ ctx.onmessage = async (ev: MessageEvent<TripoDecoderRequest>) => {
             const rem = idx - zl * bSlice
             const yi = Math.floor(rem / bnx)
             const xi = rem - yi * bnx
-            const zGlobal = zCellStart + zl
+            const zGlobal = zSliceStart + zl
             points[i * 3] = minX + xi * stepFine
             points[i * 3 + 1] = minY + yi * stepFine
             points[i * 3 + 2] = minZ + zGlobal * stepFine
@@ -584,36 +577,48 @@ ctx.onmessage = async (ev: MessageEvent<TripoDecoderRequest>) => {
         })
       }
 
-      mcStream.appendSlab(slabVol, slabSliceCount, zCellStart)
-      prevSlabLastSliceOffset = (slabSliceCount - 1) * bSlice
+      for (let zl = 0; zl < slabSliceCount; zl++) {
+        volSmoother.pushSlice(slabVol.subarray(zl * bSlice, (zl + 1) * bSlice))
+      }
       await settleMemory(constrained, profile.isIOS ? 16 : 0)
     }
 
+    volSmoother.flush()
     slabVol = null
     shell2 = null
     deepInside2 = null
 
-    const mesh = mcStream.finish()
+    let mesh = mcStream.finish()
     if (mesh.positions.length < 9 || mesh.indices.length < 3) {
       throw new Error(
         'Could not extract a surface — try a clearer subject photo with a simple background.',
       )
     }
 
+    mesh = keepMainComponents(mesh.positions, mesh.indices, 0.01)
+
     postStage(
       'tripo:decoder:smooth',
-      `Taubin smooth (${(mesh.positions.length / 3).toLocaleString()} verts)`,
+      `Taubin + bilateral smooth (${(mesh.positions.length / 3).toLocaleString()} verts)`,
       ep,
     )
     postProgress({
       stage: 'mesh',
-      progress: 86,
+      progress: 85,
       label: 'Stage 5/5: Smoothing surface mesh…',
     })
     await taubinSmoothAsync(
       mesh.positions,
       mesh.indices,
-      2,
+      6,
+      constrained ? () => yieldToBrowser(8) : undefined,
+    )
+    await bilateralNormalSmoothAsync(
+      mesh.positions,
+      mesh.indices,
+      4,
+      4,
+      0.35,
       constrained ? () => yieldToBrowser(8) : undefined,
     )
 

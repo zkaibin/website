@@ -457,3 +457,423 @@ export async function taubinSmoothAsync(
     if (onYield) await onYield()
   }
 }
+
+/**
+ * Separable 2-pass [0.25, 0.5, 0.25] (= 5-tap binomial [1,4,6,4,1]/16) XY filter
+ * on a single 2D slice (nx × ny), writing the result into `dst`.
+ */
+function smoothSliceXY(
+  src: Float32Array,
+  dst: Float32Array,
+  tmp: Float32Array,
+  nx: number,
+  ny: number,
+): void {
+  // Pass 1+2 along X: 5-tap [1,4,6,4,1]/16 with clamped edges
+  for (let y = 0; y < ny; y++) {
+    const row = y * nx
+    for (let x = 0; x < nx; x++) {
+      const xm2 = x >= 2 ? x - 2 : 0
+      const xm1 = x >= 1 ? x - 1 : 0
+      const xp1 = x + 1 < nx ? x + 1 : nx - 1
+      const xp2 = x + 2 < nx ? x + 2 : nx - 1
+      tmp[row + x] =
+        (src[row + xm2]! +
+          4 * src[row + xm1]! +
+          6 * src[row + x]! +
+          4 * src[row + xp1]! +
+          src[row + xp2]!) *
+        0.0625
+    }
+  }
+  // Pass 1+2 along Y: 5-tap [1,4,6,4,1]/16 with clamped edges
+  for (let y = 0; y < ny; y++) {
+    const ym2 = (y >= 2 ? y - 2 : 0) * nx
+    const ym1 = (y >= 1 ? y - 1 : 0) * nx
+    const y0 = y * nx
+    const yp1 = (y + 1 < ny ? y + 1 : ny - 1) * nx
+    const yp2 = (y + 2 < ny ? y + 2 : ny - 1) * nx
+    for (let x = 0; x < nx; x++) {
+      dst[y0 + x] =
+        (tmp[ym2 + x]! +
+          4 * tmp[ym1 + x]! +
+          6 * tmp[y0 + x]! +
+          4 * tmp[yp1 + x]! +
+          tmp[yp2 + x]!) *
+        0.0625
+    }
+  }
+}
+
+/**
+ * Low-RAM streaming 3D separable binomial smoother ([1,4,6,4,1]/16 along X, Y, Z,
+ * matching 2 passes of [0.25, 0.5, 0.25] / Gaussian σ ≈ 0.71) that feeds smoothed
+ * consecutive Z-slice pairs directly into a MarchingCubesStream using a fixed
+ * 5-slice ring buffer (~1.5 MB at 256²).
+ */
+export class StreamingVolumeSmoother {
+  private readonly nx: number
+  private readonly ny: number
+  private readonly sliceLen: number
+  private readonly mc: MarchingCubesStream
+  private readonly ring: Float32Array[]
+  private readonly xyTmp: Float32Array
+  private readonly pairBuf: Float32Array
+  private received = 0
+  private emitted = 0
+
+  constructor(nx: number, ny: number, mc: MarchingCubesStream) {
+    this.nx = nx
+    this.ny = ny
+    this.sliceLen = nx * ny
+    this.mc = mc
+    this.ring = Array.from({ length: 5 }, () => new Float32Array(this.sliceLen))
+    this.xyTmp = new Float32Array(this.sliceLen)
+    this.pairBuf = new Float32Array(this.sliceLen * 2)
+  }
+
+  private emitSmoothedZ(zOut: number, totalSlices: number): void {
+    const n = this.sliceLen
+    const clampZ = (z: number) => Math.max(0, Math.min(totalSlices - 1, z))
+    const s0 = this.ring[clampZ(zOut - 2) % 5]!
+    const s1 = this.ring[clampZ(zOut - 1) % 5]!
+    const s2 = this.ring[clampZ(zOut) % 5]!
+    const s3 = this.ring[clampZ(zOut + 1) % 5]!
+    const s4 = this.ring[clampZ(zOut + 2) % 5]!
+
+    const targetOff = this.emitted === 0 ? 0 : n
+    if (this.emitted >= 2) {
+      this.pairBuf.copyWithin(0, n, n * 2)
+    }
+    for (let i = 0; i < n; i++) {
+      this.pairBuf[targetOff + i] =
+        (s0[i]! + 4 * s1[i]! + 6 * s2[i]! + 4 * s3[i]! + s4[i]!) * 0.0625
+    }
+    this.emitted++
+    if (this.emitted >= 2) {
+      this.mc.appendSlab(this.pairBuf, 2, this.emitted - 2)
+    }
+  }
+
+  /** Push the next raw Z-slice (length >= nx * ny) in global Z order. */
+  pushSlice(rawSlice: Float32Array): void {
+    const z = this.received
+    const slot = this.ring[z % 5]!
+    smoothSliceXY(rawSlice, slot, this.xyTmp, this.nx, this.ny)
+    this.received++
+    // Once z >= 2, slice (z - 2) has all 5 neighbors [z-4..z] available (clamped at 0).
+    if (z >= 2) {
+      this.emitSmoothedZ(z - 2, this.received + 10)
+    }
+  }
+
+  /** Flush the final 2 boundary Z-slices after all input slices have been pushed. */
+  flush(): void {
+    const total = this.received
+    if (total === 0) return
+    while (this.emitted < total) {
+      this.emitSmoothedZ(this.emitted, total)
+    }
+  }
+}
+
+/**
+ * Remove tiny disconnected floating mesh fragments (< max(16, largest * minRatio)
+ * vertices) via iterative union-find and compact vertex/index buffers.
+ */
+export function keepMainComponents(
+  positions: Float32Array,
+  indices: Uint32Array,
+  minRatio = 0.01,
+): MarchingCubesMesh {
+  const vertCount = positions.length / 3
+  if (vertCount < 3 || indices.length < 3) return { positions, indices }
+
+  const parent = new Int32Array(vertCount)
+  for (let i = 0; i < vertCount; i++) parent[i] = i
+
+  const find = (x: number): number => {
+    let r = x
+    while (parent[r]! !== r) r = parent[r]!
+    let cur = x
+    while (parent[cur]! !== r) {
+      const next = parent[cur]!
+      parent[cur] = r
+      cur = next
+    }
+    return r
+  }
+
+  for (let i = 0; i + 2 < indices.length; i += 3) {
+    const ra = find(indices[i]!)
+    const rb = find(indices[i + 1]!)
+    const rc = find(indices[i + 2]!)
+    if (ra !== rb) parent[rb] = ra
+    if (ra !== rc) parent[rc] = ra
+  }
+
+  const counts = new Int32Array(vertCount)
+  let maxComp = 0
+  for (let i = 0; i < vertCount; i++) {
+    const r = find(i)
+    const c = (counts[r] = counts[r]! + 1)
+    if (c > maxComp) maxComp = c
+  }
+
+  const threshold = Math.max(16, Math.floor(maxComp * minRatio))
+  // Fast path: everything kept (single component or all components above threshold).
+  let allKept = true
+  for (let i = 0; i < vertCount; i++) {
+    if (counts[parent[i]!]! < threshold) {
+      allKept = false
+      break
+    }
+  }
+  if (allKept) return { positions, indices }
+
+  const remap = new Int32Array(vertCount)
+  remap.fill(-1)
+  let newVertCount = 0
+  let keptIndexCount = 0
+  for (let i = 0; i + 2 < indices.length; i += 3) {
+    const a = indices[i]!
+    if (counts[parent[a]!]! < threshold) continue
+    const b = indices[i + 1]!
+    const c = indices[i + 2]!
+    if (remap[a] === -1) remap[a] = newVertCount++
+    if (remap[b] === -1) remap[b] = newVertCount++
+    if (remap[c] === -1) remap[c] = newVertCount++
+    keptIndexCount += 3
+  }
+  if (newVertCount < 3 || keptIndexCount < 3) return { positions, indices }
+
+  const outPos = new Float32Array(newVertCount * 3)
+  for (let i = 0; i < vertCount; i++) {
+    const nv = remap[i]!
+    if (nv < 0) continue
+    outPos[nv * 3] = positions[i * 3]!
+    outPos[nv * 3 + 1] = positions[i * 3 + 1]!
+    outPos[nv * 3 + 2] = positions[i * 3 + 2]!
+  }
+  const outIdx = new Uint32Array(keptIndexCount)
+  let w = 0
+  for (let i = 0; i + 2 < indices.length; i += 3) {
+    const a = indices[i]!
+    if (counts[parent[a]!]! < threshold) continue
+    outIdx[w++] = remap[a]!
+    outIdx[w++] = remap[indices[i + 1]!]!
+    outIdx[w++] = remap[indices[i + 2]!]!
+  }
+  return { positions: outPos, indices: outIdx }
+}
+
+/**
+ * Feature-preserving bilateral face-normal denoising (Zheng et al.) + vertex
+ * position update (Sun et al.). Flattens marching-cubes & triplane surface noise
+ * on smooth regions (cheeks, limbs, torso) while keeping sharp creases and spikes.
+ */
+export async function bilateralNormalSmoothAsync(
+  positions: Float32Array,
+  indices: Uint32Array,
+  normalIters = 4,
+  posIters = 4,
+  sigmaS = 0.35,
+  onYield?: () => Promise<void>,
+): Promise<void> {
+  const vertCount = positions.length / 3
+  const faceCount = Math.floor(indices.length / 3)
+  if (vertCount < 3 || faceCount < 2 || (normalIters <= 0 && posIters <= 0)) {
+    return
+  }
+
+  // Build face-to-face adjacency across shared undirected edges using an open-addressed hash table.
+  // Each triangle has 3 edges; in a closed manifold mesh each edge appears twice.
+  const edgeCount = faceCount * 3
+  let tableSize = 1
+  while (tableSize < edgeCount * 2) tableSize <<= 1
+  const mask = tableSize - 1
+  const edgeKeys = new Float64Array(tableSize)
+  edgeKeys.fill(-1)
+  const edgeFace = new Int32Array(tableSize)
+
+  // Flat adjacency list: up to 3 neighbors per face (faceCount * 3).
+  const adjFaces = new Int32Array(faceCount * 3)
+  adjFaces.fill(-1)
+  const adjCount = new Uint8Array(faceCount)
+
+  const insertEdge = (u: number, v: number, f: number) => {
+    const lo = u < v ? u : v
+    const hi = u < v ? v : u
+    // Unique exact integer key (up to 2^53): vertCount is ~50k-200k << 2^26.
+    const key = lo * 4194304 + hi
+    let h = ((lo * 73856093) ^ (hi * 19349663)) & mask
+    while (true) {
+      const k = edgeKeys[h]!
+      if (k === -1) {
+        edgeKeys[h] = key
+        edgeFace[h] = f
+        return
+      }
+      if (k === key) {
+        const other = edgeFace[h]!
+        if (other >= 0 && other !== f) {
+          const cf = adjCount[f]!
+          if (cf < 3) {
+            adjFaces[f * 3 + cf] = other
+            adjCount[f] = cf + 1
+          }
+          const co = adjCount[other]!
+          if (co < 3) {
+            adjFaces[other * 3 + co] = f
+            adjCount[other] = co + 1
+          }
+          edgeFace[h] = -2 // mark paired
+        }
+        return
+      }
+      h = (h + 1) & mask
+    }
+  }
+
+  for (let f = 0; f < faceCount; f++) {
+    const a = indices[f * 3]!
+    const b = indices[f * 3 + 1]!
+    const c = indices[f * 3 + 2]!
+    insertEdge(a, b, f)
+    insertEdge(b, c, f)
+    insertEdge(c, a, f)
+  }
+
+  // Compute initial face normals and areas.
+  let fnCur = new Float32Array(faceCount * 3)
+  let fnNext = new Float32Array(faceCount * 3)
+  const areas = new Float32Array(faceCount)
+  for (let f = 0; f < faceCount; f++) {
+    const a = indices[f * 3]! * 3
+    const b = indices[f * 3 + 1]! * 3
+    const c = indices[f * 3 + 2]! * 3
+    const abx = positions[b]! - positions[a]!
+    const aby = positions[b + 1]! - positions[a + 1]!
+    const abz = positions[b + 2]! - positions[a + 2]!
+    const acx = positions[c]! - positions[a]!
+    const acy = positions[c + 1]! - positions[a + 1]!
+    const acz = positions[c + 2]! - positions[a + 2]!
+    const nx = aby * acz - abz * acy
+    const ny = abz * acx - abx * acz
+    const nz = abx * acy - aby * acx
+    const len = Math.hypot(nx, ny, nz)
+    areas[f] = 0.5 * len
+    if (len > 1e-10) {
+      fnCur[f * 3] = nx / len
+      fnCur[f * 3 + 1] = ny / len
+      fnCur[f * 3 + 2] = nz / len
+    }
+  }
+
+  if (onYield) await onYield()
+
+  // Bilateral filter on face normals.
+  const inv2s2 = 1 / (2 * sigmaS * sigmaS)
+  for (let it = 0; it < normalIters; it++) {
+    for (let f = 0; f < faceCount; f++) {
+      const fo = f * 3
+      const fx = fnCur[fo]!
+      const fy = fnCur[fo + 1]!
+      const fz = fnCur[fo + 2]!
+      const af = areas[f]!
+      let ax = fx * af
+      let ay = fy * af
+      let az = fz * af
+      const cnt = adjCount[f]!
+      for (let k = 0; k < cnt; k++) {
+        const nb = adjFaces[fo + k]!
+        if (nb < 0) continue
+        const no = nb * 3
+        const nx = fnCur[no]!
+        const ny = fnCur[no + 1]!
+        const nz = fnCur[no + 2]!
+        const dot = Math.max(-1, Math.min(1, fx * nx + fy * ny + fz * nz))
+        const w = areas[nb]! * Math.exp(-2 * (1 - dot) * inv2s2)
+        ax += nx * w
+        ay += ny * w
+        az += nz * w
+      }
+      const len = Math.hypot(ax, ay, az)
+      if (len > 1e-10) {
+        fnNext[fo] = ax / len
+        fnNext[fo + 1] = ay / len
+        fnNext[fo + 2] = az / len
+      } else {
+        fnNext[fo] = fx
+        fnNext[fo + 1] = fy
+        fnNext[fo + 2] = fz
+      }
+    }
+    const swap = fnCur
+    fnCur = fnNext
+    fnNext = swap
+    if (onYield) await onYield()
+  }
+
+  // Update vertex positions to align faces with filtered target normals.
+  const deg = new Uint32Array(vertCount)
+  for (let i = 0; i < indices.length; i++) {
+    deg[indices[i]!] = deg[indices[i]!]! + 1
+  }
+  const delta = new Float32Array(vertCount * 3)
+
+  for (let it = 0; it < posIters; it++) {
+    delta.fill(0)
+    for (let f = 0; f < faceCount; f++) {
+      const ia = indices[f * 3]!
+      const ib = indices[f * 3 + 1]!
+      const ic = indices[f * 3 + 2]!
+      const a = ia * 3
+      const b = ib * 3
+      const c = ic * 3
+      const cx = (positions[a]! + positions[b]! + positions[c]!) / 3
+      const cy = (positions[a + 1]! + positions[b + 1]! + positions[c + 1]!) / 3
+      const cz = (positions[a + 2]! + positions[b + 2]! + positions[c + 2]!) / 3
+      const nx = fnCur[f * 3]!
+      const ny = fnCur[f * 3 + 1]!
+      const nz = fnCur[f * 3 + 2]!
+
+      const da = (cx - positions[a]!) * nx + (cy - positions[a + 1]!) * ny + (cz - positions[a + 2]!) * nz
+      delta[a]! += da * nx
+      delta[a + 1]! += da * ny
+      delta[a + 2]! += da * nz
+
+      const db = (cx - positions[b]!) * nx + (cy - positions[b + 1]!) * ny + (cz - positions[b + 2]!) * nz
+      delta[b]! += db * nx
+      delta[b + 1]! += db * ny
+      delta[b + 2]! += db * nz
+
+      const dc = (cx - positions[c]!) * nx + (cy - positions[c + 1]!) * ny + (cz - positions[c + 2]!) * nz
+      delta[c]! += dc * nx
+      delta[c + 1]! += dc * ny
+      delta[c + 2]! += dc * nz
+    }
+
+    for (let v = 0; v < vertCount; v++) {
+      const d = deg[v]!
+      if (d === 0) continue
+      const inv = 1 / d
+      const o = v * 3
+      positions[o]! += delta[o]! * inv
+      positions[o + 1]! += delta[o + 1]! * inv
+      positions[o + 2]! += delta[o + 2]! * inv
+    }
+    if (onYield) await onYield()
+  }
+}
+
+export function bilateralNormalSmooth(
+  positions: Float32Array,
+  indices: Uint32Array,
+  normalIters = 4,
+  posIters = 4,
+  sigmaS = 0.35,
+): void {
+  // Synchronous wrapper (promise resolves immediately with no onYield callback).
+  void bilateralNormalSmoothAsync(positions, indices, normalIters, posIters, sigmaS)
+}

@@ -1,24 +1,29 @@
 /**
  * TripoSR subject framing: clean matte → square → 0.85 frame → mid-grey composite → 512².
- * Also exports foreground-dilated raw RGB + alpha at 512² for fringe-free front-view
- * vertex color projection. Explicitly releases all intermediate canvases before returning.
+ * Also exports edge-decontaminated foreground-bled raw RGB + alpha at up to 1024² (compact
+ * Uint8Array, ~4 MB) for crisp high-resolution UV texture baking. Explicitly releases all
+ * intermediate canvases before returning.
  */
 
 import { releaseCanvas } from './memory'
 
 const INPUT_SIZE = 512
+const MAX_PROJ_SIZE = 1024
 const SUBJECT_FRACTION = 0.85
 const GREY = 0.5
 
 export interface TripoPreparedImage {
   /** NCHW float32 RGB in 0..1, shape [1,3,512,512] */
   tensor: Float32Array
-  /** Foreground-bled sRGB [512*512*3] in 0..1 for front-view color projection */
-  projRgb: Float32Array
-  /** Soft foreground alpha [512*512] in 0..1 aligned with projRgb */
-  projAlpha: Float32Array
+  /** Edge-decontaminated foreground-bled sRGB [projSize*projSize*3] in 0..255 */
+  projRgb: Uint8Array
+  /** Soft foreground alpha [projSize*projSize] in 0..255 aligned with projRgb */
+  projAlpha: Uint8Array
+  /** Encoder tensor side (512) */
   width: number
   height: number
+  /** Projection photo side (512..1024) */
+  projSize: number
 }
 
 /**
@@ -151,31 +156,93 @@ function alphaBounds(
 }
 
 /**
- * Dilate opaque foreground RGB outward into transparent background pixels using
- * two ping-pong buffers (avoids repeated full-frame slice allocations).
+ * Erode high-confidence opaque core inward by `erodePx` (while preserving thin
+ * structures that vanish under erosion) so anti-aliased background/paper fringe
+ * pixels are never seeded, then dilate pure interior foreground RGB outward.
  */
 function bleedForegroundRgb(
-  rgb: Float32Array,
-  alpha: Float32Array,
+  rgb: Uint8Array,
+  alpha: Uint8Array,
   size: number,
-  iters = 6,
+  erodePx = 2,
+  iters = 16,
 ): void {
   const n = size * size
+  const core = new Uint8Array(n)
+  let coreCount = 0
+  for (let i = 0; i < n; i++) {
+    if (alpha[i]! >= 235) {
+      core[i] = 1
+      coreCount++
+    }
+  }
+  if (coreCount < Math.max(64, Math.floor(n * 0.005))) {
+    for (let i = 0; i < n; i++) {
+      core[i] = alpha[i]! >= 190 ? 1 : 0
+    }
+  }
+
+  let eroded = core.slice()
+  let scratch = new Uint8Array(n)
+  for (let step = 0; step < erodePx; step++) {
+    scratch.fill(0)
+    for (let y = 1; y < size - 1; y++) {
+      const row = y * size
+      for (let x = 1; x < size - 1; x++) {
+        const idx = row + x
+        if (
+          eroded[idx] &&
+          eroded[idx - 1] &&
+          eroded[idx + 1] &&
+          eroded[idx - size] &&
+          eroded[idx + size]
+        ) {
+          scratch[idx] = 1
+        }
+      }
+    }
+    const tmp = eroded
+    eroded = scratch
+    scratch = tmp
+  }
+
+  // Dilate eroded back outward to detect thin structures (e.g. staffs, whiskers)
+  // that have alpha >= 0.92 but no eroded core within erodePx+1 pixels.
+  let nearEroded = eroded.slice()
+  for (let step = 0; step <= erodePx; step++) {
+    scratch.set(nearEroded)
+    for (let y = 0; y < size; y++) {
+      const row = y * size
+      for (let x = 0; x < size; x++) {
+        const idx = row + x
+        if (!nearEroded[idx]) continue
+        if (x > 0) scratch[idx - 1] = 1
+        if (x + 1 < size) scratch[idx + 1] = 1
+        if (y > 0) scratch[idx - size] = 1
+        if (y + 1 < size) scratch[idx + size] = 1
+      }
+    }
+    const tmp = nearEroded
+    nearEroded = scratch
+    scratch = tmp
+  }
+
   let curValid = new Uint8Array(n)
   for (let i = 0; i < n; i++) {
-    if (alpha[i]! >= 0.75) curValid[i] = 1
+    if (eroded[i] || (core[i] && !nearEroded[i])) curValid[i] = 1
   }
-  let nextValid = new Uint8Array(n)
-  let curRgb: Float32Array = rgb
-  let nextRgb: Float32Array = new Float32Array(rgb.length)
+  let nextValid = scratch
+  let curRgb: Uint8Array = rgb
+  let nextRgb: Uint8Array = new Uint8Array(rgb.length)
 
   for (let it = 0; it < iters; it++) {
     nextRgb.set(curRgb)
     nextValid.set(curValid)
     let changed = false
     for (let y = 0; y < size; y++) {
+      const row = y * size
       for (let x = 0; x < size; x++) {
-        const idx = y * size + x
+        const idx = row + x
         if (curValid[idx]) continue
         let r = 0
         let g = 0
@@ -211,9 +278,9 @@ function bleedForegroundRgb(
         }
         if (cnt > 0) {
           const o = idx * 3
-          nextRgb[o] = r / cnt
-          nextRgb[o + 1] = g / cnt
-          nextRgb[o + 2] = b / cnt
+          nextRgb[o] = Math.round(r / cnt)
+          nextRgb[o + 1] = Math.round(g / cnt)
+          nextRgb[o + 2] = Math.round(b / cnt)
           nextValid[idx] = 1
           changed = true
         }
@@ -366,27 +433,29 @@ export function prepareTripoInput(
     }
     releaseCanvas(resizeCanvas)
 
-    projCanvas.width = INPUT_SIZE
-    projCanvas.height = INPUT_SIZE
+    const projSize = Math.min(MAX_PROJ_SIZE, Math.max(INPUT_SIZE, framed))
+    projCanvas.width = projSize
+    projCanvas.height = projSize
     const projCtx = projCanvas.getContext('2d', { willReadFrequently: true })
     if (!projCtx) throw new Error('2D canvas unavailable for projection resize.')
     projCtx.imageSmoothingEnabled = true
     projCtx.imageSmoothingQuality = 'high'
-    projCtx.clearRect(0, 0, INPUT_SIZE, INPUT_SIZE)
-    projCtx.drawImage(rawCut, 0, 0, INPUT_SIZE, INPUT_SIZE)
+    projCtx.clearRect(0, 0, projSize, projSize)
+    projCtx.drawImage(rawCut, 0, 0, projSize, projSize)
     releaseCanvas(rawCut)
 
-    const projImg = projCtx.getImageData(0, 0, INPUT_SIZE, INPUT_SIZE)
-    const projRgb = new Float32Array(plane * 3)
-    const projAlpha = new Float32Array(plane)
-    for (let i = 0; i < plane; i++) {
+    const projImg = projCtx.getImageData(0, 0, projSize, projSize)
+    const projPlane = projSize * projSize
+    const projRgb = new Uint8Array(projPlane * 3)
+    const projAlpha = new Uint8Array(projPlane)
+    for (let i = 0; i < projPlane; i++) {
       const p = i * 4
-      projRgb[i * 3] = projImg.data[p]! / 255
-      projRgb[i * 3 + 1] = projImg.data[p + 1]! / 255
-      projRgb[i * 3 + 2] = projImg.data[p + 2]! / 255
-      projAlpha[i] = projImg.data[p + 3]! / 255
+      projRgb[i * 3] = projImg.data[p]!
+      projRgb[i * 3 + 1] = projImg.data[p + 1]!
+      projRgb[i * 3 + 2] = projImg.data[p + 2]!
+      projAlpha[i] = projImg.data[p + 3]!
     }
-    bleedForegroundRgb(projRgb, projAlpha, INPUT_SIZE, 6)
+    bleedForegroundRgb(projRgb, projAlpha, projSize, 2, 16)
 
     return {
       tensor,
@@ -394,6 +463,7 @@ export function prepareTripoInput(
       projAlpha,
       width: INPUT_SIZE,
       height: INPUT_SIZE,
+      projSize,
     }
   } finally {
     releaseCanvas(cut)
