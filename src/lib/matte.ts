@@ -1,24 +1,17 @@
 /**
- * Soft subject matte via onnxruntime-web.
- * G0 default: U²-Net-p (~4.4 MB).
- * H1 person path: BiRefNet Lite 512 fp16 (~94 MB), sequential after depth dispose.
+ * Foreground subject cutout via onnxruntime-web for TripoSR on-device 3D.
+ * Primary: BiRefNet Lite 512 fp16 (~94 MB) for clean hair/detail silhouettes.
+ * Fallback: U²-Net-p (~4.4 MB) if BiRefNet fails on low-memory devices.
+ * Always disposed immediately before TripoSR encoder loads.
  */
 
 import type { DeviceProfile } from './device'
-
-function yieldToBrowser(ms = 0): Promise<void> {
-  return new Promise((resolve) => {
-    if (ms > 0) {
-      window.setTimeout(resolve, ms)
-      return
-    }
-    if (typeof requestAnimationFrame === 'function') {
-      requestAnimationFrame(() => resolve())
-    } else {
-      window.setTimeout(resolve, 0)
-    }
-  })
-}
+import {
+  fetchBinarySingleBuffer,
+  releaseCanvas,
+  settleMemory,
+  yieldToBrowser,
+} from './memory'
 
 export type MatteKind = 'u2netp' | 'birefnet-lite'
 
@@ -95,6 +88,7 @@ async function getOrt(): Promise<OrtModule> {
       const ort = await import('onnxruntime-web/webgpu')
       try {
         ort.env.wasm.numThreads = 1
+        ort.env.wasm.proxy = false
       } catch {
         /* ignore */
       }
@@ -123,7 +117,7 @@ async function fetchModelBytes(
   kind: MatteKind,
   signal: AbortSignal | undefined,
   onProgress?: (p: MatteProgress) => void,
-): Promise<ArrayBuffer> {
+): Promise<Uint8Array> {
   const m = MODELS[kind]
   onProgress?.({
     stage: 'download',
@@ -131,62 +125,33 @@ async function fetchModelBytes(
     label: `Downloading ${m.label} (~${m.approxMb} MB, first visit)…`,
   })
 
-  const res = await fetch(modelUrl(kind), { signal })
-  if (!res.ok) {
-    throw new Error(`Failed to download matte model (${res.status}).`)
-  }
-
-  const total = Number(res.headers.get('content-length') || 0)
-  if (!res.body || !total) {
-    const buf = await res.arrayBuffer()
+  return fetchBinarySingleBuffer(modelUrl(kind), signal, (received, total) => {
+    const frac = total > 0 ? received / total : 0
+    const pct = Math.min(88, Math.round(frac * 88))
     onProgress?.({
       stage: 'download',
-      progress: 90,
-      label: `Downloaded ${m.label}`,
+      progress: Math.max(3, pct),
+      label: `Downloading ${m.label}… ${Math.round(frac * 100)}%`,
     })
-    return buf
-  }
-
-  const reader = res.body.getReader()
-  const chunks: Uint8Array[] = []
-  let received = 0
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) break
-    if (value) {
-      chunks.push(value)
-      received += value.length
-      const pct = Math.min(88, Math.round((received / total) * 88))
-      onProgress?.({
-        stage: 'download',
-        progress: Math.max(3, pct),
-        label: `Downloading ${m.label}… ${Math.round((received / total) * 100)}%`,
-      })
-    }
-  }
-
-  const out = new Uint8Array(received)
-  let offset = 0
-  for (const c of chunks) {
-    out.set(c, offset)
-    offset += c.length
-  }
-  chunks.length = 0
-  return out.buffer
+  })
 }
 
 /**
- * BiRefNet Lite (~94 MB) after depth dispose. Prefer WebGPU desktop.
- * iOS/Safari: skip — WASM heap for BiRefNet 512 fp16 + later LaMa jetsams
- * near ~1.1 GB almost always; H1 on iPhone keeps clean-hole + U²-Net-p.
+ * BiRefNet Lite (~94 MB) runs in isolation after WebGL + depth are released
+ * and is disposed immediately before TripoSR loads, so both desktop and iOS
+ * can attempt it first (with automatic fallback to U²-Net-p on failure).
  */
-export function canUseBiRefNet(profile: DeviceProfile): boolean {
-  if (profile.isIOS || profile.forceWasmInpaint) {
-    return false
-  }
-  // Very low reported RAM (<2 GB) → skip heavier matte.
-  const nav = navigator as Navigator & { deviceMemory?: number }
-  if (typeof nav.deviceMemory === 'number' && nav.deviceMemory > 0 && nav.deviceMemory < 2) {
+export function canUseBiRefNet(_profile: DeviceProfile): boolean {
+  const nav =
+    typeof navigator !== 'undefined'
+      ? (navigator as Navigator & { deviceMemory?: number })
+      : null
+  if (
+    nav &&
+    typeof nav.deviceMemory === 'number' &&
+    nav.deviceMemory > 0 &&
+    nav.deviceMemory < 2
+  ) {
     return false
   }
   return true
@@ -204,17 +169,13 @@ async function loadSession(
     return { session: cached.session, device: cached.device }
   }
 
-  if (cached) {
-    try {
-      await cached.session.release()
-    } catch {
-      /* ignore */
-    }
-    cached = null
-  }
+  await disposeMatte()
 
-  let bytes: ArrayBuffer | null = await fetchModelBytes(kind, signal, onProgress)
-  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
+  let bytes: Uint8Array | null = await fetchModelBytes(kind, signal, onProgress)
+  if (signal?.aborted) {
+    bytes = null
+    throw new DOMException('Aborted', 'AbortError')
+  }
 
   onProgress?.({
     stage: 'load',
@@ -224,15 +185,14 @@ async function loadSession(
   await yieldToBrowser(profile.isIOS ? 32 : 0)
 
   const ort = await getOrt()
-  // Tiny U²-Net: WASM on iOS. BiRefNet: WebGPU when available (non-iOS), else WASM.
   const preferWebGpu =
     !profile.isIOS &&
-    !profile.forceWasmInpaint &&
+    !profile.forceWasmML &&
     profile.hasWebGPU &&
     !profile.webgpuSoftware
 
   const providers = preferWebGpu ? ['webgpu', 'wasm'] : ['wasm']
-  const lowPeak = profile.isIOS || profile.forceWasmInpaint
+  const lowPeak = profile.isIOS || profile.forceWasmML || profile.isMobile
   const baseOpts: Record<string, unknown> = {
     executionProviders: providers,
   }
@@ -261,11 +221,12 @@ async function loadSession(
     } else {
       throw err
     }
+  } finally {
+    bytes = null
   }
-  bytes = null
 
   cached = { key, kind, session, device }
-  await yieldToBrowser(profile.isIOS ? 48 : 0)
+  await settleMemory(profile.isIOS || profile.isMobile, profile.isIOS ? 48 : 0)
   return { session, device }
 }
 
@@ -278,52 +239,53 @@ function canvasToMatteInput(
   const scratch = document.createElement('canvas')
   scratch.width = size
   scratch.height = size
-  const ctx = scratch.getContext('2d', { willReadFrequently: true })
-  if (!ctx) throw new Error('2D canvas unavailable for matte.')
-  // Contract: squash without preserving aspect (matches rembg / BiRefNet ports).
-  ctx.drawImage(source, 0, 0, size, size)
-  const img = ctx.getImageData(0, 0, size, size)
-  const data = img.data
-  const tensor =
-    out && out.length >= 3 * size * size
-      ? out
-      : new Float32Array(3 * size * size)
-  const plane = size * size
-  for (let i = 0; i < plane; i++) {
-    const p = i * 4
-    const r = data[p] / 255
-    const g = data[p + 1] / 255
-    const b = data[p + 2] / 255
-    tensor[i] = (r - MEAN[0]) / STD[0]
-    tensor[plane + i] = (g - MEAN[1]) / STD[1]
-    tensor[plane * 2 + i] = (b - MEAN[2]) / STD[2]
+  try {
+    const ctx = scratch.getContext('2d', { willReadFrequently: true })
+    if (!ctx) throw new Error('2D canvas unavailable for matte.')
+    // Contract: squash without preserving aspect (matches rembg / BiRefNet ports).
+    ctx.drawImage(source, 0, 0, size, size)
+    const img = ctx.getImageData(0, 0, size, size)
+    const data = img.data
+    const tensor =
+      out && out.length >= 3 * size * size
+        ? out
+        : new Float32Array(3 * size * size)
+    const plane = size * size
+    for (let i = 0; i < plane; i++) {
+      const p = i * 4
+      const r = data[p]! / 255
+      const g = data[p + 1]! / 255
+      const b = data[p + 2]! / 255
+      tensor[i] = (r - MEAN[0]!) / STD[0]!
+      tensor[plane + i] = (g - MEAN[1]!) / STD[1]!
+      tensor[plane * 2 + i] = (b - MEAN[2]!) / STD[2]!
+    }
+    return tensor
+  } finally {
+    releaseCanvas(scratch)
   }
-  scratch.width = 0
-  scratch.height = 0
-  return tensor
 }
 
 function minMaxNormalize(src: Float32Array): Float32Array {
   let min = Infinity
   let max = -Infinity
   for (let i = 0; i < src.length; i++) {
-    const v = src[i]
+    const v = src[i]!
     if (v < min) min = v
     if (v > max) max = v
   }
   const range = Math.max(1e-6, max - min)
   const out = new Float32Array(src.length)
   for (let i = 0; i < src.length; i++) {
-    out[i] = (src[i] - min) / range
+    out[i] = (src[i]! - min) / range
   }
   return out
 }
 
-function sigmoidInPlace(src: Float32Array): Float32Array {
+function sigmoidNormalize(src: Float32Array): Float32Array {
   const out = new Float32Array(src.length)
   for (let i = 0; i < src.length; i++) {
-    const v = src[i]
-    // Stable sigmoid
+    const v = src[i]!
     if (v >= 0) {
       const z = Math.exp(-v)
       out[i] = 1 / (1 + z)
@@ -357,10 +319,10 @@ function upsampleAlpha(
       const x1 = Math.min(srcW - 1, x0 + 1)
       const tx = sx - x0
       const a =
-        src[y0 * srcW + x0] * (1 - tx) * (1 - ty) +
-        src[y0 * srcW + x1] * tx * (1 - ty) +
-        src[y1 * srcW + x0] * (1 - tx) * ty +
-        src[y1 * srcW + x1] * tx * ty
+        src[y0 * srcW + x0]! * (1 - tx) * (1 - ty) +
+        src[y0 * srcW + x1]! * tx * (1 - ty) +
+        src[y1 * srcW + x0]! * (1 - tx) * ty +
+        src[y1 * srcW + x1]! * tx * ty
       out[y * dstW + x] = a
     }
   }
@@ -368,8 +330,7 @@ function upsampleAlpha(
 }
 
 /**
- * Estimate a soft subject alpha matte at `outWidth`×`outHeight`
- * (typically depth-map resolution).
+ * Estimate a clean subject alpha matte at `outWidth`×`outHeight` for TripoSR framing.
  */
 export async function estimateSubjectMatte(
   source: HTMLCanvasElement,
@@ -379,7 +340,6 @@ export async function estimateSubjectMatte(
   options?: {
     signal?: AbortSignal
     onProgress?: (p: MatteProgress) => void
-    /** Default u2netp; H1 person path uses birefnet-lite */
     kind?: MatteKind
   },
 ): Promise<MatteResult> {
@@ -400,8 +360,8 @@ export async function estimateSubjectMatte(
     progress: 94,
     label:
       kind === 'birefnet-lite'
-        ? 'Estimating person matte (BiRefNet Lite)…'
-        : 'Estimating soft subject matte…',
+        ? 'Cutting out subject (BiRefNet Lite)…'
+        : 'Cutting out subject (U²-Net-p)…',
   })
   await yieldToBrowser(profile.isIOS ? 24 : 0)
 
@@ -418,7 +378,7 @@ export async function estimateSubjectMatte(
     disposeTensor(inputFeed)
   }
 
-  const outName = session.outputNames[0]
+  const outName = session.outputNames[0]!
   const tensor = result[outName]
   if (!tensor) throw new Error('Matte model returned no output.')
   const dims = (tensor as OrtTensor & { dims?: number[] }).dims
@@ -438,7 +398,7 @@ export async function estimateSubjectMatte(
     }
   }
 
-  const normalized = m.logits ? sigmoidInPlace(raw) : minMaxNormalize(raw)
+  const normalized = m.logits ? sigmoidNormalize(raw) : minMaxNormalize(raw)
   const alpha = upsampleAlpha(normalized, srcW, srcH, outWidth, outHeight)
 
   options?.onProgress?.({
@@ -467,7 +427,7 @@ export function matteModelApproxMb(kind: MatteKind = 'u2netp'): number {
   return MODELS[kind].approxMb
 }
 
-/** Release cached matte session (call before loading LaMa). */
+/** Release cached matte session before loading the TripoSR encoder. */
 export async function disposeMatte(): Promise<void> {
   if (!cached) return
   try {

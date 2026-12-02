@@ -1,8 +1,9 @@
 /**
  * Same TripoSR ONNX model as the desktop browser path, run on a LAN host
- * (Mac Mini local API from `server/`). Used when Safari cannot hold the
- * ~485 MB encoder in-tab.
+ * (Mac Mini local API from `server/`).
  */
+
+import { releaseCanvas } from './memory'
 
 export type LocalGlbProgress = {
   stage: 'probe' | 'upload' | 'generate' | 'download' | 'done'
@@ -53,7 +54,7 @@ export async function probeLocalApi(
 }
 
 /**
- * POST the photo to the local Mac Mini API; returns a GLB blob (same ONNX model).
+ * POST the photo to the local LAN API; returns a GLB blob (same ONNX model).
  */
 export async function generateLocalGlb(
   source: HTMLCanvasElement,
@@ -70,7 +71,7 @@ export async function generateLocalGlb(
 
   const signal = options?.signal
   const onProgress = options?.onProgress
-  const resolution = Math.max(48, Math.min(160, options?.resolution ?? 96))
+  const resolution = Math.max(48, Math.min(256, options?.resolution ?? 256))
 
   onProgress?.({
     stage: 'probe',
@@ -164,13 +165,15 @@ function canvasToJpeg(
   c.width = w
   c.height = h
   const ctx = c.getContext('2d')
-  if (!ctx) throw new Error('2D canvas unavailable.')
+  if (!ctx) {
+    releaseCanvas(c)
+    throw new Error('2D canvas unavailable.')
+  }
   ctx.drawImage(source, 0, 0, w, h)
   return new Promise((resolve, reject) => {
     c.toBlob(
       (b) => {
-        c.width = 0
-        c.height = 0
+        releaseCanvas(c)
         if (!b) reject(new Error('Could not encode JPEG.'))
         else resolve(b)
       },

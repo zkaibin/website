@@ -1,3 +1,5 @@
+import { releaseCanvas } from './memory'
+
 export interface IngestedImage {
   bitmap: ImageBitmap
   width: number
@@ -31,7 +33,7 @@ export function computeFitSize(
 }
 
 async function decodeOrientedBitmap(file: File): Promise<ImageBitmap> {
-  // createImageBitmap respects EXIF orientation in modern Chromium/Firefox
+  // createImageBitmap respects EXIF orientation in modern browsers
   return createImageBitmap(file, {
     imageOrientation: 'from-image',
   })
@@ -62,13 +64,19 @@ export async function ingestFile(
     const canvas = document.createElement('canvas')
     canvas.width = fit.width
     canvas.height = fit.height
-    const ctx = canvas.getContext('2d')
-    if (!ctx) throw new Error('Could not allocate a canvas for image resize.')
-    ctx.drawImage(raw, 0, 0, fit.width, fit.height)
-    raw.close()
-    bitmap = await createImageBitmap(canvas)
-    width = fit.width
-    height = fit.height
+    try {
+      const ctx = canvas.getContext('2d')
+      if (!ctx) throw new Error('Could not allocate a canvas for image resize.')
+      ctx.imageSmoothingEnabled = true
+      ctx.imageSmoothingQuality = 'high'
+      ctx.drawImage(raw, 0, 0, fit.width, fit.height)
+      raw.close()
+      bitmap = await createImageBitmap(canvas)
+      width = fit.width
+      height = fit.height
+    } finally {
+      releaseCanvas(canvas)
+    }
   }
 
   const objectUrl = URL.createObjectURL(file)
@@ -87,7 +95,7 @@ export function disposeIngested(image: IngestedImage | null): void {
   URL.revokeObjectURL(image.objectUrl)
 }
 
-/** Draw ImageBitmap into a canvas (for transformers.js / texture upload). */
+/** Draw ImageBitmap into a canvas (for texture upload / on-device 3D input). */
 export function bitmapToCanvas(bitmap: ImageBitmap): HTMLCanvasElement {
   const canvas = document.createElement('canvas')
   canvas.width = bitmap.width

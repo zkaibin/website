@@ -6,6 +6,14 @@ import {
 } from '@huggingface/transformers'
 import type { DeviceProfile, QualityTier } from './device'
 import { bitmapToCanvas } from './ingest'
+import {
+  blendAlignedTileIntoBuffer,
+  finalizeTiledDepth,
+  fitAffineScaleShift,
+  planDepthTiles,
+  snapToPatchMultiple,
+} from './depthTiling'
+import { releaseCanvas, settleMemory, yieldToBrowser } from './memory'
 
 env.allowLocalModels = false
 env.useBrowserCache = true
@@ -19,6 +27,10 @@ export interface DepthResult {
   tier: QualityTier
   device: string
   dtype: string
+  /** True when serialized coarse + overlapping fine tiles were used */
+  tiled: boolean
+  /** Number of sequential inference passes executed */
+  chunkCount: number
 }
 
 export interface DepthProgress {
@@ -57,8 +69,10 @@ let cached:
   | null = null
 
 function pickDevice(profile: DeviceProfile): 'webgpu' | 'wasm' {
-  // Software WebGPU (SwiftShader) often lacks shader-f16 — force WASM there.
-  if (!profile.hasWebGPU || profile.webgpuSoftware) return 'wasm'
+  // Software WebGPU (SwiftShader) lacks shader-f16; Safari/iOS WebGPU ORT spikes RAM.
+  if (profile.forceWasmML || !profile.hasWebGPU || profile.webgpuSoftware) {
+    return 'wasm'
+  }
   return 'webgpu'
 }
 
@@ -92,20 +106,20 @@ function makeProgressBridge(
     ) {
       onProgress({
         stage: 'download',
-        progress: Math.min(95, Math.max(5, data.progress)),
+        progress: Math.min(42, Math.max(4, Math.round(data.progress * 0.42))),
         label: `Downloading model… ${Math.round(data.progress)}%`,
       })
     } else if (data.status === 'done') {
       onProgress({
         stage: 'load',
-        progress: 96,
-        label: 'Loading model into memory…',
+        progress: 45,
+        label: 'Loading depth model into memory…',
       })
     } else if (data.status === 'ready') {
       onProgress({
         stage: 'load',
-        progress: 98,
-        label: 'Model ready',
+        progress: 48,
+        label: 'Depth model ready',
       })
     }
   }
@@ -172,6 +186,190 @@ async function loadPipeline(
   }
 }
 
+async function inferDepthOnCanvas(
+  pipe: DepthEstimationPipeline,
+  canvas: HTMLCanvasElement,
+): Promise<{ depth: Float32Array; width: number; height: number }> {
+  const output = await pipe(canvas)
+  const single = Array.isArray(output) ? output[0] : output
+  const predicted = single.predicted_depth
+  const [h, w] =
+    predicted.dims.length === 2 ? predicted.dims : predicted.dims.slice(-2)
+  const depth = normalizeDepth(predicted.data as Float32Array, predicted.size)
+  return { depth, width: w, height: h }
+}
+
+function drawResizedCanvas(
+  bitmap: ImageBitmap,
+  dstW: number,
+  dstH: number,
+  sx = 0,
+  sy = 0,
+  sw = bitmap.width,
+  sh = bitmap.height,
+): HTMLCanvasElement {
+  const canvas = document.createElement('canvas')
+  canvas.width = dstW
+  canvas.height = dstH
+  const ctx = canvas.getContext('2d')
+  if (!ctx) {
+    releaseCanvas(canvas)
+    throw new Error('2D canvas unavailable for depth inference.')
+  }
+  ctx.imageSmoothingEnabled = true
+  ctx.imageSmoothingQuality = 'high'
+  ctx.drawImage(bitmap, sx, sy, sw, sh, 0, 0, dstW, dstH)
+  return canvas
+}
+
+async function runSinglePassDepth(
+  pipe: DepthEstimationPipeline,
+  bitmap: ImageBitmap,
+  longEdgeCap: number,
+  label: string,
+  onProgress?: (p: DepthProgress) => void,
+): Promise<{ depth: Float32Array; width: number; height: number }> {
+  onProgress?.({
+    stage: 'infer',
+    progress: 55,
+    label: `Estimating depth (${label})…`,
+  })
+
+  const longEdge = Math.min(longEdgeCap, Math.max(bitmap.width, bitmap.height))
+  const scale = longEdge / Math.max(bitmap.width, bitmap.height)
+  const iw = snapToPatchMultiple(bitmap.width * scale, 14)
+  const ih = snapToPatchMultiple(bitmap.height * scale, 14)
+
+  const canvas = drawResizedCanvas(bitmap, iw, ih)
+  try {
+    await yieldToBrowser(16)
+    return await inferDepthOnCanvas(pipe, canvas)
+  } finally {
+    releaseCanvas(canvas)
+  }
+}
+
+async function runTiledDepth(
+  pipe: DepthEstimationPipeline,
+  bitmap: ImageBitmap,
+  profile: DeviceProfile,
+  onProgress?: (p: DepthProgress) => void,
+): Promise<{ depth: Float32Array; width: number; height: number; chunkCount: number }> {
+  const targetLong = Math.min(
+    profile.inferenceLongEdge,
+    Math.max(bitmap.width, bitmap.height),
+  )
+  const targetScale = targetLong / Math.max(bitmap.width, bitmap.height)
+  const targetW = snapToPatchMultiple(bitmap.width * targetScale, 14)
+  const targetH = snapToPatchMultiple(bitmap.height * targetScale, 14)
+
+  const tiles = planDepthTiles(targetW, targetH, profile.depthTileEdge, 0.25)
+  if (tiles.length <= 1) {
+    const single = await runSinglePassDepth(
+      pipe,
+      bitmap,
+      profile.depthTileEdge,
+      'single chunk',
+      onProgress,
+    )
+    return { ...single, chunkCount: 1 }
+  }
+
+  const totalChunks = tiles.length + 1
+
+  // Chunk 1: global coarse pass locks scene-wide relative depth scale.
+  onProgress?.({
+    stage: 'infer',
+    progress: 50,
+    label: `Estimating depth — chunk 1/${totalChunks} (global scene pass)…`,
+  })
+  const coarseLong = Math.min(
+    profile.depthTileEdge,
+    Math.max(bitmap.width, bitmap.height),
+  )
+  const coarseScale = coarseLong / Math.max(bitmap.width, bitmap.height)
+  const coarseCanvasW = snapToPatchMultiple(bitmap.width * coarseScale, 14)
+  const coarseCanvasH = snapToPatchMultiple(bitmap.height * coarseScale, 14)
+
+  let coarseResult: { depth: Float32Array; width: number; height: number }
+  const coarseCanvas = drawResizedCanvas(bitmap, coarseCanvasW, coarseCanvasH)
+  try {
+    await yieldToBrowser(16)
+    coarseResult = await inferDepthOnCanvas(pipe, coarseCanvas)
+  } finally {
+    releaseCanvas(coarseCanvas)
+  }
+  await settleMemory(profile.isIOS || profile.isMobile, profile.isIOS ? 64 : 16)
+
+  const accumSum = new Float32Array(targetW * targetH)
+  const accumWeight = new Float32Array(targetW * targetH)
+
+  // Chunks 2..N+1: sequential overlapping fine tiles aligned to coarse pass.
+  for (let i = 0; i < tiles.length; i++) {
+    const tile = tiles[i]!
+    const chunkNum = i + 2
+    const pct = 50 + Math.round(((i + 1) / totalChunks) * 40)
+    onProgress?.({
+      stage: 'infer',
+      progress: Math.min(90, pct),
+      label: `Estimating depth — chunk ${chunkNum}/${totalChunks} (detail tile ${i + 1}/${tiles.length})…`,
+    })
+
+    const sx = (tile.x / targetW) * bitmap.width
+    const sy = (tile.y / targetH) * bitmap.height
+    const sw = (tile.width / targetW) * bitmap.width
+    const sh = (tile.height / targetH) * bitmap.height
+
+    const tileScale = Math.min(
+      1,
+      profile.depthTileEdge / Math.max(tile.width, tile.height),
+    )
+    const tileInW = snapToPatchMultiple(tile.width * tileScale, 14)
+    const tileInH = snapToPatchMultiple(tile.height * tileScale, 14)
+
+    let tileResult: { depth: Float32Array; width: number; height: number }
+    const tileCanvas = drawResizedCanvas(bitmap, tileInW, tileInH, sx, sy, sw, sh)
+    try {
+      await yieldToBrowser(profile.isIOS ? 20 : 8)
+      tileResult = await inferDepthOnCanvas(pipe, tileCanvas)
+    } finally {
+      releaseCanvas(tileCanvas)
+    }
+
+    const fit = fitAffineScaleShift(
+      tileResult.depth,
+      tileResult.width,
+      tileResult.height,
+      coarseResult.depth,
+      coarseResult.width,
+      coarseResult.height,
+      tile,
+      targetW,
+      targetH,
+    )
+    blendAlignedTileIntoBuffer(
+      accumSum,
+      accumWeight,
+      targetW,
+      targetH,
+      tileResult.depth,
+      tileResult.width,
+      tileResult.height,
+      tile,
+      fit,
+      0.25,
+    )
+
+    // Release tile array reference and let Safari reclaim WASM temporaries.
+    tileResult = { depth: new Float32Array(0), width: 0, height: 0 }
+    await settleMemory(profile.isIOS || profile.isMobile, profile.isIOS ? 64 : 16)
+  }
+
+  coarseResult = { depth: new Float32Array(0), width: 0, height: 0 }
+  const depth = finalizeTiledDepth(accumSum, accumWeight)
+  return { depth, width: targetW, height: targetH, chunkCount: totalChunks }
+}
+
 export function modelLabel(tier: QualityTier): string {
   return MODELS[tier].label
 }
@@ -183,6 +381,9 @@ export function modelApproxMb(tier: QualityTier): number {
 /**
  * Run monocular depth. Tries quality tier first when requested; on failure
  * (OOM / unsupported ops) automatically retries fallback.
+ * On iPhone/iOS, runs serialized coarse + overlapping fine tiles to preserve
+ * desktop detail while keeping ViT peak memory small, then disposes the model
+ * session before Three.js/WebGL allocates buffers.
  */
 export async function estimateDepth(
   bitmap: ImageBitmap,
@@ -202,41 +403,41 @@ export async function estimateDepth(
         onProgress,
       )
 
-      onProgress?.({
-        stage: 'infer',
-        progress: 50,
-        label: `Estimating depth (${MODELS[tier].label})…`,
-      })
+      let depth: Float32Array
+      let width: number
+      let height: number
+      let tiled = false
+      let chunkCount = 1
 
-      // Downscale for inference while keeping full-res texture elsewhere
-      const longEdge = Math.min(
-        profile.inferenceLongEdge,
-        Math.max(bitmap.width, bitmap.height),
-      )
-      const scale = longEdge / Math.max(bitmap.width, bitmap.height)
-      const iw = Math.max(14, Math.round((bitmap.width * scale) / 14) * 14)
-      const ih = Math.max(14, Math.round((bitmap.height * scale) / 14) * 14)
+      if (profile.useTiledDepth) {
+        const res = await runTiledDepth(pipe, bitmap, profile, onProgress)
+        depth = res.depth
+        width = res.width
+        height = res.height
+        tiled = res.chunkCount > 1
+        chunkCount = res.chunkCount
+      } else {
+        const res = await runSinglePassDepth(
+          pipe,
+          bitmap,
+          profile.inferenceLongEdge,
+          MODELS[tier].label,
+          onProgress,
+        )
+        depth = res.depth
+        width = res.width
+        height = res.height
+      }
 
-      const canvas = document.createElement('canvas')
-      canvas.width = iw
-      canvas.height = ih
-      const ctx = canvas.getContext('2d')
-      if (!ctx) throw new Error('2D canvas unavailable for inference.')
-      ctx.drawImage(bitmap, 0, 0, iw, ih)
-
-      // Yield so the progress UI can paint
-      await new Promise((r) => setTimeout(r, 16))
-
-      const output = await pipe(canvas)
-      const single = Array.isArray(output) ? output[0] : output
-      const predicted = single.predicted_depth
-      const [h, w] = predicted.dims.length === 2
-        ? predicted.dims
-        : predicted.dims.slice(-2)
-      const depth = normalizeDepth(
-        predicted.data as Float32Array,
-        predicted.size,
-      )
+      if (profile.disposeModelsAfterUse) {
+        onProgress?.({
+          stage: 'infer',
+          progress: 94,
+          label: 'Releasing depth model memory…',
+        })
+        await disposeDepth()
+        await settleMemory(true, profile.isIOS ? 96 : 24)
+      }
 
       onProgress?.({
         stage: 'done',
@@ -246,24 +447,20 @@ export async function estimateDepth(
 
       return {
         depth,
-        width: w,
-        height: h,
+        width,
+        height,
         modelId,
         tier,
         device,
         dtype,
+        tiled,
+        chunkCount,
       }
     } catch (err) {
       lastError = err
       console.warn(`Depth tier "${tier}" failed, trying next…`, err)
-      if (cached) {
-        try {
-          await cached.pipe.dispose?.()
-        } catch {
-          /* ignore */
-        }
-        cached = null
-      }
+      await disposeDepth()
+      await settleMemory(profile.isIOS || profile.isMobile, profile.isIOS ? 120 : 24)
     }
   }
 
@@ -272,7 +469,7 @@ export async function estimateDepth(
     : new Error('Depth estimation failed on this device.')
 }
 
-/** Synthetic depth for Milestone A / offline demos when ML is skipped. */
+/** Synthetic depth for offline demos when ML is skipped. */
 export function fakeDepth(
   width: number,
   height: number,
@@ -299,7 +496,7 @@ export function canvasFromBitmap(bitmap: ImageBitmap): HTMLCanvasElement {
   return bitmapToCanvas(bitmap)
 }
 
-/** Release cached depth pipeline weights (call before LaMa on memory-tight devices). */
+/** Release cached depth pipeline weights before WebGL or TripoSR allocation. */
 export async function disposeDepth(): Promise<void> {
   if (!cached) return
   try {
