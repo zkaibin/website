@@ -7,7 +7,9 @@ Runs on Mac Mini via onnxruntime (CoreML EP when available) or CPU.
 
 from __future__ import annotations
 
+import io
 import json
+import math
 import os
 import struct
 import threading
@@ -18,7 +20,13 @@ import numpy as np
 import onnxruntime as ort
 from PIL import Image
 
-from .marching_cubes import marching_cubes_box, taubin_smooth
+from .marching_cubes import (
+  bilateral_normal_smooth,
+  keep_main_components,
+  marching_cubes_box,
+  smooth_volume_binomial,
+  taubin_smooth,
+)
 from .preprocess import prepare_tripo_bundle
 
 HF = 'https://huggingface.co'
@@ -26,15 +34,13 @@ MODEL_ID = 'cgb/triposr-onnx-webgpu'
 TRIPLANE_FILE = 'triplane_q8.onnx'
 TRIPLANE_DATA = 'triplane_q8.onnx.data'
 DECODER_FILE = 'decoder.onnx'
-MATTE_REPO = 'studioludens/birefnet-lite-512'
-MATTE_REMOTE = 'onnx/model_fp16.onnx'
-MATTE_FILE = 'birefnet_fp16.onnx'
-MATTE_SIZE = 512
-MATTE_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
-MATTE_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
-APPROX_MB = 485
+MATTE_REPO = 'briaai/RMBG-1.4'
+MATTE_REMOTE = 'onnx/model_quantized.onnx'
+MATTE_FILE = 'rmbg14_q8.onnx'
+MATTE_SIZE = 1024
+APPROX_MB = 505
 RADIUS = 0.87
-ISO = 15.0
+ISO = 20.0
 CHANNELS = 40
 PLANE_SIZE = 64
 
@@ -143,13 +149,14 @@ def _estimate_matte(image: Image.Image) -> np.ndarray | None:
   if _matte_session is None:
     return None
   sq = image.convert('RGB').resize((MATTE_SIZE, MATTE_SIZE), Image.Resampling.BILINEAR)
-  arr = (np.asarray(sq, dtype=np.float32) / 255.0 - MATTE_MEAN) / MATTE_STD
+  arr = (np.asarray(sq, dtype=np.float32) / 255.0) - 0.5
   x = np.transpose(arr, (2, 0, 1))[None, ...].astype(np.float32)
   inp = _matte_session.get_inputs()[0]
   if 'float16' in inp.type:
     x = x.astype(np.float16)
   raw = np.asarray(_matte_session.run(None, {inp.name: x})[0], dtype=np.float32).squeeze()
-  return (1.0 / (1.0 + np.exp(-np.clip(raw, -50.0, 50.0)))).astype(np.float32)
+  lo, hi = float(raw.min()), float(raw.max())
+  return ((raw - lo) / max(1e-6, hi - lo)).astype(np.float32)
 
 
 def _sample_triplane_features(
@@ -382,6 +389,143 @@ def _encode_glb(
   return bytes(out)
 
 
+def _encode_textured_glb(
+  positions: np.ndarray,
+  normals: np.ndarray,
+  uvs: np.ndarray,
+  faces: np.ndarray,
+  atlas_srgb: np.ndarray,
+  roughness: float = 0.58,
+) -> bytes:
+  """Encode glTF 2.0 binary with smooth NORMALs, TEXCOORD_0, embedded JPEG texture, and satin PBR."""
+  atlas_pil = Image.fromarray(
+    (np.clip(atlas_srgb, 0.0, 1.0) * 255.0).astype(np.uint8), mode='RGB'
+  )
+  img_io = io.BytesIO()
+  atlas_pil.save(img_io, format='JPEG', quality=92, optimize=True)
+  img_bytes = img_io.getvalue()
+
+  pos = np.ascontiguousarray(positions, dtype=np.float32)
+  norm = np.ascontiguousarray(normals, dtype=np.float32)
+  uv = np.ascontiguousarray(uvs, dtype=np.float32)
+  idx = np.ascontiguousarray(faces.reshape(-1), dtype=np.uint32)
+
+  vert_count = int(pos.shape[0])
+  index_count = int(idx.size)
+  pos_bytes = pos.tobytes()
+  norm_bytes = norm.tobytes()
+  uv_bytes = uv.tobytes()
+  idx_bytes = idx.tobytes()
+
+  pos_off = 0
+  norm_off = _align4(pos_off + len(pos_bytes))
+  uv_off = _align4(norm_off + len(norm_bytes))
+  idx_off = _align4(uv_off + len(uv_bytes))
+  img_off = _align4(idx_off + len(idx_bytes))
+  bin_len = _align4(img_off + len(img_bytes))
+
+  bin_buf = bytearray(bin_len)
+  bin_buf[pos_off : pos_off + len(pos_bytes)] = pos_bytes
+  bin_buf[norm_off : norm_off + len(norm_bytes)] = norm_bytes
+  bin_buf[uv_off : uv_off + len(uv_bytes)] = uv_bytes
+  bin_buf[idx_off : idx_off + len(idx_bytes)] = idx_bytes
+  bin_buf[img_off : img_off + len(img_bytes)] = img_bytes
+
+  bmin = pos.min(axis=0).astype(float).tolist()
+  bmax = pos.max(axis=0).astype(float).tolist()
+
+  doc = {
+    'asset': {'version': '2.0', 'generator': 'Photo3D'},
+    'scenes': [{'nodes': [0]}],
+    'scene': 0,
+    'nodes': [{'mesh': 0}],
+    'samplers': [
+      {
+        'magFilter': 9729,
+        'minFilter': 9987,
+        'wrapS': 33071,
+        'wrapT': 33071,
+      }
+    ],
+    'images': [{'bufferView': 4, 'mimeType': 'image/jpeg'}],
+    'textures': [{'sampler': 0, 'source': 0}],
+    'materials': [
+      {
+        'name': 'TripoSRTextured',
+        'pbrMetallicRoughness': {
+          'baseColorTexture': {'index': 0},
+          'baseColorFactor': [1, 1, 1, 1],
+          'metallicFactor': 0.0,
+          'roughnessFactor': roughness,
+        },
+      }
+    ],
+    'meshes': [
+      {
+        'primitives': [
+          {
+            'attributes': {'POSITION': 0, 'NORMAL': 1, 'TEXCOORD_0': 2},
+            'indices': 3,
+            'material': 0,
+            'mode': 4,
+          }
+        ]
+      }
+    ],
+    'accessors': [
+      {
+        'bufferView': 0,
+        'componentType': 5126,
+        'count': vert_count,
+        'type': 'VEC3',
+        'max': bmax,
+        'min': bmin,
+      },
+      {
+        'bufferView': 1,
+        'componentType': 5126,
+        'count': vert_count,
+        'type': 'VEC3',
+      },
+      {
+        'bufferView': 2,
+        'componentType': 5126,
+        'count': vert_count,
+        'type': 'VEC2',
+      },
+      {
+        'bufferView': 3,
+        'componentType': 5125,
+        'count': index_count,
+        'type': 'SCALAR',
+      },
+    ],
+    'bufferViews': [
+      {'buffer': 0, 'byteOffset': pos_off, 'byteLength': len(pos_bytes), 'target': 34962},
+      {'buffer': 0, 'byteOffset': norm_off, 'byteLength': len(norm_bytes), 'target': 34962},
+      {'buffer': 0, 'byteOffset': uv_off, 'byteLength': len(uv_bytes), 'target': 34962},
+      {'buffer': 0, 'byteOffset': idx_off, 'byteLength': len(idx_bytes), 'target': 34963},
+      {'buffer': 0, 'byteOffset': img_off, 'byteLength': len(img_bytes)},
+    ],
+    'buffers': [{'byteLength': bin_len}],
+  }
+
+  json_bytes = json.dumps(doc, separators=(',', ':')).encode('utf-8')
+  pad = _align4(len(json_bytes)) - len(json_bytes)
+  if pad:
+    json_bytes += b' ' * pad
+
+  total_len = 12 + 8 + len(json_bytes) + 8 + bin_len
+  out = bytearray(total_len)
+  struct.pack_into('<III', out, 0, 0x46546C67, 2, total_len)
+  struct.pack_into('<II', out, 12, len(json_bytes), 0x4E4F534A)
+  out[20 : 20 + len(json_bytes)] = json_bytes
+  off = 20 + len(json_bytes)
+  struct.pack_into('<II', out, off, bin_len, 0x004E4942)
+  out[off + 8 : off + 8 + bin_len] = bin_buf
+  return bytes(out)
+
+
 def _decode_density_points(
   planes: np.ndarray,
   pts: np.ndarray,
@@ -405,85 +549,490 @@ def _smoothstep(e0: float, e1: float, val: np.ndarray) -> np.ndarray:
   return (t * t * (3.0 - 2.0 * t)).astype(np.float32)
 
 
-def _project_front_colors(
-  positions: np.ndarray,
-  faces: np.ndarray,
-  inferred_colors: np.ndarray,
-  proj_rgb: np.ndarray,
-  proj_alpha: np.ndarray,
-  cam_d: float = 1.9,
-) -> np.ndarray:
-  """
-  Project front reference photo colors onto camera-facing, front-visible vertices
-  in native TripoSR coordinates (+X front, +Y right, +Z up), blending smoothly into
-  inferred colors on sides and back. Matches browser tripoSR.ts.
-  """
-  h, w = proj_alpha.shape
-  normals = _compute_vertex_normals(positions, faces)
+def _align_front_camera(
+  positions: np.ndarray, proj_alpha: np.ndarray, cam_d: float = 1.9
+) -> tuple[np.ndarray, np.ndarray]:
   denom = np.maximum(0.25, cam_d - positions[:, 0])
   u_raw = positions[:, 1] / denom
   v_raw = -positions[:, 2] / denom
 
-  ay, ax = np.where(proj_alpha >= 0.35)
-  if ax.size > 0 and float(u_raw.max() - u_raw.min()) > 1e-6 and float(v_raw.max() - v_raw.min()) > 1e-6:
-    a_u0, a_u1 = ax.min() / max(1, w - 1), ax.max() / max(1, w - 1)
-    a_v0, a_v1 = ay.min() / max(1, h - 1), ay.max() / max(1, h - 1)
-    u = a_u0 + (u_raw - u_raw.min()) / (u_raw.max() - u_raw.min()) * (a_u1 - a_u0)
-    v = a_v0 + (v_raw - v_raw.min()) / (v_raw.max() - v_raw.min()) * (a_v1 - a_v0)
-  else:
-    focal = 0.5 / np.tan(np.deg2rad(40.0) * 0.5)
-    u = 0.5 + u_raw * focal
-    v = 0.5 + v_raw * focal
+  g = 128
+  a_small = (
+    np.asarray(
+      Image.fromarray((np.clip(proj_alpha, 0, 1) * 255).astype(np.uint8), mode='L').resize(
+        (g, g), Image.Resampling.BILINEAR
+      ),
+      dtype=np.float32,
+    )
+    / 255.0
+  )
+  target_mask = a_small >= 0.4
+  focal0 = 0.5 / math.tan(math.radians(40.0) * 0.5)
+  if not np.any(target_mask):
+    return u_raw * focal0 + 0.5, v_raw * focal0 + 0.5
 
-  z_res = 256
-  zbuf = np.full((z_res, z_res), -1e9, dtype=np.float32)
-  pu = np.clip(u * (z_res - 1), 0.0, z_res - 1)
-  pv = np.clip(v * (z_res - 1), 0.0, z_res - 1)
-  iu = np.round(pu).astype(np.int32)
-  iv = np.round(pv).astype(np.int32)
-  np.maximum.at(zbuf, (iv, iu), positions[:, 0])
+  stride = max(1, int(positions.shape[0] // 14000))
+  u_sub = u_raw[::stride]
+  v_sub = v_raw[::stride]
+
+  def eval_iou(sc: float, du: float, dv: float) -> float:
+    pu = np.round((u_sub * sc + du) * (g - 1)).astype(np.int32)
+    pv = np.round((v_sub * sc + dv) * (g - 1)).astype(np.int32)
+    ok = (pu >= 0) & (pu < g) & (pv >= 0) & (pv < g)
+    mesh_mask = np.zeros((g, g), dtype=bool)
+    mesh_mask[pv[ok], pu[ok]] = True
+    p = np.pad(mesh_mask, 1, mode='constant', constant_values=False)
+    mesh_mask = mesh_mask | p[:-2, 1:-1] | p[2:, 1:-1] | p[1:-1, :-2] | p[1:-1, 2:]
+    inter = int(np.logical_and(mesh_mask, target_mask).sum())
+    union = int(np.logical_or(mesh_mask, target_mask).sum())
+    return float(inter) / max(1.0, float(union))
+
+  best = (focal0, 0.5, 0.5)
+  best_iou = eval_iou(*best)
+  ay, ax = np.where(target_mask)
+  a_cx = float(ax.min() + ax.max()) * 0.5 / (g - 1)
+  a_cy = float(ay.min() + ay.max()) * 0.5 / (g - 1)
+  a_span = float(max(ax.max() - ax.min(), ay.max() - ay.min())) / (g - 1)
+  m_cx = float(u_raw.min() + u_raw.max()) * 0.5
+  m_cy = float(v_raw.min() + v_raw.max()) * 0.5
+  m_span = max(float(u_raw.max() - u_raw.min()), float(v_raw.max() - v_raw.min()), 1e-6)
+  s0 = a_span / m_span
+  cand = (s0, a_cx - m_cx * s0, a_cy - m_cy * s0)
+  iou0 = eval_iou(*cand)
+  if iou0 > best_iou:
+    best_iou, best = iou0, cand
+
+  for step_s, step_d in ((0.04, 0.015), (0.015, 0.006), (0.005, 0.002)):
+    sc_b, du_b, dv_b = best
+    for ds in (-2, -1, 0, 1, 2):
+      sc = sc_b * (1.0 + ds * step_s)
+      for ddu in (-2, -1, 0, 1, 2):
+        for ddv in (-2, -1, 0, 1, 2):
+          val = eval_iou(sc, du_b + ddu * step_d, dv_b + ddv * step_d)
+          if val > best_iou:
+            best_iou = val
+            best = (sc, du_b + ddu * step_d, dv_b + ddv * step_d)
+
+  sc, du, dv = best
+  return (u_raw * sc + du).astype(np.float32), (v_raw * sc + dv).astype(np.float32)
+
+
+def _rasterize_zbuf(
+  u: np.ndarray, v: np.ndarray, depth: np.ndarray, faces: np.ndarray, res: int
+) -> np.ndarray:
+  zbuf = np.full((res, res), -1e9, dtype=np.float32)
+  pu = u * (res - 1)
+  pv = v * (res - 1)
   f0, f1, f2 = faces[:, 0], faces[:, 1], faces[:, 2]
-  for w0, w1, w2 in ((1 / 3, 1 / 3, 1 / 3), (0.5, 0.5, 0.0), (0.0, 0.5, 0.5), (0.5, 0.0, 0.5)):
-    mu = np.round(w0 * pu[f0] + w1 * pu[f1] + w2 * pu[f2]).astype(np.int32)
-    mv = np.round(w0 * pv[f0] + w1 * pv[f1] + w2 * pv[f2]).astype(np.int32)
-    mx = w0 * positions[f0, 0] + w1 * positions[f1, 0] + w2 * positions[f2, 0]
-    np.maximum.at(zbuf, (mv, mu), mx)
+  x0, y0, z0 = pu[f0], pv[f0], depth[f0]
+  x1, y1, z1 = pu[f1], pv[f1], depth[f1]
+  x2, y2, z2 = pu[f2], pv[f2], depth[f2]
+  minx = np.maximum(0, np.floor(np.minimum(np.minimum(x0, x1), x2)).astype(np.int32))
+  maxx = np.minimum(res - 1, np.ceil(np.maximum(np.maximum(x0, x1), x2)).astype(np.int32))
+  miny = np.maximum(0, np.floor(np.minimum(np.minimum(y0, y1), y2)).astype(np.int32))
+  maxy = np.minimum(res - 1, np.ceil(np.maximum(np.maximum(y0, y1), y2)).astype(np.int32))
+  fi = np.where((maxx >= minx) & (maxy >= miny))[0]
+  for s in range(0, len(fi), 8000):
+    sel = fi[s : s + 8000]
+    bw = maxx[sel] - minx[sel] + 1
+    bh = maxy[sel] - miny[sel] + 1
+    cnt = bw * bh
+    tot = int(cnt.sum())
+    if tot == 0:
+      continue
+    tri_rep = np.repeat(np.arange(len(sel), dtype=np.int32), cnt)
+    starts = np.cumsum(cnt) - cnt
+    loc = np.arange(tot, dtype=np.int32) - np.repeat(starts, cnt)
+    bw_r = np.repeat(bw, cnt)
+    gx = np.repeat(minx[sel], cnt) + (loc % bw_r)
+    gy = np.repeat(miny[sel], cnt) + (loc // bw_r)
+    px = gx.astype(np.float32) + 0.5
+    py = gy.astype(np.float32) + 0.5
+    t = sel[tri_rep]
+    denom = (x1[t] - x0[t]) * (y2[t] - y0[t]) - (y1[t] - y0[t]) * (x2[t] - x0[t])
+    ok = np.abs(denom) > 1e-6
+    if not np.any(ok):
+      continue
+    gx, gy, px, py, t, denom = gx[ok], gy[ok], px[ok], py[ok], t[ok], denom[ok]
+    w0 = ((x1[t] - px) * (y2[t] - py) - (y1[t] - py) * (x2[t] - px)) / denom
+    w1 = ((x2[t] - px) * (y0[t] - py) - (y2[t] - py) * (x0[t] - px)) / denom
+    w2 = 1.0 - w0 - w1
+    ins = (w0 >= -1e-3) & (w1 >= -1e-3) & (w2 >= -1e-3)
+    if not np.any(ins):
+      continue
+    zv = w0[ins] * z0[t[ins]] + w1[ins] * z1[t[ins]] + w2[ins] * z2[t[ins]]
+    np.maximum.at(zbuf, (gy[ins], gx[ins]), zv)
+  return zbuf
 
-  eps = 0.045
-  front_x = zbuf[iv, iu]
-  visible = np.clip(
-    1.0 - np.maximum(0.0, (front_x - positions[:, 0]) - eps * 0.5) / (eps * 1.5),
+
+def _calibrate_tripo_colors(
+  tripo_rgb: np.ndarray, photo_rgb: np.ndarray, weight: np.ndarray
+) -> np.ndarray:
+  sel = weight > 0.65
+  if int(sel.sum()) < 200:
+    return tripo_rgb.copy()
+  src = tripo_rgb[sel]
+  dst = photo_rgb[sel]
+  out = tripo_rgb.copy()
+  for c in range(3):
+    s_lo, s_hi = np.percentile(src[:, c], [5, 95])
+    d_lo, d_hi = np.percentile(dst[:, c], [5, 95])
+    gain = float(np.clip((d_hi - d_lo) / max(0.08, s_hi - s_lo), 0.85, 1.50))
+    gain = 1.0 + 0.80 * (gain - 1.0)
+    shift = 0.80 * (d_lo - s_lo * gain)
+    out[:, c] = np.clip(tripo_rgb[:, c] * gain + shift, 0.0, 1.0)
+  luma_s = 0.299 * src[:, 0] + 0.587 * src[:, 1] + 0.114 * src[:, 2]
+  luma_d = 0.299 * dst[:, 0] + 0.587 * dst[:, 1] + 0.114 * dst[:, 2]
+  sat_s = float(np.mean(np.linalg.norm(src - luma_s[:, None], axis=1)))
+  sat_d = float(np.mean(np.linalg.norm(dst - luma_d[:, None], axis=1)))
+  sat_ratio = float(np.clip(sat_d / max(0.03, sat_s), 0.98, 1.35))
+  sat_boost = 1.0 + 0.60 * (sat_ratio - 1.0)
+  luma_o = (0.299 * out[:, 0] + 0.587 * out[:, 1] + 0.114 * out[:, 2])[:, None]
+  return np.clip(luma_o + (out - luma_o) * sat_boost, 0.0, 1.0).astype(np.float32)
+
+
+def _compute_crevice_ao(
+  positions: np.ndarray, faces: np.ndarray, normals: np.ndarray
+) -> np.ndarray:
+  n = int(positions.shape[0])
+  f0, f1, f2 = faces[:, 0], faces[:, 1], faces[:, 2]
+  adj_u = np.concatenate((f0, f1, f2, f1, f2, f0))
+  adj_v = np.concatenate((f1, f2, f0, f0, f1, f2))
+  deg = np.bincount(adj_u, minlength=n).astype(np.float32)
+  inv_deg = (1.0 / np.maximum(1.0, deg))[:, None]
+  e_len = float(np.mean(np.linalg.norm(positions[f1] - positions[f0], axis=1)))
+
+  def smooth_pos(p_in: np.ndarray, iters: int) -> np.ndarray:
+    p = p_in.copy()
+    for _ in range(iters):
+      acc = np.zeros_like(p)
+      np.add.at(acc, adj_u, p[adj_v])
+      p = 0.5 * p + 0.5 * (acc * inv_deg)
+    return p
+
+  p_fine = smooth_pos(positions, 6)
+  p_broad = smooth_pos(p_fine, 16)
+  c_fine = ((p_fine - positions) * normals).sum(1) / max(1e-6, e_len)
+  c_broad = ((p_broad - positions) * normals).sum(1) / max(1e-6, e_len * 2.0)
+  cavity = 0.50 * c_fine + 0.50 * c_broad
+  return np.clip(
+    1.0 - np.maximum(0.0, cavity) * 0.45 + np.maximum(0.0, -cavity) * 0.05,
+    0.72,
+    1.04,
+  ).astype(np.float32)
+
+
+def _bake_textured_mesh(
+  pos_native: np.ndarray,
+  faces: np.ndarray,
+  tripo_colors: np.ndarray,
+  proj_rgb: np.ndarray,
+  proj_alpha: np.ndarray,
+  atlas_size: int = 1024,
+  cam_d: float = 1.9,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+  """
+  Build Y-up normalized textured mesh with 10-chart depth-peeled 1024² UV atlas,
+  front-to-back color calibration, and multi-scale crevice AO (matches browser meshPostProcess.ts).
+  """
+  normals_native = _compute_vertex_normals(pos_native, faces)
+  u_front, v_front = _align_front_camera(pos_native, proj_alpha, cam_d)
+  zbuf = _rasterize_zbuf(u_front, v_front, pos_native[:, 0], faces, 512)
+  iu = np.clip(np.round(u_front * 511).astype(np.int32), 0, 511)
+  iv = np.clip(np.round(v_front * 511).astype(np.int32), 0, 511)
+  front_vis = np.clip(
+    1.0 - np.maximum(0.0, (zbuf[iv, iu] - pos_native[:, 0]) - 0.0175) / 0.0525,
     0.0,
     1.0,
   ).astype(np.float32)
 
-  fx = np.clip(u * (w - 1), 0.0, w - 1)
-  fy = np.clip(v * (h - 1), 0.0, h - 1)
-  x0 = np.floor(fx).astype(np.int32)
-  y0 = np.floor(fy).astype(np.int32)
-  x1 = np.minimum(w - 1, x0 + 1)
-  y1 = np.minimum(h - 1, y0 + 1)
-  tx = (fx - x0)[:, None].astype(np.float32)
-  ty = (fy - y0)[:, None].astype(np.float32)
-
-  sampled_rgb = (
-    proj_rgb[y0, x0] * (1.0 - tx) * (1.0 - ty)
-    + proj_rgb[y0, x1] * tx * (1.0 - ty)
-    + proj_rgb[y1, x0] * (1.0 - tx) * ty
-    + proj_rgb[y1, x1] * tx * ty
+  h_p, w_p = proj_alpha.shape
+  fx_v = np.clip(u_front * (w_p - 1), 0.0, w_p - 1)
+  fy_v = np.clip(v_front * (h_p - 1), 0.0, h_p - 1)
+  x0v, y0v = np.floor(fx_v).astype(np.int32), np.floor(fy_v).astype(np.int32)
+  x1v, y1v = np.minimum(w_p - 1, x0v + 1), np.minimum(h_p - 1, y0v + 1)
+  txv, tyv = (fx_v - x0v)[:, None], (fy_v - y0v)[:, None]
+  photo_v = (
+    proj_rgb[y0v, x0v] * (1.0 - txv) * (1.0 - tyv)
+    + proj_rgb[y0v, x1v] * txv * (1.0 - tyv)
+    + proj_rgb[y1v, x0v] * (1.0 - txv) * tyv
+    + proj_rgb[y1v, x1v] * txv * tyv
   )
-  tx1, ty1 = tx[:, 0], ty[:, 0]
-  sampled_a = (
-    proj_alpha[y0, x0] * (1.0 - tx1) * (1.0 - ty1)
-    + proj_alpha[y0, x1] * tx1 * (1.0 - ty1)
-    + proj_alpha[y1, x0] * (1.0 - tx1) * ty1
-    + proj_alpha[y1, x1] * tx1 * ty1
+  alpha_v = (
+    proj_alpha[y0v, x0v] * (1.0 - txv[:, 0]) * (1.0 - tyv[:, 0])
+    + proj_alpha[y0v, x1v] * txv[:, 0] * (1.0 - tyv[:, 0])
+    + proj_alpha[y1v, x0v] * (1.0 - txv[:, 0]) * tyv[:, 0]
+    + proj_alpha[y1v, x1v] * txv[:, 0] * tyv[:, 0]
   )
 
-  n_weight = _smoothstep(0.10, 0.45, normals[:, 0])
-  a_weight = _smoothstep(0.45, 0.85, sampled_a)
-  blend = (n_weight * visible * a_weight)[:, None]
-  return (inferred_colors * (1.0 - blend) + sampled_rgb * blend).astype(np.float32)
+  n_w = _smoothstep(0.15, 0.50, normals_native[:, 0])
+  a_w = _smoothstep(0.45, 0.85, alpha_v)
+  cal_tripo = _calibrate_tripo_colors(tripo_colors, photo_v, n_w * front_vis * a_w)
+  ao_vert = _compute_crevice_ao(pos_native, faces, normals_native)
+  cal_tripo_ao = np.clip(
+    cal_tripo * (1.0 - 0.85 * (1.0 - ao_vert))[:, None], 0.0, 1.0
+  ).astype(np.float32)
+
+  # Convert TripoSR (+X front, +Y right, +Z up) -> glTF Y-up (+X right, +Y up, +Z front)
+  pos_yup = pos_native[:, [1, 2, 0]].astype(np.float32, copy=True)
+  norm_yup = normals_native[:, [1, 2, 0]].astype(np.float32, copy=True)
+  bmin, bmax = pos_yup.min(axis=0), pos_yup.max(axis=0)
+  center = (bmin + bmax) * 0.5
+  max_dim = float(max((bmax - bmin).max(), 1e-6))
+  pos_yup = ((pos_yup - center) * (1.6 / max_dim)).astype(np.float32)
+
+  f0, f1, f2 = faces[:, 0], faces[:, 1], faces[:, 2]
+  fn = np.cross(pos_yup[f1] - pos_yup[f0], pos_yup[f2] - pos_yup[f0])
+  fn /= np.maximum(1e-10, np.linalg.norm(fn, axis=1, keepdims=True))
+
+  tri_vis_min = np.minimum(np.minimum(front_vis[f0], front_vis[f1]), front_vis[f2])
+  area2_front = (u_front[f1] - u_front[f0]) * (v_front[f2] - v_front[f0]) - (
+    v_front[f1] - v_front[f0]
+  ) * (u_front[f2] - u_front[f0])
+  is_front_hero = (fn[:, 2] > 0.12) & (tri_vis_min > 0.35) & (area2_front < -1e-7)
+
+  base_dir = np.zeros(len(faces), dtype=np.int32)
+  nx, ny, nz = fn[:, 0], fn[:, 1], fn[:, 2]
+  ax, ay, az = np.abs(nx), np.abs(ny), np.abs(nz)
+  non_hero = ~is_front_hero
+  is_back = non_hero & (nz <= 0) & (az >= ax) & (az >= ay)
+  rem = non_hero & (~is_back)
+  base_dir[is_front_hero] = 0
+  base_dir[is_back] = 1
+  base_dir[rem & (ax >= ay) & (nx >= 0)] = 2
+  base_dir[rem & (ax >= ay) & (nx < 0)] = 3
+  base_dir[rem & (ax < ay) & (ny >= 0)] = 4
+  base_dir[rem & (ax < ay) & (ny < 0)] = 5
+
+  def dir_proj(d_id: int, pts: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    if d_id == 1:
+      return -pts[:, 0], -pts[:, 1], -pts[:, 2]
+    if d_id == 2:
+      return -pts[:, 2], -pts[:, 1], pts[:, 0]
+    if d_id == 3:
+      return pts[:, 2], -pts[:, 1], -pts[:, 0]
+    if d_id == 4:
+      return pts[:, 0], pts[:, 2], pts[:, 1]
+    return pts[:, 0], -pts[:, 2], -pts[:, 1]
+
+  chart = np.zeros(len(faces), dtype=np.int32)
+  chart[base_dir == 0] = 0
+  chart[base_dir == 1] = 1
+  dir_to_outer = {2: 2, 3: 4, 4: 6, 5: 8}
+  for d_id in (2, 3, 4, 5):
+    f_idx = np.where(base_dir == d_id)[0]
+    if f_idx.size == 0:
+      continue
+    uc_all, vc_all, dc_all = dir_proj(d_id, pos_yup)
+    sub_f = faces[f_idx]
+    used = np.unique(sub_f)
+    u0, u1 = float(uc_all[used].min()), float(uc_all[used].max())
+    v0, v1 = float(vc_all[used].min()), float(vc_all[used].max())
+    un = (uc_all - u0) / max(1e-6, u1 - u0)
+    vn = (vc_all - v0) / max(1e-6, v1 - v0)
+    zb = _rasterize_zbuf(un, vn, dc_all, sub_f, 128)
+    cu = np.clip(
+      np.round(((un[sub_f[:, 0]] + un[sub_f[:, 1]] + un[sub_f[:, 2]]) / 3.0) * 127).astype(np.int32),
+      0,
+      127,
+    )
+    cv = np.clip(
+      np.round(((vn[sub_f[:, 0]] + vn[sub_f[:, 1]] + vn[sub_f[:, 2]]) / 3.0) * 127).astype(np.int32),
+      0,
+      127,
+    )
+    cd = (dc_all[sub_f[:, 0]] + dc_all[sub_f[:, 1]] + dc_all[sub_f[:, 2]]) / 3.0
+    occluded = (zb[cv, cu] - cd) > 0.05
+    outer_id = dir_to_outer[d_id]
+    chart[f_idx[~occluded]] = outer_id
+    chart[f_idx[occluded]] = outer_id + 1
+
+  s = atlas_size / 1024.0
+  rects = [
+    (0, 0, round(640 * s), round(640 * s)),
+    (round(640 * s), 0, atlas_size - round(640 * s), round(384 * s)),
+    (round(640 * s), round(384 * s), round(192 * s), round(320 * s)),
+    (round(832 * s), round(384 * s), atlas_size - round(832 * s), round(320 * s)),
+    (round(640 * s), round(704 * s), round(192 * s), atlas_size - round(704 * s)),
+    (round(832 * s), round(704 * s), atlas_size - round(832 * s), atlas_size - round(704 * s)),
+    (0, round(640 * s), round(320 * s), round(192 * s)),
+    (0, round(832 * s), round(320 * s), atlas_size - round(832 * s)),
+    (round(320 * s), round(640 * s), round(320 * s), round(192 * s)),
+    (round(320 * s), round(832 * s), round(320 * s), atlas_size - round(832 * s)),
+  ]
+  chart_to_dir = (0, 1, 2, 2, 3, 3, 4, 4, 5, 5)
+  margin = max(3, round(6 * s))
+
+  new_pos: list[np.ndarray] = []
+  new_norm: list[np.ndarray] = []
+  new_uv: list[np.ndarray] = []
+  new_faces = np.empty_like(faces)
+  vert_count_out = 0
+  atlas = np.zeros((atlas_size, atlas_size, 3), dtype=np.float32)
+  atlas_mask = np.zeros((atlas_size, atlas_size), dtype=bool)
+  atlas_z = np.full((atlas_size, atlas_size), -1e9, dtype=np.float32)
+
+  for c_id in range(10):
+    f_idx = np.where(chart == c_id)[0]
+    if f_idx.size == 0:
+      continue
+    sub_faces = faces[f_idx]
+    used_v = np.unique(sub_faces)
+    local_map = np.full(len(pos_yup), -1, dtype=np.int32)
+    local_map[used_v] = np.arange(len(used_v), dtype=np.int32) + vert_count_out
+    new_faces[f_idx] = local_map[sub_faces]
+
+    pts = pos_yup[used_v]
+    nrm = norm_yup[used_v]
+    d_id = chart_to_dir[c_id]
+    if d_id == 0:
+      uc, vc, depth_c = u_front[used_v], v_front[used_v], pts[:, 2]
+    else:
+      uc, vc, depth_c = dir_proj(d_id, pts)
+
+    rx, ry, rw, rh = rects[c_id]
+    uw_avail, uh_avail = max(1, rw - 2 * margin), max(1, rh - 2 * margin)
+    u0, u1 = float(uc.min()), float(uc.max())
+    v0, v1 = float(vc.min()), float(vc.max())
+    sc = min(uw_avail / max(1e-6, u1 - u0), uh_avail / max(1e-6, v1 - v0))
+    ox = rx + margin + (uw_avail - (u1 - u0) * sc) * 0.5
+    oy = ry + margin + (uh_avail - (v1 - v0) * sc) * 0.5
+    px_u = ox + (uc - u0) * sc
+    px_v = oy + (vc - v0) * sc
+
+    uv_c = np.stack((px_u / atlas_size, px_v / atlas_size), axis=1).astype(np.float32)
+    new_pos.append(pts)
+    new_norm.append(nrm)
+    new_uv.append(uv_c)
+
+    lf = local_map[sub_faces] - vert_count_out
+    a0, a1, a2 = lf[:, 0], lf[:, 1], lf[:, 2]
+    x0, y0, d0 = px_u[a0], px_v[a0], depth_c[a0]
+    x1, y1, d1 = px_u[a1], px_v[a1], depth_c[a1]
+    x2, y2, d2 = px_u[a2], px_v[a2], depth_c[a2]
+
+    minx = np.maximum(rx, np.floor(np.minimum(np.minimum(x0, x1), x2)).astype(np.int32))
+    maxx = np.minimum(rx + rw - 1, np.ceil(np.maximum(np.maximum(x0, x1), x2)).astype(np.int32))
+    miny = np.maximum(ry, np.floor(np.minimum(np.minimum(y0, y1), y2)).astype(np.int32))
+    maxy = np.minimum(ry + rh - 1, np.ceil(np.maximum(np.maximum(y0, y1), y2)).astype(np.int32))
+    ti_all = np.where((maxx >= minx) & (maxy >= miny))[0]
+
+    v_tripo = cal_tripo_ao[used_v]
+    v_nz = nrm[:, 2]
+    v_vis = front_vis[used_v]
+    v_ao = ao_vert[used_v]
+
+    for start in range(0, len(ti_all), 6000):
+      sel = ti_all[start : start + 6000]
+      bw = maxx[sel] - minx[sel] + 1
+      bh = maxy[sel] - miny[sel] + 1
+      cnt = bw * bh
+      tot = int(cnt.sum())
+      if tot == 0:
+        continue
+      tri_rep = np.repeat(np.arange(len(sel), dtype=np.int32), cnt)
+      starts = np.cumsum(cnt) - cnt
+      loc = np.arange(tot, dtype=np.int32) - np.repeat(starts, cnt)
+      bw_r = np.repeat(bw, cnt)
+      gx = np.repeat(minx[sel], cnt) + (loc % bw_r)
+      gy = np.repeat(miny[sel], cnt) + (loc // bw_r)
+      px = gx.astype(np.float32) + 0.5
+      py = gy.astype(np.float32) + 0.5
+      t = sel[tri_rep]
+      denom = (x1[t] - x0[t]) * (y2[t] - y0[t]) - (y1[t] - y0[t]) * (x2[t] - x0[t])
+      ok = np.abs(denom) > 1e-6
+      if not np.any(ok):
+        continue
+      gx, gy, px, py, t, denom = gx[ok], gy[ok], px[ok], py[ok], t[ok], denom[ok]
+      w0 = ((x1[t] - px) * (y2[t] - py) - (y1[t] - py) * (x2[t] - px)) / denom
+      w1 = ((x2[t] - px) * (y0[t] - py) - (y2[t] - py) * (x0[t] - px)) / denom
+      w2 = 1.0 - w0 - w1
+      ins = (w0 >= -0.02) & (w1 >= -0.02) & (w2 >= -0.02)
+      if not np.any(ins):
+        continue
+      gx, gy, w0, w1, w2, t = gx[ins], gy[ins], w0[ins], w1[ins], w2[ins], t[ins]
+      w0c = np.clip(w0, 0.0, 1.0)
+      w1c = np.clip(w1, 0.0, 1.0)
+      w2c = np.clip(w2, 0.0, 1.0)
+      ws = np.maximum(1e-6, w0c + w1c + w2c)
+      w0c /= ws
+      w1c /= ws
+      w2c /= ws
+
+      dv = w0c * d0[t] + w1c * d1[t] + w2c * d2[t]
+      order = np.argsort(dv)
+      gx, gy, dv = gx[order], gy[order], dv[order]
+      w0c, w1c, w2c, t = w0c[order], w1c[order], w2c[order], t[order]
+      closer = dv > atlas_z[gy, gx]
+      if not np.any(closer):
+        continue
+      gx, gy, dv = gx[closer], gy[closer], dv[closer]
+      w0c, w1c, w2c, t = w0c[closer], w1c[closer], w2c[closer], t[closer]
+      i0, i1, i2 = a0[t], a1[t], a2[t]
+      c_tripo = w0c[:, None] * v_tripo[i0] + w1c[:, None] * v_tripo[i1] + w2c[:, None] * v_tripo[i2]
+
+      if c_id == 0:
+        pu_f = w0c * uc[i0] + w1c * uc[i1] + w2c * uc[i2]
+        pv_f = w0c * vc[i0] + w1c * vc[i1] + w2c * vc[i2]
+        fx = np.clip(pu_f * (w_p - 1), 0.0, w_p - 1)
+        fy = np.clip(pv_f * (h_p - 1), 0.0, h_p - 1)
+        ix0, iy0 = np.floor(fx).astype(np.int32), np.floor(fy).astype(np.int32)
+        ix1, iy1 = np.minimum(w_p - 1, ix0 + 1), np.minimum(h_p - 1, iy0 + 1)
+        ftx, fty = (fx - ix0)[:, None], (fy - iy0)[:, None]
+        c_photo = (
+          proj_rgb[iy0, ix0] * (1.0 - ftx) * (1.0 - fty)
+          + proj_rgb[iy0, ix1] * ftx * (1.0 - fty)
+          + proj_rgb[iy1, ix0] * (1.0 - ftx) * fty
+          + proj_rgb[iy1, ix1] * ftx * fty
+        )
+        a_p = (
+          proj_alpha[iy0, ix0] * (1.0 - ftx[:, 0]) * (1.0 - fty[:, 0])
+          + proj_alpha[iy0, ix1] * ftx[:, 0] * (1.0 - fty[:, 0])
+          + proj_alpha[iy1, ix0] * (1.0 - ftx[:, 0]) * fty[:, 0]
+          + proj_alpha[iy1, ix1] * ftx[:, 0] * fty[:, 0]
+        )
+        nz_p = w0c * v_nz[i0] + w1c * v_nz[i1] + w2c * v_nz[i2]
+        vis_p = w0c * v_vis[i0] + w1c * v_vis[i1] + w2c * v_vis[i2]
+        ao_p = w0c * v_ao[i0] + w1c * v_ao[i1] + w2c * v_ao[i2]
+        c_photo_ao = np.clip(c_photo * (1.0 - 0.50 * (1.0 - ao_p))[:, None], 0.0, 1.0)
+        nw_p = _smoothstep(0.15, 0.45, nz_p)
+        aw_p = _smoothstep(0.40, 0.80, a_p)
+        blend = (nw_p * vis_p * aw_p)[:, None]
+        rgb_p = c_tripo * (1.0 - blend) + c_photo_ao * blend
+      else:
+        rgb_p = c_tripo
+
+      atlas_z[gy, gx] = dv
+      atlas[gy, gx] = rgb_p
+      atlas_mask[gy, gx] = True
+
+    vert_count_out += len(used_v)
+
+  cur = atlas
+  valid_m = atlas_mask
+  for _ in range(6):
+    p_rgb = np.pad(cur, ((1, 1), (1, 1), (0, 0)), mode='edge')
+    p_val = np.pad(valid_m, ((1, 1), (1, 1)), mode='constant', constant_values=False)
+    acc = np.zeros_like(cur)
+    cnt = np.zeros(valid_m.shape, dtype=np.float32)
+    for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+      v_n = p_val[1 + dy : 1 + dy + atlas_size, 1 + dx : 1 + dx + atlas_size]
+      c_n = p_rgb[1 + dy : 1 + dy + atlas_size, 1 + dx : 1 + dx + atlas_size]
+      acc += c_n * v_n[..., None]
+      cnt += v_n.astype(np.float32)
+    fill = (~valid_m) & (cnt > 0)
+    if not np.any(fill):
+      break
+    cur[fill] = acc[fill] / cnt[fill, None]
+    valid_m = valid_m | fill
+
+  return (
+    np.concatenate(new_pos, axis=0).astype(np.float32),
+    np.concatenate(new_norm, axis=0).astype(np.float32),
+    np.concatenate(new_uv, axis=0).astype(np.float32),
+    new_faces.astype(np.uint32),
+    cur,
+  )
 
 
 def image_to_glb(
@@ -571,12 +1120,12 @@ def image_to_glb(
         'Could not extract a surface — try a clearer subject photo with a simple background.'
       )
 
-    min_gx = max(0, int(ox.min()) - 1)
-    max_gx = min(resolution - 1, int(ox.max()) + 1)
-    min_gy = max(0, int(oy.min()) - 1)
-    max_gy = min(resolution - 1, int(oy.max()) + 1)
-    min_gz = max(0, int(oz.min()) - 1)
-    max_gz = min(resolution - 1, int(oz.max()) + 1)
+    min_gx = max(0, int(ox.min()) - 2)
+    max_gx = min(resolution - 1, int(ox.max()) + 2)
+    min_gy = max(0, int(oy.min()) - 2)
+    max_gy = min(resolution - 1, int(oy.max()) + 2)
+    min_gz = max(0, int(oz.min()) - 2)
+    max_gz = min(resolution - 1, int(oz.max()) + 2)
 
     bnx = max_gx - min_gx + 1
     bny = max_gy - min_gy + 1
@@ -621,6 +1170,7 @@ def image_to_glb(
 
   if on_progress:
     on_progress('mesh', 84, 'Extracting & smoothing mesh…')
+  sub_vol = smooth_volume_binomial(sub_vol)
   positions, faces = marching_cubes_box(
     sub_vol, bnx, bny, bnz, ISO, min_x, min_y, min_z, step_fine
   )
@@ -629,8 +1179,9 @@ def image_to_glb(
       'Could not extract a surface — try a clearer subject photo with a simple background.'
     )
 
-  # Light non-shrinking Taubin smooth suppresses stair-stepping while keeping sharp spikes/tails.
-  positions = taubin_smooth(positions, faces, iterations=2)
+  positions, faces = keep_main_components(positions, faces, min_ratio=0.01)
+  positions = taubin_smooth(positions, faces, iterations=6)
+  positions = bilateral_normal_smooth(positions, faces, normal_iters=4, pos_iters=4, sigma_s=0.35)
 
   if on_progress:
     on_progress('color', 90, 'Colouring mesh vertices…')
@@ -645,24 +1196,16 @@ def image_to_glb(
     if on_progress:
       on_progress(
         'color',
-        90 + int(end / max(1, vert_count) * 8),
+        90 + int(end / max(1, vert_count) * 6),
         f'Colouring vertices… {int(end / max(1, vert_count) * 100)}%',
       )
 
-  colors = _project_front_colors(positions, faces, colors, proj_rgb, proj_alpha)
-
-  # Convert TripoSR (+X front, +Y right, +Z up) -> glTF / Three.js Y-up (+Z front)
-  # via cyclic proper rotation (x, y, z) -> (y, z, x) (det = +1, preserves winding),
-  # then center and normalize max dimension to ~1.6 units (matching browser viewer).
-  positions = positions[:, [1, 2, 0]].astype(np.float32, copy=True)
-  bmin = positions.min(axis=0)
-  bmax = positions.max(axis=0)
-  center = (bmin + bmax) * 0.5
-  max_dim = float(max((bmax - bmin).max(), 1e-6))
-  positions = ((positions - center) * (1.6 / max_dim)).astype(np.float32)
-
-  colors_linear = _srgb_to_linear(colors)
-  glb = _encode_glb(positions, colors_linear, faces)
+  if on_progress:
+    on_progress('color', 97, 'Baking 1024² UV texture & crevice shading…')
+  pos_out, norm_out, uv_out, faces_out, atlas_srgb = _bake_textured_mesh(
+    positions, faces, colors, proj_rgb, proj_alpha, atlas_size=1024
+  )
+  glb = _encode_textured_glb(pos_out, norm_out, uv_out, faces_out, atlas_srgb, roughness=0.58)
 
   if on_progress:
     on_progress('done', 100, 'GLB ready')
