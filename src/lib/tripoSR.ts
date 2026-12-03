@@ -121,7 +121,7 @@ function mapOrtError(err: unknown): Error {
   const raw = err instanceof Error ? err.message : String(err)
   if (/worker not ready/i.test(raw)) {
     return new Error(
-      'ONNX Runtime was already started without a proxy worker. Refresh the page and try On-device 3D again — or use Cloud GLB.',
+      'ONNX Runtime was already started without a proxy worker. Refresh the page and try On-device 3D again.',
     )
   }
   if (err instanceof Error) return err
@@ -302,7 +302,7 @@ export async function generateTripoMesh(
 
   if (!canRunTripoSR(profile)) {
     throw new Error(
-      'Full 3D mesh needs more memory on this device. Try Cloud GLB or Local server 3D.',
+      'Full 3D mesh needs more memory on this device. Try Depth parallax instead.',
     )
   }
 

@@ -22,7 +22,7 @@ export interface DeviceProfile {
   useTiledDepth: boolean
   /**
    * On iOS, defer loading Depth Anything V2 until the user explicitly requests
-   * Depth parallax so On-device 3D / Cloud GLB start with 0 MB of depth WASM.
+   * Depth parallax so On-device 3D starts with 0 MB of depth WASM.
    */
   lazyDepth: boolean
   /**

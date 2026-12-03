@@ -1,12 +1,12 @@
 # Photo3D
 
-Client-first SPA: upload a photo → on-device monocular depth preview → full 360° **On-device 3D** (TripoSR 256³) or **Cloud GLB** via Hunyuan3D-2 on Hugging Face (free Space, photo uploaded) → orbit 360° → save a PNG / **Download GLB**.
+Client-only SPA: upload a photo → on-device monocular depth preview → full 360° **On-device 3D** (TripoSR 256³) → orbit 360° → save a PNG / **Download GLB**.
 
-Optional **local GLB API** (`server/`) runs the same TripoSR ONNX path on a Mac Mini / LAN host (`POST /v1/image-to-glb`) so any device on your LAN can generate 3D without uploading to Hugging Face.
+Optional standalone **local GLB API** (`server/`) runs the same TripoSR ONNX path on a Mac Mini / LAN host (`POST /v1/image-to-glb`) for CLI / local developer workflows.
 
 **Live:** [https://zkaibin.github.io/website/](https://zkaibin.github.io/website/) (project site — Vite `base` is `/website/`)
 
-**Privacy:** on-device depth and on-device 3D never leave the browser. Cloud GLB is opt-in.
+**Privacy:** 100% in-browser — depth estimation, 3D mesh generation, and 3DGS virtual space reconstruction run on-device and never upload your photos or videos.
 
 ## Deploy (GitHub Pages)
 
@@ -19,7 +19,7 @@ No custom domain. Project site URL: https://zkaibin.github.io/website/ (not `zka
 ## Stack
 
 - Vite + React + TypeScript
-- Three.js (OrbitControls + parallax depth preview + solid TripoSR mesh + GLB loader)
+- Three.js (OrbitControls + parallax depth preview + solid TripoSR mesh)
 - Transformers.js + ONNX Runtime Web (WebGPU when available, WASM fallback)
 - Depth Anything V2 (single-pass on desktop; serialized coarse + overlapping fine tiles on iPhone Safari)
 - BiRefNet Lite / U²-Net-p ONNX for TripoSR subject cutout
@@ -37,13 +37,13 @@ No custom domain. Project site URL: https://zkaibin.github.io/website/ (not `zka
 To preserve desktop quality (518px depth detail + 256³ TripoSR mesh) under iPhone Safari / iOS Chrome's WebKit jetsam limit:
 
 - **Ephemeral per-stage Web Workers (`src/workers/`)**: Runs Depth Anything V2, subject matte (BiRefNet Lite / U²-Net-p), TripoSR encoder, and TripoSR decoder each inside its own dedicated Web Worker and calls `worker.terminate()` immediately afterward. Because WebAssembly linear memory never shrinks inside a living instance, terminating each worker is the only way WebKit unmaps 100% of that model's WASM heap before the next stage allocates.
-- **Lazy depth on iOS**: Photo upload opens a zero-WebGL, zero-ML 2D preview so **On-device 3D** and **Cloud GLB** start with 0 MB of depth WASM. Users can still opt in to **Depth parallax** (5-chunk tiled depth inside an isolated worker).
+- **Lazy depth on iOS**: Photo upload opens a zero-WebGL, zero-ML 2D preview so **On-device 3D** starts with 0 MB of depth WASM. Users can still opt in to **Depth parallax** (5-chunk tiled depth inside an isolated worker).
 - **Tiled depth estimation (`depthTiling.ts`)**: Runs a global coarse pass (`<=336px`, ~5.6× smaller ViT attention peak than 518px) followed by overlapping fine tiles aligned with least-squares affine scale/shift and raised-cosine feather blending.
 - **Single-buffer binary downloads (`memory.ts`)**: Streams large ONNX weights directly into one pre-allocated `Uint8Array(Content-Length)`, eliminating the 2× chunk-concatenation peak (~461 MB saved on TripoSR, ~94 MB saved on BiRefNet).
 - **Watertight Z-slab 256³ marching cubes (`marchingCubes.ts`)**: Streams fine 256³ density refinement and marching cubes in 16-slice Z-slabs (~4.4 MB slab vs ~67 MB full volume) with a sliding 2-slice topological integer vertex cache (<100 KB vs ~150 MB string map), producing a bit-for-bit identical 256³ mesh.
 - **Crash-resume breadcrumb & `?debug=1` HUD (`diagnostics.ts`, `DebugOverlay.tsx`)**: Persists the active stage to `localStorage` before each heavy step so an OS tab kill shows **"Last run crashed at: `<stage>`"** on reload with a copyable report. Append `?debug=1` to view the live stage, active/terminated worker, EP, and available memory signals (`?ep=webgpu` / `?ep=wasm` overrides execution provider for testing).
 - **In-browser Q-chunked attention rewrite (`onnxAttentionChunker.ts`)**: `cgb/triposr-onnx-webgpu` (`triplane_q8.onnx`) ships 44 unfused `MatMul → Softmax → MatMul` attention blocks over `16 × 3072 × 3072` fp32 tensors (two 604 MB matrices live simultaneously, pushing WASM inference to **1,757 MB**). Before creating the encoder session on WASM/iOS, Photo3D rewrites the 0.84 MB protobuf in memory (~75 ms, touching 0 bytes of the 461 MB external weight file) to split queries into 32 uniform chunks (`3072 / 32 = 96` tokens/chunk, 18.8 MB/tensor), cutting measured `tripo:encoder:infer` WASM peak from **1,757 MB → 962 MB** (~5e-7 numerical parity with desktop).
-- **Measured ORT WASM peaks**: `U²-Net-p` on iOS = **219 MB** WASM (desktop keeps `BiRefNet Lite`, which takes 2,138 MB in WASM); Q-chunked `triplane_q8` = **515 MB** session / **962 MB** inference peak (lower than the ~1.05 GB `create-session` peak with 461 MB external data); `decoder.onnx` + Z-slab 256³ MC = **~80 MB**. **Cloud GLB** and **Local server 3D** remain one tap away for lower-RAM iPhones.
+- **Measured ORT WASM peaks**: `U²-Net-p` on iOS = **219 MB** WASM (desktop keeps `BiRefNet Lite`, which takes 2,138 MB in WASM); Q-chunked `triplane_q8` = **515 MB** session / **962 MB** inference peak (lower than the ~1.05 GB `create-session` peak with 461 MB external data); `decoder.onnx` + Z-slab 256³ MC = **~80 MB**.
 
 Attribution: [Depth Anything V2](https://github.com/DepthAnything/Depth-Anything-V2) (Apache-2.0); [BiRefNet](https://github.com/ZhengPeng7/BiRefNet) (MIT); [U²-Net](https://github.com/xuebinqin/U-2-Net) (Apache-2.0); [TripoSR](https://github.com/VAST-AI-Research/TripoSR) / [cgb/triposr-onnx-webgpu](https://huggingface.co/cgb/triposr-onnx-webgpu) (MIT / Apache-2.0); ONNX ports by onnx-community / studioludens / edgetools / cgb.
 
@@ -65,15 +65,6 @@ npm run build
 npm run preview
 ```
 
-### Cloud GLB (free Hugging Face Space)
-
-1. After depth preview, click **Cloud GLB (free)**.
-2. Photo is **uploaded** to the public [`tencent/Hunyuan3D-2`](https://huggingface.co/spaces/tencent/Hunyuan3D-2) Space (Gradio queue, no API key).
-3. When done, orbit the GLB full 360°; **Download GLB** saves the file locally.
-4. Cancel anytime keeps the local view.
-
-Privacy: this path leaves the browser. HF Space queues / ZeroGPU limits apply. Hunyuan community license — check before commercial use.
-
 ### On-device 3D model (TripoSR)
 
 Same ONNX weights everywhere (`cgb/triposr-onnx-webgpu`, ~485 MB):
@@ -87,11 +78,11 @@ Same ONNX weights everywhere (`cgb/triposr-onnx-webgpu`, ~485 MB):
 An isolated feature tab (**Video / Live Photo → 3D Space** / `?mode=space`, lazy-loaded so the existing single-photo pipeline stays untouched):
 
 1. Drop a short panning video (`.mp4` / `.mov` / `.webm`), an Apple Live Photo pair (`.heic` + `.mov` from Files/Finder), a multi-angle photo burst, or an existing 3DGS file (`.ply` / `.spz` / `.sog` / `.splat` / `.ksplat` / `.rad`) — or click **Try sample 3DGS space** for an instant on-device walkthrough.
-2. Client-side Laplacian sharpness scoring selects the crispest keyframes in the browser before any upload, and inspects HEIC boxes for Apple auxiliary depth metadata.
-3. Click **On-device 3DGS (private)** to run [`onnx-community/depth-anything-v3-small`](https://huggingface.co/onnx-community/depth-anything-v3-small) (~100 MB, Apache-2.0, cached locally) inside an isolated ephemeral Web Worker (WebGPU on desktop, WASM on iOS Safari — freed immediately when done). It jointly predicts multi-view camera poses, intrinsics, depth, and confidence, then synthesizes surface-aligned anisotropic 3D Gaussian Splats (`.ply`) with voxel fusion and zero IP quota limits. **Cloud 3DGS (HF Space)** remains available as an optional alternative via [`depth-anything/depth-anything-3`](https://huggingface.co/spaces/depth-anything/depth-anything-3).
+2. Client-side Laplacian sharpness scoring selects the crispest keyframes in the browser and inspects HEIC boxes for Apple auxiliary depth metadata.
+3. Click **On-device 3DGS (private)** to run [`onnx-community/depth-anything-v3-small`](https://huggingface.co/onnx-community/depth-anything-v3-small) (~100 MB, Apache-2.0, cached locally) inside an isolated ephemeral Web Worker (WebGPU on desktop, WASM on iOS Safari — freed immediately when done). It jointly predicts multi-view camera poses, intrinsics, depth, and confidence, then synthesizes surface-aligned anisotropic 3D Gaussian Splats (`.ply`) with voxel fusion entirely in your browser.
 4. Explore the space in real time via [`@sparkjsdev/spark`](https://github.com/sparkjsdev/spark/) (WebGL2) with first-person **Walk / Fly** (`WASD`, `Q`/`E`, drag-to-look, double-click teleport, mobile thumbstick + gyro), **Orbit** toggle, **Auto tour**, **Flip up**, and **Download PLY / SPZ** export.
 
-### Local GLB API (Mac Mini / LAN)
+### Local GLB API (optional standalone dev server in `server/`)
 
 Run TripoSR ONNX on an always-on machine (Apple Silicon uses CoreML via onnxruntime — **not** CUDA):
 

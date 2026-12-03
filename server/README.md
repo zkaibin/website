@@ -81,4 +81,3 @@ launchctl load ~/Library/LaunchAgents/com.photo3d.glb-api.plist
 - First request downloads ~485 MB of ONNX weights.
 - Densify is intentionally tiled / slow (same as the browser path). Prefer `resolution=96` first.
 - Subject matte is a lightweight heuristic; for people/complex scenes, crop tightly or use a clean background.
-- For the free **cloud** GLB path (HF Space), use the website UI instead — that uploads the photo off-device.

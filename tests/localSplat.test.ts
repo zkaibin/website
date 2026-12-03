@@ -4,12 +4,13 @@ import {
   basisToQuaternion,
   depthViewsToGaussianPly,
   invertAffine44,
+  isPlyOpenGlYUp,
+  parsePlyVertexCount,
 } from '../src/space/depthViewsToGaussianPly'
 import {
   planLocalSplatBudget,
   selectUniformIndices,
 } from '../src/space/localSplat'
-import { isPlyOpenGlYUp, parsePlyVertexCount } from '../src/space/cloudSplat'
 
 describe('invertAffine44 & basisToQuaternion', () => {
   it('inverts a rigid rotation + translation matrix accurately', () => {
@@ -132,5 +133,24 @@ describe('planLocalSplatBudget & selectUniformIndices', () => {
     assert.deepEqual(selectUniformIndices(16, 6), [0, 3, 6, 9, 12, 15])
     assert.deepEqual(selectUniformIndices(4, 8), [0, 1, 2, 3])
     assert.deepEqual(selectUniformIndices(5, 1), [2])
+  })
+})
+
+describe('PLY header helpers', () => {
+  it('reads element vertex count and OpenGL Y-up comment from PLY headers', () => {
+    const opencvHeader = new TextEncoder().encode(
+      'ply\nformat binary_little_endian 1.0\nelement vertex 418920\nproperty float x\nend_header\n',
+    )
+    assert.equal(parsePlyVertexCount(opencvHeader), 418920)
+    assert.equal(isPlyOpenGlYUp(opencvHeader), false)
+
+    const openglHeader = new TextEncoder().encode(
+      'ply\nformat binary_little_endian 1.0\ncomment coordinate_system opengl_y_up\nelement vertex 1024\nend_header\n',
+    )
+    assert.equal(parsePlyVertexCount(openglHeader), 1024)
+    assert.equal(isPlyOpenGlYUp(openglHeader), true)
+
+    assert.equal(parsePlyVertexCount(new Uint8Array([1, 2, 3, 4])), undefined)
+    assert.equal(isPlyOpenGlYUp(new Uint8Array([1, 2, 3, 4])), false)
   })
 })
