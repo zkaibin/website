@@ -82,6 +82,15 @@ Same ONNX weights everywhere (`cgb/triposr-onnx-webgpu`, ~485 MB):
 2. Subject cutout (BiRefNet Lite with U²-Net-p fallback) → mid-grey 0.85 framing → triplane encode → adaptive coarse/mid shell → serialized Z-slab 256³ marching cubes → Taubin smooth → chunked vertex colour → depth-gated front colour projection.
 3. Orbit freely (full 360°). **Download GLB** exports the mesh.
 
+### 3D Space — Video / Live Photo → 3D Gaussian Splatting (3DGS)
+
+An isolated feature tab (**Video / Live Photo → 3D Space** / `?mode=space`, lazy-loaded so the existing single-photo pipeline stays untouched):
+
+1. Drop a short panning video (`.mp4` / `.mov` / `.webm`), an Apple Live Photo pair (`.heic` + `.mov` from Files/Finder), a multi-angle photo burst, or an existing 3DGS file (`.ply` / `.spz` / `.sog` / `.splat` / `.ksplat` / `.rad`) — or click **Try sample 3DGS space** for an instant on-device walkthrough.
+2. Client-side Laplacian sharpness scoring selects the crispest keyframes in the browser before any upload, and inspects HEIC boxes for Apple auxiliary depth metadata.
+3. Opt in to **Build 3DGS Space (free cloud)** to send the extracted keyframes to the public [`depth-anything/depth-anything-3`](https://huggingface.co/spaces/depth-anything/depth-anything-3) Space (Apache-2.0, ZeroGPU), which recovers camera poses and dense multi-view 3D geometry; the browser synthesizes a standard 3DGS `.ply` with adaptive splat scales and camera trajectory.
+4. Explore the space in real time via [`@sparkjsdev/spark`](https://github.com/sparkjsdev/spark/) (WebGL2) with first-person **Walk / Fly** (`WASD`, `Q`/`E`, drag-to-look, double-click teleport, mobile thumbstick + gyro), **Orbit** toggle, **Auto tour**, **Flip up**, and **Download PLY / SPZ** export.
+
 ### Local GLB API (Mac Mini / LAN)
 
 Run TripoSR ONNX on an always-on machine (Apple Silicon uses CoreML via onnxruntime — **not** CUDA):

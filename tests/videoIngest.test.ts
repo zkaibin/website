@@ -1,0 +1,129 @@
+import { describe, it } from 'node:test'
+import assert from 'node:assert/strict'
+import {
+  classifyUploadBatch,
+  computeFrameSharpness,
+  detectSplatFileKind,
+  inspectHeicBytes,
+  selectSharpestFrameIndices,
+} from '../src/space/videoIngest'
+
+function asciiBytes(s: string): Uint8Array {
+  return new TextEncoder().encode(s)
+}
+
+describe('detectSplatFileKind', () => {
+  it('detects PLY, SPZ, SOG/ZIP, and RAD from leading magic bytes', () => {
+    assert.equal(detectSplatFileKind(asciiBytes('ply\nformat binary'), 'x.bin'), 'ply')
+    assert.equal(
+      detectSplatFileKind(new Uint8Array([0x1f, 0x8b, 0x08, 0x00]), 'room.spz'),
+      'spz',
+    )
+    assert.equal(
+      detectSplatFileKind(new Uint8Array([0x50, 0x4b, 0x03, 0x04]), 'scene.sog'),
+      'sog',
+    )
+    assert.equal(detectSplatFileKind(asciiBytes('RAD\0header'), 'world.rad'), 'rad')
+  })
+
+  it('falls back to extension for headerless .splat and .ksplat formats', () => {
+    const zeros = new Uint8Array(16)
+    assert.equal(detectSplatFileKind(zeros, 'garden.splat'), 'splat')
+    assert.equal(detectSplatFileKind(zeros, 'studio.ksplat'), 'ksplat')
+    assert.equal(detectSplatFileKind(zeros, 'clip.mov'), null)
+  })
+})
+
+describe('inspectHeicBytes', () => {
+  it('detects HEIC ftyp brand, Apple auxiliary depth map, and HDR gain map', () => {
+    const header = new Uint8Array([
+      0x00, 0x00, 0x00, 0x18, // box size 24
+      0x66, 0x74, 0x79, 0x70, // "ftyp"
+      0x68, 0x65, 0x69, 0x63, // "heic"
+      0x00, 0x00, 0x00, 0x00, // minor version
+      0x6d, 0x69, 0x66, 0x31, // "mif1"
+      0x68, 0x65, 0x69, 0x63, // "heic"
+    ])
+    const meta = asciiBytes(
+      '...urn:mpeg:mpegB:cicp:systems:auxiliary:depth...urn:com:apple:photo:2020:aux:hdrgainmap...ContentIdentifier...',
+    )
+    const full = new Uint8Array(header.length + meta.length)
+    full.set(header, 0)
+    full.set(meta, header.length)
+
+    const info = inspectHeicBytes(full)
+    assert.equal(info.isHeic, true)
+    assert.ok(info.brands.includes('heic'))
+    assert.equal(info.hasDepthAux, true)
+    assert.equal(info.hasHdrGainMap, true)
+    assert.equal(info.hasContentIdentifier, true)
+  })
+
+  it('reports non-HEIC files cleanly', () => {
+    const jpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46])
+    const info = inspectHeicBytes(jpeg)
+    assert.equal(info.isHeic, false)
+    assert.equal(info.hasDepthAux, false)
+  })
+})
+
+describe('classifyUploadBatch', () => {
+  it('pairs Apple Live Photo .HEIC + .MOV files and flags embedded depth', async () => {
+    const heicBytes = new Uint8Array([
+      0x00, 0x00, 0x00, 0x14, 0x66, 0x74, 0x79, 0x70, 0x68, 0x65, 0x69, 0x63,
+      0x00, 0x00, 0x00, 0x00, 0x6d, 0x69, 0x66, 0x31,
+      ...asciiBytes('urn:mpeg:mpegB:cicp:systems:auxiliary:depth'),
+    ])
+    const heic = new File([heicBytes], 'IMG_1024.HEIC', { type: 'image/heic' })
+    const mov = new File([new Uint8Array(32)], 'IMG_1024.MOV', {
+      type: 'video/quicktime',
+    })
+
+    const summary = await classifyUploadBatch([heic, mov])
+    assert.equal(summary.kind, 'live-photo')
+    assert.equal(summary.livePhotoPaired, true)
+    assert.equal(summary.heicInfo?.hasDepthAux, true)
+    assert.equal(summary.videoFile?.name, 'IMG_1024.MOV')
+  })
+
+  it('routes existing .ply files directly to splat viewing', async () => {
+    const ply = new File(
+      [asciiBytes('ply\nformat binary_little_endian 1.0\nelement vertex 10\nend_header\n')],
+      'living-room.ply',
+      { type: 'application/octet-stream' },
+    )
+    const summary = await classifyUploadBatch([ply])
+    assert.equal(summary.kind, 'splat')
+    assert.equal(summary.splatFormat, 'ply')
+  })
+})
+
+describe('frame sharpness & temporal bin selection', () => {
+  it('scores crisp checkerboard edges much higher than a uniform/blurred frame', () => {
+    const w = 32
+    const h = 32
+    const flat = new Uint8ClampedArray(w * h * 4).fill(128)
+    const sharp = new Uint8ClampedArray(w * h * 4)
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const v = (x + y) % 2 === 0 ? 240 : 20
+        const i = (y * w + x) * 4
+        sharp[i] = v
+        sharp[i + 1] = v
+        sharp[i + 2] = v
+        sharp[i + 3] = 255
+      }
+    }
+
+    const flatScore = computeFrameSharpness(flat, w, h)
+    const sharpScore = computeFrameSharpness(sharp, w, h)
+    assert.equal(flatScore, 0)
+    assert.ok(sharpScore > 1000, `expected sharp score > 1000, got ${sharpScore}`)
+  })
+
+  it('picks the sharpest candidate index from each temporal bin', () => {
+    const scores = [5, 42, 10, 8, 95, 12, 3, 7, 88, 14]
+    const chosen = selectSharpestFrameIndices(scores, 3)
+    assert.deepEqual(chosen, [1, 4, 8])
+  })
+})
