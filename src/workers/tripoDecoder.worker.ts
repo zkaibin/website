@@ -17,6 +17,7 @@ import {
   taubinSmoothAsync,
 } from '../lib/marchingCubes'
 import { fetchBinarySingleBuffer, settleMemory, yieldToBrowser } from '../lib/memory'
+import { smoothHeadDeform, type HeadDeformInput } from '../lib/headDeform'
 
 export interface TripoDecoderRequest {
   triplaneData: Float32Array
@@ -24,6 +25,7 @@ export interface TripoDecoderRequest {
   batchSize: number
   slabCells: number
   profile: DeviceProfile
+  headDeform?: HeadDeformInput
 }
 
 export interface TripoDecoderResult {
@@ -211,7 +213,7 @@ async function decodeBatch(
 }
 
 ctx.onmessage = async (ev: MessageEvent<TripoDecoderRequest>) => {
-  const { triplaneData, resolution, batchSize, slabCells, profile } = ev.data
+  const { triplaneData, resolution, batchSize, slabCells, profile, headDeform } = ev.data
   const constrained = profile.isIOS || profile.isMobile || profile.preferFallback
   const useGpu =
     !profile.forceWasmML && profile.hasWebGPU && !profile.webgpuSoftware
@@ -621,6 +623,15 @@ ctx.onmessage = async (ev: MessageEvent<TripoDecoderRequest>) => {
       0.35,
       constrained ? () => yieldToBrowser(8) : undefined,
     )
+    if (headDeform) {
+      smoothHeadDeform(
+        mesh.positions,
+        mesh.indices,
+        headDeform.projAlpha,
+        headDeform.projSize,
+        headDeform.contourUv,
+      )
+    }
 
     const vertCount = mesh.positions.length / 3
     postStage('tripo:decoder:color', `Colouring ${vertCount.toLocaleString()} vertices`, ep)

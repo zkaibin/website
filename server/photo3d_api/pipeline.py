@@ -18,7 +18,7 @@ from typing import Callable
 
 import numpy as np
 import onnxruntime as ort
-from PIL import Image, ImageOps
+from PIL import Image, ImageDraw, ImageOps
 
 from .marching_cubes import (
   bilateral_normal_smooth,
@@ -27,6 +27,7 @@ from .marching_cubes import (
   smooth_volume_binomial,
   taubin_smooth,
 )
+from .face import FaceLandmarks, detect_face_landmarks
 from .preprocess import prepare_tripo_bundle
 
 HF = 'https://huggingface.co'
@@ -552,6 +553,23 @@ def _smoothstep(e0: float, e1: float, val: np.ndarray) -> np.ndarray:
 def _align_front_camera(
   positions: np.ndarray, proj_alpha: np.ndarray, cam_d: float = 1.9
 ) -> tuple[np.ndarray, np.ndarray]:
+  u, v, _ = _align_front_params(positions, proj_alpha, cam_d)
+  return u, v
+
+
+def _project_front(
+  positions: np.ndarray, params: tuple[float, float, float], cam_d: float = 1.9
+) -> tuple[np.ndarray, np.ndarray]:
+  sc, du, dv = params
+  denom = np.maximum(0.25, cam_d - positions[:, 0])
+  u_raw = positions[:, 1] / denom
+  v_raw = -positions[:, 2] / denom
+  return (u_raw * sc + du).astype(np.float32), (v_raw * sc + dv).astype(np.float32)
+
+
+def _align_front_params(
+  positions: np.ndarray, proj_alpha: np.ndarray, cam_d: float = 1.9
+) -> tuple[np.ndarray, np.ndarray, tuple[float, float, float]]:
   denom = np.maximum(0.25, cam_d - positions[:, 0])
   u_raw = positions[:, 1] / denom
   v_raw = -positions[:, 2] / denom
@@ -614,7 +632,147 @@ def _align_front_camera(
             best = (sc, du_b + ddu * step_d, dv_b + ddv * step_d)
 
   sc, du, dv = best
-  return (u_raw * sc + du).astype(np.float32), (v_raw * sc + dv).astype(np.float32)
+  return (
+    (u_raw * sc + du).astype(np.float32),
+    (v_raw * sc + dv).astype(np.float32),
+    (float(sc), float(du), float(dv)),
+  )
+
+
+HEAD_TARGET_RES = 512
+HEAD_DEFORM_LAMBDA = 1.0
+HEAD_DEFORM_MAX_MOVE = 0.05
+HEAD_DEFORM_ITERS = 400
+
+
+EAR_CHROMA_KEEP = 0.3
+
+
+def _ear_zones(contour_uv: np.ndarray) -> list[tuple[float, float, float, float]]:
+  """Ear ellipses (cx, cy, rx, ry) in projection UV, placed outward from the contour's widest points."""
+  c = contour_uv[:33]
+  fw = float(c[:, 0].max() - c[:, 0].min())
+  if fw <= 1e-4:
+    return []
+  zones = []
+  for idx, sgn in ((int(np.argmin(c[:, 0])), -1.0), (int(np.argmax(c[:, 0])), 1.0)):
+    zones.append((
+      float(c[idx, 0] + sgn * 0.06 * fw),
+      float(c[idx, 1] - 0.10 * fw),
+      0.10 * fw,
+      0.17 * fw,
+    ))
+  return zones
+
+
+def _ear_weight(u: np.ndarray, v: np.ndarray, zones: list[tuple[float, float, float, float]]) -> np.ndarray:
+  w = np.zeros(u.shape, dtype=np.float32)
+  for ex, ey, rx, ry in zones:
+    d2 = ((u - ex) / rx) ** 2 + ((v - ey) / ry) ** 2
+    w = np.maximum(w, np.clip((1.3 - d2) / 0.3, 0.0, 1.0).astype(np.float32))
+  return w
+
+
+def _temper_ear_chroma(
+  proj_rgb: np.ndarray, contour_uv: np.ndarray, keep: float = EAR_CHROMA_KEEP
+) -> np.ndarray:
+  """
+  Pull the chroma of photo pixels inside the ear zones toward luminance (lightness and
+  shape are kept), so a red-lit ear reads as skin.
+  """
+  zones = _ear_zones(contour_uv)
+  if not zones:
+    return proj_rgb.copy()
+  n = proj_rgb.shape[0]
+  coords = (np.arange(n, dtype=np.float32) + 0.5) / n
+  uu, vv = np.meshgrid(coords, coords)
+  weight = _ear_weight(uu, vv, zones)[..., None]
+  lum_w = np.array([0.299, 0.587, 0.114], dtype=np.float32)
+  lum = (proj_rgb @ lum_w)[..., None]
+  tempered = lum + (proj_rgb - lum) * keep
+  return np.clip(proj_rgb * (1.0 - weight) + tempered * weight, 0.0, 1.0).astype(np.float32)
+
+
+def _smooth_head_deform(
+  positions: np.ndarray,
+  faces: np.ndarray,
+  proj_alpha: np.ndarray,
+  contour_uv: np.ndarray,
+) -> np.ndarray:
+  """
+  Head outline to the photo. Head vertices that project outside the subject matte (or
+  the landmark face contour) get a goal step toward the head axis that brings them
+  inside; the goals are blended into one Laplacian-regularised displacement field, so
+  neighbours move together and no streaks form. Limbs and body are untouched.
+  """
+  pos = positions.astype(np.float32).copy()
+  _, _, params = _align_front_params(pos, proj_alpha)
+  n = HEAD_TARGET_RES
+  alpha_small = np.asarray(
+    Image.fromarray((np.clip(proj_alpha, 0, 1) * 255).astype(np.uint8)).resize(
+      (n, n), Image.Resampling.BILINEAR
+    ),
+    dtype=np.float32,
+  ) / 255.0
+  target = alpha_small >= 0.5
+  contour = contour_uv[:33]
+  poly = Image.new('L', (n, n), 0)
+  ImageDraw.Draw(poly).polygon([(float(x) * n, float(y) * n) for x, y in contour], fill=255)
+  target |= np.asarray(poly) > 0
+
+  def inside(uu: np.ndarray, vv: np.ndarray) -> np.ndarray:
+    px = np.clip(np.round(uu * (n - 1)).astype(np.int32), 0, n - 1)
+    py = np.clip(np.round(vv * (n - 1)).astype(np.int32), 0, n - 1)
+    return target[py, px]
+
+  cu0, cu1 = float(contour[:, 0].min()), float(contour[:, 0].max())
+  cv0, cv1 = float(contour[:, 1].min()), float(contour[:, 1].max())
+  u, v = _project_front(pos, params)
+  head_box = (
+    (u >= cu0 - 0.10) & (u <= cu1 + 0.10)
+    & (v >= cv0 - 0.18) & (v <= cv1 + 0.03)
+    & (pos[:, 0] > -0.15)
+  )
+  in_target = inside(u, v)
+  core = head_box & in_target
+  if not np.any(core):
+    return pos
+  centre = pos[core][:, 1:3].mean(axis=0)
+  outside_idx = np.where(head_box & ~in_target)[0]
+
+  goal = np.zeros((pos.shape[0], 2), dtype=np.float32)
+  weight = np.zeros(pos.shape[0], dtype=np.float32)
+  if outside_idx.size:
+    base = pos[outside_idx][:, 1:3]
+    step_found = np.ones(outside_idx.size, dtype=np.float32)
+    found = np.zeros(outside_idx.size, dtype=bool)
+    for s_try in np.linspace(0.01, 1.0, 60):
+      cand = pos[outside_idx].copy()
+      cand[:, 1:3] = base + s_try * (centre[None, :] - base)
+      uu, vv = _project_front(cand, params)
+      ok = inside(uu, vv) & ~found
+      step_found[ok] = s_try
+      found |= ok
+    goal[outside_idx] = step_found[:, None] * (centre[None, :] - base)
+    weight[outside_idx] = 1.0
+
+  f0, f1, f2 = faces[:, 0], faces[:, 1], faces[:, 2]
+  adj_u = np.concatenate((f0, f1, f2, f1, f2, f0)).astype(np.int64)
+  adj_v = np.concatenate((f1, f2, f0, f0, f1, f2)).astype(np.int64)
+  count = pos.shape[0]
+  deg = np.bincount(adj_u, minlength=count).astype(np.float32)
+  denom = weight[:, None] + HEAD_DEFORM_LAMBDA * deg[:, None] + 1e-9
+  d = np.zeros((count, 2), dtype=np.float32)
+  for _ in range(HEAD_DEFORM_ITERS):
+    acc = np.stack(
+      [np.bincount(adj_u, weights=d[adj_v, k], minlength=count) for k in range(2)],
+      axis=1,
+    ).astype(np.float32)
+    d = (weight[:, None] * goal + HEAD_DEFORM_LAMBDA * acc) / denom
+  mag = np.linalg.norm(d, axis=1, keepdims=True)
+  d = np.where(mag > HEAD_DEFORM_MAX_MOVE, d * HEAD_DEFORM_MAX_MOVE / np.maximum(mag, 1e-9), d)
+  pos[:, 1:3] += d.astype(np.float32)
+  return pos
 
 
 def _rasterize_zbuf(
@@ -795,6 +953,7 @@ def _bake_textured_mesh(
   proj_alpha: np.ndarray,
   atlas_size: int = 1024,
   cam_d: float = 1.9,
+  ear_zones: list[tuple[float, float, float, float]] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
   """
   Build Y-up normalized textured mesh with 10-chart depth-peeled 1024² UV atlas,
@@ -837,6 +996,12 @@ def _bake_textured_mesh(
   side_rgb = _extend_front_colors(cal_tripo, photo_v, cal_w, faces)
   side_mix = _smoothstep(0.05, 0.50, cal_w)[:, None]
   cal_tripo = (side_mix * cal_tripo + (1.0 - side_mix) * side_rgb).astype(np.float32)
+  if ear_zones:
+    ew = _ear_weight(u_front, v_front, ear_zones)[:, None]
+    lum_v = (cal_tripo @ np.array([0.299, 0.587, 0.114], dtype=np.float32))[:, None]
+    cal_tripo = (
+      cal_tripo * (1.0 - ew) + (lum_v + (cal_tripo - lum_v) * EAR_CHROMA_KEEP) * ew
+    ).astype(np.float32)
   ao_vert = _compute_crevice_ao(pos_native, faces, normals_native)
   cal_tripo_ao = np.clip(
     cal_tripo * (1.0 - 0.85 * (1.0 - ao_vert))[:, None], 0.0, 1.0
@@ -1123,10 +1288,21 @@ def image_to_glb(
 
   if on_progress:
     on_progress('prep', 74, 'Cutting out & framing subject on mid-grey…')
+  try:
+    face = detect_face_landmarks(image)
+  except Exception:  # noqa: BLE001 - face model is optional; fall back to the plain outline
+    face = None
   alpha = _estimate_matte(image)
-  tensor, proj_rgb, proj_alpha = prepare_tripo_bundle(
-    image, alpha, max_proj_size=proj_size
+  tensor, proj_rgb, proj_alpha, frame = prepare_tripo_bundle(
+    image, alpha, max_proj_size=proj_size, return_frame=True
   )
+  contour_uv = None
+  ear_zones = None
+  if face is not None:
+    x0, y0, framed = frame
+    contour_uv = (face.points - np.array([x0, y0], dtype=np.float32)) / float(framed)
+    proj_rgb = _temper_ear_chroma(proj_rgb, contour_uv)
+    ear_zones = _ear_zones(contour_uv)
 
   if on_progress:
     on_progress('encode', 78, 'Encoding triplane features…')
@@ -1256,6 +1432,8 @@ def image_to_glb(
   positions, faces = keep_main_components(positions, faces, min_ratio=0.01)
   positions = taubin_smooth(positions, faces, iterations=6)
   positions = bilateral_normal_smooth(positions, faces, normal_iters=4, pos_iters=4, sigma_s=0.35)
+  if contour_uv is not None:
+    positions = _smooth_head_deform(positions, faces, proj_alpha, contour_uv)
 
   if on_progress:
     on_progress('color', 90, 'Colouring mesh vertices…')
@@ -1277,7 +1455,7 @@ def image_to_glb(
   if on_progress:
     on_progress('color', 97, 'Baking 1024² UV texture & crevice shading…')
   pos_out, norm_out, uv_out, faces_out, atlas_srgb = _bake_textured_mesh(
-    positions, faces, colors, proj_rgb, proj_alpha, atlas_size=atlas_size
+    positions, faces, colors, proj_rgb, proj_alpha, atlas_size=atlas_size, ear_zones=ear_zones
   )
   glb = _encode_textured_glb(pos_out, norm_out, uv_out, faces_out, atlas_srgb, roughness=0.58)
 

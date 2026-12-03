@@ -83,6 +83,12 @@ export function computeSmoothVertexNormals(
   return normals
 }
 
+export interface FrontCameraParams {
+  sc: number
+  du: number
+  dv: number
+}
+
 /**
  * Find the optimal aspect-preserving front camera projection (uniform scale + du, dv)
  * maximizing 2D silhouette IoU against the subject matte on a 128² grid.
@@ -93,7 +99,7 @@ export function alignFrontCamera(
   projAlpha: Uint8Array,
   projSize: number,
   camDist = 1.9,
-): { u: Float32Array; v: Float32Array; iou: number } {
+): { u: Float32Array; v: Float32Array; iou: number; params: FrontCameraParams } {
   const vertCount = positionsNative.length / 3
   const uRaw = new Float32Array(vertCount)
   const vRaw = new Float32Array(vertCount)
@@ -147,7 +153,7 @@ export function alignFrontCamera(
       u[i] = uRaw[i]! * focal0 + 0.5
       v[i] = vRaw[i]! * focal0 + 0.5
     }
-    return { u, v, iou: 0 }
+    return { u, v, iou: 0, params: { sc: focal0, du: 0.5, dv: 0.5 } }
   }
 
   // Subsample vertices for ultra-fast IoU scoring (~12k points saturate a 128² mask).
@@ -242,7 +248,7 @@ export function alignFrontCamera(
     u[i] = uRaw[i]! * bestSc + bestDu
     v[i] = vRaw[i]! * bestSc + bestDv
   }
-  return { u, v, iou: bestIou }
+  return { u, v, iou: bestIou, params: { sc: bestSc, du: bestDu, dv: bestDv } }
 }
 
 /** Exact scanline triangle depth rasterizer (keeps maximum depth per pixel). */
@@ -709,6 +715,57 @@ function projectDirection(
  * vertex colors, and edge-decontaminated high-res projection photo, returning a
  * Y-up centered & normalized textured mesh ready for Three.js viewing and GLB export.
  */
+export const EAR_CHROMA_KEEP = 0.3
+
+export type EarZone = [cx: number, cy: number, rx: number, ry: number]
+
+/** Ear ellipses in projection UV, placed outward from the contour's widest points. */
+export function earZonesFor(contourUv: Float32Array): EarZone[] {
+  const count = Math.min(33, contourUv.length / 2)
+  if (count < 3) return []
+  let minX = Infinity
+  let maxX = -Infinity
+  let iMin = 0
+  let iMax = 0
+  for (let k = 0; k < count; k++) {
+    const x = contourUv[k * 2]!
+    if (x < minX) {
+      minX = x
+      iMin = k
+    }
+    if (x > maxX) {
+      maxX = x
+      iMax = k
+    }
+  }
+  const fw = maxX - minX
+  if (fw <= 1e-4) return []
+  const left: EarZone = [
+    contourUv[iMin * 2]! - 0.06 * fw,
+    contourUv[iMin * 2 + 1]! - 0.1 * fw,
+    0.1 * fw,
+    0.17 * fw,
+  ]
+  const right: EarZone = [
+    contourUv[iMax * 2]! + 0.06 * fw,
+    contourUv[iMax * 2 + 1]! - 0.1 * fw,
+    0.1 * fw,
+    0.17 * fw,
+  ]
+  return [left, right]
+}
+
+/** Smooth ear weight (0..1) at projection UV (u, v). */
+export function earWeight(u: number, v: number, zones: EarZone[]): number {
+  let w = 0
+  for (const [cx, cy, rx, ry] of zones) {
+    const d2 = ((u - cx) / rx) ** 2 + ((v - cy) / ry) ** 2
+    const wi = Math.max(0, Math.min(1, (1.3 - d2) / 0.3))
+    if (wi > w) w = wi
+  }
+  return w
+}
+
 export function buildTexturedMesh(params: {
   positionsNative: Float32Array
   indices: Uint32Array
@@ -718,6 +775,7 @@ export function buildTexturedMesh(params: {
   projSize: number
   atlasSize?: number
   camDist?: number
+  earZones?: EarZone[]
 }): BakedTexturedMesh {
   const {
     positionsNative,
@@ -728,6 +786,7 @@ export function buildTexturedMesh(params: {
     projSize,
     atlasSize = 1024,
     camDist = 1.9,
+    earZones = [],
   } = params
 
   const vertCount = positionsNative.length / 3
@@ -785,6 +844,19 @@ export function buildTexturedMesh(params: {
     const o = i * 3
     for (let k = 0; k < 3; k++) {
       calTripo[o + k] = mix * calibrated[o + k]! + (1 - mix) * sideRgb[o + k]!
+    }
+  }
+  if (earZones.length > 0) {
+    for (let i = 0; i < vertCount; i++) {
+      const w = earWeight(uFront[i]!, vFront[i]!, earZones)
+      if (w <= 0) continue
+      const o = i * 3
+      const lum =
+        0.299 * calTripo[o]! + 0.587 * calTripo[o + 1]! + 0.114 * calTripo[o + 2]!
+      for (let k = 0; k < 3; k++) {
+        const c = calTripo[o + k]!
+        calTripo[o + k] = c * (1 - w) + (lum + (c - lum) * EAR_CHROMA_KEEP) * w
+      }
     }
   }
   const aoVert = computeCreviceAo(positionsNative, indices, normalsNative)
