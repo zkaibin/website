@@ -681,3 +681,26 @@ export function depthViewsToGaussianPly(
     sceneRadius,
   }
 }
+
+/**
+ * Parse the `element vertex <N>` count from a binary or ASCII PLY header.
+ */
+export function parsePlyVertexCount(bytes: Uint8Array): number | undefined {
+  const headerSlice = bytes.subarray(0, Math.min(bytes.length, 4096))
+  const text = new TextDecoder('ascii', { fatal: false }).decode(headerSlice)
+  if (!text.startsWith('ply')) return undefined
+  const match = text.match(/element\s+vertex\s+(\d+)/)
+  if (!match) return undefined
+  const count = Number(match[1])
+  return Number.isFinite(count) && count > 0 ? count : undefined
+}
+
+/**
+ * Check whether a PLY header explicitly declares OpenGL +Y-up coordinates
+ * (e.g. files exported by Photo3D Space) so we don't flip them upside down.
+ */
+export function isPlyOpenGlYUp(bytes: Uint8Array): boolean {
+  const headerSlice = bytes.subarray(0, Math.min(bytes.length, 4096))
+  const text = new TextDecoder('ascii', { fatal: false }).decode(headerSlice)
+  return /comment\s+coordinate_system\s+opengl_y_up/i.test(text)
+}

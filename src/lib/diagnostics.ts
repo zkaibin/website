@@ -7,7 +7,7 @@
  * lets the next page load report the exact stage where the crash occurred.
  */
 
-export type RunKind = 'depth' | 'tripo' | 'cloud' | 'local' | 'space'
+export type RunKind = 'depth' | 'tripo' | 'space'
 export type ActiveWorkerKind =
   | 'none'
   | 'depth'

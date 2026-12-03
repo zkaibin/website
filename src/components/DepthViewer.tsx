@@ -1,7 +1,6 @@
 import { useEffect, useRef, useImperativeHandle, forwardRef } from 'react'
 import * as THREE from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
-import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js'
 import { buildDepthGeometry, createPhotoTexture } from '../lib/geometry'
 import { tripoToYUp } from '../lib/glbEncode'
@@ -28,16 +27,6 @@ export interface SolidMeshViewData {
   chunkCount?: number
 }
 
-/** Cloud / downloaded GLB (object URL). */
-export interface GlbMeshViewData {
-  objectUrl: string
-  providerLabel: string
-  providerId: string
-  byteLength: number
-  faceCount?: number
-  vertexCount?: number
-}
-
 export interface ViewerMeshData {
   /** Null when lazy depth hasn't been requested yet (zero-WebGL 2D photo preview on iOS) */
   depth: Float32Array | null
@@ -47,8 +36,6 @@ export interface ViewerMeshData {
   meshGrid: number
   /** When set, prefer solid mesh over parallax depth preview */
   solid?: SolidMeshViewData
-  /** Cloud / local GLB — preferred over solid when useGlb */
-  glb?: GlbMeshViewData
 }
 
 export interface DepthViewerHandle {
@@ -60,8 +47,6 @@ interface Props {
   mesh: ViewerMeshData
   /** Prefer TripoSR solid mesh when present */
   useSolid?: boolean
-  /** Prefer cloud/local GLB when present */
-  useGlb?: boolean
   onReady?: () => void
 }
 
@@ -75,16 +60,15 @@ interface ViewerApi {
 }
 
 const DepthViewer = forwardRef<DepthViewerHandle, Props>(function DepthViewer(
-  { mesh, useSolid = true, useGlb = true, onReady },
+  { mesh, useSolid = true, onReady },
   ref,
 ) {
   const mountRef = useRef<HTMLDivElement>(null)
   const previewCanvasRef = useRef<HTMLCanvasElement>(null)
   const apiRef = useRef<ViewerApi | null>(null)
 
-  const hasGlb = Boolean(useGlb && mesh.glb)
-  const hasSolid = Boolean(!hasGlb && useSolid && mesh.solid)
-  const needsWebGL = Boolean(hasGlb || hasSolid || mesh.depth)
+  const hasSolid = Boolean(useSolid && mesh.solid)
+  const needsWebGL = Boolean(hasSolid || mesh.depth)
 
   useImperativeHandle(ref, () => ({
     async saveView(fileName = 'photo3d-view.png') {
@@ -137,9 +121,8 @@ const DepthViewer = forwardRef<DepthViewerHandle, Props>(function DepthViewer(
     const scene = new THREE.Scene()
     scene.background = new THREE.Color(0x05080c)
 
-    const glb = useGlb && mesh.glb ? mesh.glb : null
-    const solid = !glb && useSolid && mesh.solid ? mesh.solid : null
-    const fullOrbit = Boolean(glb || solid)
+    const solid = useSolid && mesh.solid ? mesh.solid : null
+    const fullOrbit = Boolean(solid)
     const camera = new THREE.PerspectiveCamera(42, width / height, 0.05, 40)
     const defaultPos = new THREE.Vector3(
       0,
@@ -176,11 +159,7 @@ const DepthViewer = forwardRef<DepthViewerHandle, Props>(function DepthViewer(
     renderer.domElement.style.display = 'block'
     renderer.domElement.setAttribute(
       'aria-label',
-      glb
-        ? 'Photo3D GLB viewer'
-        : solid
-          ? 'Photo3D solid mesh viewer'
-          : 'Photo3D parallax viewer',
+      solid ? 'Photo3D solid mesh viewer' : 'Photo3D parallax viewer',
     )
 
     const controls = new OrbitControls(camera, renderer.domElement)
@@ -211,8 +190,6 @@ const DepthViewer = forwardRef<DepthViewerHandle, Props>(function DepthViewer(
     controls.update()
 
     const disposables: Array<{ dispose: () => void }> = []
-    let glbRoot: THREE.Object3D | null = null
-    let glbCancelled = false
 
     const addStudioLights = () => {
       if (!saveGpuMem) {
@@ -244,29 +221,7 @@ const DepthViewer = forwardRef<DepthViewerHandle, Props>(function DepthViewer(
       scene.add(rim)
     }
 
-    if (glb) {
-      addStudioLights()
-      const loader = new GLTFLoader()
-      loader.load(
-        glb.objectUrl,
-        (gltf) => {
-          if (glbCancelled) return
-          const root = gltf.scene
-          const box = new THREE.Box3().setFromObject(root)
-          const size = box.getSize(new THREE.Vector3())
-          const center = box.getCenter(new THREE.Vector3())
-          root.position.sub(center)
-          const maxDim = Math.max(size.x, size.y, size.z, 1e-6)
-          root.scale.multiplyScalar(1.6 / maxDim)
-          scene.add(root)
-          glbRoot = root
-        },
-        undefined,
-        (err) => {
-          console.error('GLB load failed', err)
-        },
-      )
-    } else if (solid) {
+    if (solid) {
       addStudioLights()
       const hasAtlas = Boolean(
         solid.uvs &&
@@ -419,20 +374,9 @@ const DepthViewer = forwardRef<DepthViewerHandle, Props>(function DepthViewer(
 
     return () => {
       alive = false
-      glbCancelled = true
       cancelAnimationFrame(frame)
       ro.disconnect()
       controls.dispose()
-      if (glbRoot) {
-        scene.remove(glbRoot)
-        glbRoot.traverse((obj) => {
-          const meshObj = obj as THREE.Mesh
-          if (meshObj.geometry) meshObj.geometry.dispose()
-          const mat = meshObj.material
-          if (Array.isArray(mat)) mat.forEach((m) => m.dispose())
-          else if (mat) mat.dispose()
-        })
-      }
       for (const d of disposables) d.dispose()
       try {
         renderer.forceContextLoss()
@@ -445,7 +389,7 @@ const DepthViewer = forwardRef<DepthViewerHandle, Props>(function DepthViewer(
       }
       apiRef.current = null
     }
-  }, [needsWebGL, mesh, useSolid, useGlb, onReady])
+  }, [needsWebGL, mesh, useSolid, onReady])
 
   if (!needsWebGL) {
     return (

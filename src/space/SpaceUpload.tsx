@@ -151,7 +151,7 @@ export default function SpaceUpload({
         <p className="privacy-note">
           On-device 3DGS (Depth Anything 3 Small ONNX, ~100 MB cached locally)
           and <code>.ply</code>/<code>.spz</code> viewing run 100% in your
-          browser with no quota limits. Cloud 3DGS is optional.
+          browser — nothing is uploaded.
         </p>
       </div>
     </section>
