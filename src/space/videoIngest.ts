@@ -443,13 +443,83 @@ function canvasToJpeg(
   })
 }
 
-function waitForEvent(
-  target: EventTarget,
-  eventName: string,
-  errorEventName: string,
+export interface SinglePassBinPlan {
+  binIndex: number
+  timestamps: number[]
+}
+
+/**
+ * Plan strictly monotonic forward timestamps grouped into `targetFrames`
+ * temporal bins, avoiding the very end of the file where iOS HEVC/MOV decoders
+ * often stall on seek.
+ */
+export function planSinglePassBins(
+  durationSec: number,
+  targetFrames: number,
+  candidatesPerBin = 2,
+): SinglePassBinPlan[] {
+  const duration = Number.isFinite(durationSec) && durationSec > 0 ? durationSec : 3.0
+  const bins = Math.max(1, Math.min(32, Math.floor(targetFrames)))
+  const perBin = Math.max(1, Math.min(3, Math.floor(candidatesPerBin)))
+
+  const startPad = Math.min(0.08, duration * 0.03)
+  const endPad = Math.min(0.14, duration * 0.05)
+  const maxUsable = Math.max(startPad, duration - endPad)
+  const span = Math.max(0.04, maxUsable - startPad)
+
+  // Avoid sub-frame seek deltas (< 35ms) that iOS Safari silently drops.
+  const minStep = 0.035
+  const effectivePerBin = span / (bins * perBin) < minStep ? 1 : perBin
+
+  const plans: SinglePassBinPlan[] = []
+  let prevTs = -1
+
+  for (let b = 0; b < bins; b++) {
+    const binStart = startPad + (span * b) / bins
+    const binEnd = startPad + (span * (b + 1)) / bins
+    const tsList: number[] = []
+    for (let c = 0; c < effectivePerBin; c++) {
+      const frac =
+        effectivePerBin === 1 ? 0.5 : (c + 0.5) / effectivePerBin
+      let t = binStart + (binEnd - binStart) * frac
+      if (bins === 1 && effectivePerBin === 1) t = startPad + span * 0.25
+      t = Math.min(maxUsable, Math.max(startPad, t))
+      if (prevTs >= 0 && t - prevTs < minStep) {
+        if (tsList.length > 0) continue
+        t = Math.min(maxUsable, prevTs + minStep)
+      }
+      if (prevTs >= 0 && t <= prevTs + 0.005) continue
+      tsList.push(Number(t.toFixed(4)))
+      prevTs = t
+    }
+    if (tsList.length > 0) {
+      plans.push({ binIndex: b, timestamps: tsList })
+    }
+  }
+
+  return plans
+}
+
+class SeekTimeoutError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'SeekTimeoutError'
+  }
+}
+
+type VideoWithFrameCallback = HTMLVideoElement & {
+  requestVideoFrameCallback?: (cb: () => void) => number
+  cancelVideoFrameCallback?: (id: number) => void
+}
+
+function waitForMetadata(
+  video: HTMLVideoElement,
   signal?: AbortSignal,
-  timeoutMs = 15_000,
+  timeoutMs = 20_000,
 ): Promise<void> {
+  if (video.readyState >= 1 && video.videoWidth > 0) {
+    return Promise.resolve()
+  }
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       reject(new DOMException('Aborted', 'AbortError'))
@@ -457,7 +527,7 @@ function waitForEvent(
     }
     const timer = window.setTimeout(() => {
       cleanup()
-      reject(new Error(`Timed out waiting for video ${eventName}.`))
+      reject(new Error('Timed out reading video metadata.'))
     }, timeoutMs)
 
     const onOk = () => {
@@ -474,20 +544,366 @@ function waitForEvent(
     }
     const cleanup = () => {
       window.clearTimeout(timer)
-      target.removeEventListener(eventName, onOk)
-      target.removeEventListener(errorEventName, onErr)
+      video.removeEventListener('loadedmetadata', onOk)
+      video.removeEventListener('loadeddata', onOk)
+      video.removeEventListener('error', onErr)
       signal?.removeEventListener('abort', onAbort)
     }
 
-    target.addEventListener(eventName, onOk, { once: true })
-    target.addEventListener(errorEventName, onErr, { once: true })
+    video.addEventListener('loadedmetadata', onOk, { once: true })
+    video.addEventListener('loadeddata', onOk, { once: true })
+    video.addEventListener('error', onErr, { once: true })
     signal?.addEventListener('abort', onAbort, { once: true })
   })
 }
 
 /**
+ * Wake AVFoundation on iOS Safari so `readyState` reaches `HAVE_CURRENT_DATA`
+ * before any `currentTime` seek is issued (otherwise iOS WebKit silently drops
+ * seeks made while paused at `HAVE_METADATA`).
+ */
+async function primeVideoDecoder(
+  video: HTMLVideoElement,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (video.readyState >= 2) return
+
+  let cleanupListeners = () => {}
+  const readyPromise = new Promise<void>((resolve) => {
+    let settled = false
+    const done = () => {
+      if (settled) return
+      settled = true
+      cleanupListeners()
+      resolve()
+    }
+    const timer = window.setTimeout(done, 1_500)
+    const onAbort = () => done()
+    cleanupListeners = () => {
+      window.clearTimeout(timer)
+      video.removeEventListener('loadeddata', done)
+      video.removeEventListener('canplay', done)
+      video.removeEventListener('playing', done)
+      signal?.removeEventListener('abort', onAbort)
+    }
+    video.addEventListener('loadeddata', done, { once: true })
+    video.addEventListener('canplay', done, { once: true })
+    video.addEventListener('playing', done, { once: true })
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+
+  try {
+    await video.play()
+  } catch {
+    cleanupListeners()
+    return
+  }
+  await readyPromise
+  try {
+    video.pause()
+  } catch {
+    /* ignore */
+  }
+}
+
+/**
+ * Wait until the browser has actually decoded & uploaded the seeked frame
+ * pixels (on iOS Safari with blob: URLs, `seeked` can fire ~60-90ms before the
+ * frame texture is available to `ctx.drawImage`).
+ */
+function waitForDecodedFrame(
+  video: HTMLVideoElement,
+  isIOS: boolean,
+  signal?: AbortSignal,
+): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve()
+      return
+    }
+    let settled = false
+    let rvfcId: number | null = null
+    const v = video as VideoWithFrameCallback
+
+    const done = () => {
+      if (settled) return
+      settled = true
+      window.clearTimeout(timer)
+      if (rvfcId !== null && typeof v.cancelVideoFrameCallback === 'function') {
+        try {
+          v.cancelVideoFrameCallback(rvfcId)
+        } catch {
+          /* ignore */
+        }
+      }
+      resolve()
+    }
+
+    // Cap wait tightly because paused videos may not invoke rVFC on every browser.
+    const delayMs = isIOS ? 95 : 40
+    const timer = window.setTimeout(done, delayMs)
+
+    if (typeof v.requestVideoFrameCallback === 'function') {
+      try {
+        rvfcId = v.requestVideoFrameCallback(() => {
+          if (isIOS) {
+            window.setTimeout(done, 16)
+          } else {
+            done()
+          }
+        })
+      } catch {
+        /* fallback to timer */
+      }
+    } else if (!isIOS) {
+      requestAnimationFrame(() => done())
+    }
+  })
+}
+
+function seekVideoTo(
+  video: HTMLVideoElement,
+  targetTime: number,
+  signal?: AbortSignal,
+  timeoutMs = 5_000,
+): Promise<void> {
+  if (video.readyState >= 2 && Math.abs(video.currentTime - targetTime) < 0.02) {
+    return Promise.resolve()
+  }
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Aborted', 'AbortError'))
+      return
+    }
+
+    let settled = false
+    const finishOk = () => {
+      if (settled) return
+      settled = true
+      cleanup()
+      resolve()
+    }
+    const finishErr = (err: Error) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(err)
+    }
+
+    const timer = window.setTimeout(() => {
+      if (!video.seeking && video.readyState >= 2) {
+        finishOk()
+      } else {
+        finishErr(new SeekTimeoutError('Timed out waiting for video seeked.'))
+      }
+    }, timeoutMs)
+
+    const poll = window.setInterval(() => {
+      if (
+        !video.seeking &&
+        video.readyState >= 2 &&
+        Math.abs(video.currentTime - targetTime) < 0.08
+      ) {
+        finishOk()
+      }
+    }, 120)
+
+    const onSeeked = () => finishOk()
+    const onTimeUpdate = () => {
+      if (
+        !video.seeking &&
+        video.readyState >= 2 &&
+        Math.abs(video.currentTime - targetTime) < 0.06
+      ) {
+        finishOk()
+      }
+    }
+    const onErr = () =>
+      finishErr(new Error('Could not decode this video in the browser.'))
+    const onAbort = () => finishErr(new DOMException('Aborted', 'AbortError'))
+
+    const cleanup = () => {
+      window.clearTimeout(timer)
+      window.clearInterval(poll)
+      video.removeEventListener('seeked', onSeeked)
+      video.removeEventListener('timeupdate', onTimeUpdate)
+      video.removeEventListener('error', onErr)
+      signal?.removeEventListener('abort', onAbort)
+    }
+
+    video.addEventListener('seeked', onSeeked, { once: true })
+    video.addEventListener('timeupdate', onTimeUpdate)
+    video.addEventListener('error', onErr, { once: true })
+    signal?.addEventListener('abort', onAbort, { once: true })
+
+    try {
+      video.currentTime = targetTime
+    } catch (err) {
+      finishErr(
+        err instanceof Error ? err : new Error('Video seek failed.'),
+      )
+    }
+  })
+}
+
+/**
+ * Fallback for iOS Safari / VFR HEVC `.MOV` clips where `video.currentTime`
+ * seeking stalls: plays the muted video inline at up to 2× speed and captures
+ * frames as playback crosses each target timestamp.
+ */
+async function extractByMutedPlayback(
+  video: HTMLVideoElement,
+  targetTimestamps: number[],
+  duration: number,
+  workCanvas: HTMLCanvasElement,
+  workCtx: CanvasRenderingContext2D,
+  scoreCanvas: HTMLCanvasElement,
+  scoreCtx: CanvasRenderingContext2D,
+  jpegQuality: number,
+  signal?: AbortSignal,
+  onProgress?: (p: IngestProgress) => void,
+): Promise<ExtractedKeyframe[]> {
+  const keyframes: ExtractedKeyframe[] = []
+  let nextIdx = 0
+  let encoding = false
+
+  video.pause()
+  try {
+    video.currentTime = 0
+  } catch {
+    /* ignore */
+  }
+  video.playbackRate = duration > 5 ? 2.0 : 1.25
+
+  onProgress?.({
+    stage: 'extract',
+    progress: 14,
+    label: 'Capturing frames via inline playback (iOS compatibility mode)…',
+  })
+
+  await video.play()
+
+  return new Promise<ExtractedKeyframe[]>((resolve, reject) => {
+    let settled = false
+    let rafId = 0
+    const maxWallMs = Math.max(15_000, Math.min(45_000, (duration / video.playbackRate) * 2500 + 8000))
+
+    const done = (err?: Error) => {
+      if (settled) return
+      settled = true
+      window.clearTimeout(wallTimer)
+      cancelAnimationFrame(rafId)
+      video.removeEventListener('ended', onEnded)
+      video.removeEventListener('error', onErr)
+      signal?.removeEventListener('abort', onAbort)
+      try {
+        video.pause()
+      } catch {
+        /* ignore */
+      }
+      if (err) {
+        disposeKeyframes(keyframes)
+        reject(err)
+      } else {
+        resolve(keyframes)
+      }
+    }
+
+    const captureCurrentFrame = async (ts: number, frameIdx: number) => {
+      encoding = true
+      try {
+        workCtx.drawImage(video, 0, 0, workCanvas.width, workCanvas.height)
+        scoreCtx.drawImage(video, 0, 0, scoreCanvas.width, scoreCanvas.height)
+        const imgData = scoreCtx.getImageData(
+          0,
+          0,
+          scoreCanvas.width,
+          scoreCanvas.height,
+        )
+        const sharpness = computeFrameSharpness(
+          imgData.data,
+          scoreCanvas.width,
+          scoreCanvas.height,
+        )
+        const blob = await canvasToJpeg(workCanvas, jpegQuality)
+        if (settled || signal?.aborted) return
+        keyframes.push({
+          index: frameIdx,
+          timestampSec: ts,
+          sharpness,
+          width: workCanvas.width,
+          height: workCanvas.height,
+          blob,
+          previewUrl: URL.createObjectURL(blob),
+          fileName: `frame_${String(frameIdx + 1).padStart(3, '0')}.jpg`,
+        })
+        const pct =
+          16 + Math.round((keyframes.length / targetTimestamps.length) * 80)
+        onProgress?.({
+          stage: 'extract',
+          progress: Math.min(96, pct),
+          label: `Capturing keyframes (${keyframes.length}/${targetTimestamps.length})…`,
+        })
+      } finally {
+        encoding = false
+      }
+    }
+
+    const step = () => {
+      if (settled) return
+      if (signal?.aborted) {
+        done(new DOMException('Aborted', 'AbortError'))
+        return
+      }
+      if (nextIdx >= targetTimestamps.length) {
+        if (!encoding) done()
+        else rafId = requestAnimationFrame(step)
+        return
+      }
+      if (
+        !encoding &&
+        video.readyState >= 2 &&
+        video.currentTime >= targetTimestamps[nextIdx] - 0.04
+      ) {
+        const idx = nextIdx
+        const ts = video.currentTime
+        nextIdx++
+        void captureCurrentFrame(ts, idx).then(() => {
+          if (!settled && nextIdx >= targetTimestamps.length) done()
+        })
+      }
+      rafId = requestAnimationFrame(step)
+    }
+
+    const onEnded = () => {
+      if (!encoding && keyframes.length > 0) {
+        done()
+      } else {
+        window.setTimeout(() => {
+          if (keyframes.length > 0) done()
+          else done(new Error('Could not capture frames during video playback.'))
+        }, 300)
+      }
+    }
+    const onErr = () => done(new Error('Video playback failed while capturing frames.'))
+    const onAbort = () => done(new DOMException('Aborted', 'AbortError'))
+    const wallTimer = window.setTimeout(() => {
+      if (keyframes.length > 0) done()
+      else done(new Error('Timed out capturing video frames.'))
+    }, maxWallMs)
+
+    video.addEventListener('ended', onEnded, { once: true })
+    video.addEventListener('error', onErr, { once: true })
+    signal?.addEventListener('abort', onAbort, { once: true })
+    rafId = requestAnimationFrame(step)
+  })
+}
+
+/**
  * Extract sharp, temporally spaced JPEG keyframes from a browser-playable
- * video file (.mp4 / .mov / .webm) without needing SharedArrayBuffer or FFmpeg.
+ * video file (.mp4 / .mov / .webm) in a single monotonic forward pass, with
+ * iOS Safari blob-URL compatibility (`preload="metadata"`, DOM attachment,
+ * AVFoundation decoder priming, and automatic muted-playback fallback).
  */
 export async function extractVideoKeyframes(
   file: File,
@@ -495,6 +911,7 @@ export async function extractVideoKeyframes(
     targetFrames?: number
     maxEdge?: number
     jpegQuality?: number
+    isIOS?: boolean
     signal?: AbortSignal
     onProgress?: (p: IngestProgress) => void
   },
@@ -502,6 +919,10 @@ export async function extractVideoKeyframes(
   const targetFrames = Math.max(2, Math.min(32, options?.targetFrames ?? 14))
   const maxEdge = options?.maxEdge ?? 768
   const jpegQuality = options?.jpegQuality ?? 0.88
+  const isIOS =
+    options?.isIOS ??
+    (typeof navigator !== 'undefined' &&
+      /iPhone|iPad|iPod/i.test(navigator.userAgent))
   const signal = options?.signal
   const onProgress = options?.onProgress
 
@@ -514,16 +935,39 @@ export async function extractVideoKeyframes(
   const videoUrl = URL.createObjectURL(file)
   const video = document.createElement('video')
   video.muted = true
+  video.defaultMuted = true
   video.playsInline = true
-  video.preload = 'auto'
-  video.crossOrigin = 'anonymous'
+  // Critical for iOS Safari blob: URLs — preload="auto" prevents byte-range frame loading!
+  // Also omit crossOrigin on blob: URLs to avoid WebKit AVFoundation seek stalls.
+  video.preload = 'metadata'
+  video.setAttribute('muted', '')
+  video.setAttribute('playsinline', '')
+  video.setAttribute('webkit-playsinline', '')
+  video.style.position = 'fixed'
+  video.style.left = '0'
+  video.style.top = '0'
+  video.style.width = '2px'
+  video.style.height = '2px'
+  video.style.opacity = '0.001'
+  video.style.pointerEvents = 'none'
+  video.style.zIndex = '-1'
+  document.body.appendChild(video)
   video.src = videoUrl
+  video.load()
 
   const workCanvas = document.createElement('canvas')
   const scoreCanvas = document.createElement('canvas')
 
   try {
-    await waitForEvent(video, 'loadedmetadata', 'error', signal, 20_000)
+    await waitForMetadata(video, signal, 20_000)
+    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
+
+    onProgress?.({
+      stage: 'inspect',
+      progress: 7,
+      label: 'Initializing video decoder…',
+    })
+    await primeVideoDecoder(video, signal)
     if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
 
     const duration =
@@ -545,86 +989,134 @@ export async function extractVideoKeyframes(
     const scoreCtx = scoreCanvas.getContext('2d', { willReadFrequently: true })
     if (!scoreCtx) throw new Error('2D canvas unavailable for blur scoring.')
 
-    // Oversample 2× candidates so each temporal bin picks its sharpest frame.
-    const candidateCount = Math.min(
-      Math.max(targetFrames * 2, targetFrames),
-      Math.max(targetFrames, Math.floor(duration * 12)),
-      48,
-    )
-    const startPad = Math.min(0.08, duration * 0.03)
-    const endPad = Math.min(0.08, duration * 0.03)
-    const span = Math.max(0.05, duration - startPad - endPad)
+    // Single monotonic forward pass: on iOS sample 1 candidate/bin for longer clips
+    // (2 for short Live Photo clips) so AVFoundation never stalls on backward seeks.
+    const candidatesPerBin = isIOS && duration > 6 ? 1 : 2
+    const binPlans = planSinglePassBins(duration, targetFrames, candidatesPerBin)
+    const totalCandidates = binPlans.reduce((n, b) => n + b.timestamps.length, 0)
 
-    const timestamps: number[] = []
-    for (let i = 0; i < candidateCount; i++) {
-      const t =
-        candidateCount === 1
-          ? startPad
-          : startPad + (span * i) / (candidateCount - 1)
-      timestamps.push(Math.min(Math.max(0, t), Math.max(0, duration - 0.02)))
-    }
-
-    const scores: number[] = []
-    for (let i = 0; i < timestamps.length; i++) {
-      if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
-      const targetTime = timestamps[i]
-      if (Math.abs(video.currentTime - targetTime) > 0.005 || i === 0) {
-        const seekDone = waitForEvent(video, 'seeked', 'error', signal, 10_000)
-        video.currentTime = targetTime
-        await seekDone
-      }
-      scoreCtx.drawImage(video, 0, 0, scoreSize.width, scoreSize.height)
-      const imgData = scoreCtx.getImageData(
-        0,
-        0,
-        scoreSize.width,
-        scoreSize.height,
-      )
-      scores.push(
-        computeFrameSharpness(imgData.data, scoreSize.width, scoreSize.height),
-      )
-      const pct = 8 + Math.round(((i + 1) / timestamps.length) * 44)
-      onProgress?.({
-        stage: 'extract',
-        progress: pct,
-        label: `Scanning video sharpness (${i + 1}/${timestamps.length})…`,
-      })
-    }
-
-    const selectedIndices = selectSharpestFrameIndices(scores, targetFrames)
     const keyframes: ExtractedKeyframe[] = []
+    let processedCandidates = 0
+    let fallbackToPlayback = false
 
-    for (let k = 0; k < selectedIndices.length; k++) {
-      if (signal?.aborted) {
-        disposeKeyframes(keyframes)
-        throw new DOMException('Aborted', 'AbortError')
+    for (let bIdx = 0; bIdx < binPlans.length; bIdx++) {
+      const bin = binPlans[bIdx]
+      let bestFrame: {
+        timestampSec: number
+        sharpness: number
+        blob: Blob
+      } | null = null
+
+      for (let cIdx = 0; cIdx < bin.timestamps.length; cIdx++) {
+        if (signal?.aborted) {
+          disposeKeyframes(keyframes)
+          throw new DOMException('Aborted', 'AbortError')
+        }
+        const ts = bin.timestamps[cIdx]
+        try {
+          const timeoutMs =
+            bIdx === 0 && cIdx === 0 ? 4_000 : isIOS ? 6_000 : 8_000
+          await seekVideoTo(video, ts, signal, timeoutMs)
+        } catch (err) {
+          if (err instanceof SeekTimeoutError) {
+            if (keyframes.length === 0 && !bestFrame) {
+              fallbackToPlayback = true
+              break
+            }
+            // Skip a single stalled GOP timestamp and continue with remaining bins
+            processedCandidates++
+            continue
+          }
+          disposeKeyframes(keyframes)
+          throw err
+        }
+
+        await waitForDecodedFrame(video, isIOS, signal)
+        if (signal?.aborted) {
+          disposeKeyframes(keyframes)
+          throw new DOMException('Aborted', 'AbortError')
+        }
+
+        scoreCtx.drawImage(video, 0, 0, scoreSize.width, scoreSize.height)
+        const imgData = scoreCtx.getImageData(
+          0,
+          0,
+          scoreSize.width,
+          scoreSize.height,
+        )
+        const sharpness = computeFrameSharpness(
+          imgData.data,
+          scoreSize.width,
+          scoreSize.height,
+        )
+
+        if (!bestFrame || sharpness >= bestFrame.sharpness) {
+          workCtx.drawImage(video, 0, 0, width, height)
+          const blob = await canvasToJpeg(workCanvas, jpegQuality)
+          bestFrame = { timestampSec: ts, sharpness, blob }
+        }
+
+        processedCandidates++
+        const pct =
+          10 + Math.round((processedCandidates / Math.max(1, totalCandidates)) * 86)
+        onProgress?.({
+          stage: 'extract',
+          progress: Math.min(96, pct),
+          label: `Extracting sharp keyframes (${keyframes.length + 1}/${binPlans.length})…`,
+        })
       }
-      const idx = selectedIndices[k]
-      const ts = timestamps[idx]
-      if (Math.abs(video.currentTime - ts) > 0.005) {
-        const seekDone = waitForEvent(video, 'seeked', 'error', signal, 10_000)
-        video.currentTime = ts
-        await seekDone
+
+      if (fallbackToPlayback) break
+
+      if (bestFrame) {
+        const frameNum = keyframes.length
+        keyframes.push({
+          index: frameNum,
+          timestampSec: bestFrame.timestampSec,
+          sharpness: bestFrame.sharpness,
+          width,
+          height,
+          blob: bestFrame.blob,
+          previewUrl: URL.createObjectURL(bestFrame.blob),
+          fileName: `frame_${String(frameNum + 1).padStart(3, '0')}.jpg`,
+        })
       }
-      workCtx.drawImage(video, 0, 0, width, height)
-      const blob = await canvasToJpeg(workCanvas, jpegQuality)
-      const previewUrl = URL.createObjectURL(blob)
-      keyframes.push({
-        index: k,
-        timestampSec: ts,
-        sharpness: scores[idx] ?? 0,
-        width,
-        height,
-        blob,
-        previewUrl,
-        fileName: `frame_${String(k + 1).padStart(3, '0')}.jpg`,
-      })
-      const pct = 54 + Math.round(((k + 1) / selectedIndices.length) * 44)
+    }
+
+    if (fallbackToPlayback) {
+      disposeKeyframes(keyframes)
+      const playbackTargets = planSinglePassBins(duration, targetFrames, 1).map(
+        (b) => b.timestamps[0],
+      )
+      const captured = await extractByMutedPlayback(
+        video,
+        playbackTargets,
+        duration,
+        workCanvas,
+        workCtx,
+        scoreCanvas,
+        scoreCtx,
+        jpegQuality,
+        signal,
+        onProgress,
+      )
+      if (captured.length === 0) {
+        throw new Error(
+          'Could not extract frames from this video on this device. Try trimming it or exporting as standard H.264 MP4.',
+        )
+      }
       onProgress?.({
-        stage: 'extract',
-        progress: pct,
-        label: `Encoding sharp keyframes (${k + 1}/${selectedIndices.length})…`,
+        stage: 'done',
+        progress: 100,
+        label: `Extracted ${captured.length} keyframes from ${duration.toFixed(1)}s clip.`,
       })
+      return { keyframes: captured, durationSec: duration }
+    }
+
+    if (keyframes.length === 0) {
+      throw new Error(
+        'Could not decode any keyframes from this video. Try a standard H.264/HEVC MP4 or MOV clip.',
+      )
     }
 
     onProgress?.({
@@ -638,6 +1130,7 @@ export async function extractVideoKeyframes(
     video.pause()
     video.removeAttribute('src')
     video.load()
+    video.remove()
     URL.revokeObjectURL(videoUrl)
     releaseCanvas(workCanvas)
     releaseCanvas(scoreCanvas)

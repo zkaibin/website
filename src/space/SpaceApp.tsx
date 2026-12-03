@@ -222,6 +222,7 @@ export default function SpaceApp({ profile, onSwitchToPhoto }: SpaceAppProps) {
             await extractVideoKeyframes(batch.videoFile, {
               targetFrames: frameBudget,
               maxEdge: highDetail ? 960 : 768,
+              isIOS: Boolean(profile?.isIOS),
               signal: ac.signal,
               onProgress: (p) => {
                 if (!ac.signal.aborted) setProgress(p)

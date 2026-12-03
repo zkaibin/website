@@ -5,6 +5,7 @@ import {
   computeFrameSharpness,
   detectSplatFileKind,
   inspectHeicBytes,
+  planSinglePassBins,
   selectSharpestFrameIndices,
 } from '../src/space/videoIngest'
 
@@ -125,5 +126,19 @@ describe('frame sharpness & temporal bin selection', () => {
     const scores = [5, 42, 10, 8, 95, 12, 3, 7, 88, 14]
     const chosen = selectSharpestFrameIndices(scores, 3)
     assert.deepEqual(chosen, [1, 4, 8])
+  })
+
+  it('plans strictly monotonic single-pass bins spaced for iOS seeking', () => {
+    const plans = planSinglePassBins(3.0, 10, 2)
+    assert.equal(plans.length, 10)
+    const flat = plans.flatMap((b) => b.timestamps)
+    assert.ok(flat.length >= 10)
+    for (let i = 1; i < flat.length; i++) {
+      assert.ok(
+        flat[i] > flat[i - 1] + 0.03,
+        `expected monotonic spacing >0.03s, got ${flat[i - 1]} -> ${flat[i]}`,
+      )
+    }
+    assert.ok(flat[flat.length - 1] <= 3.0 - 0.14 + 1e-4)
   })
 })
