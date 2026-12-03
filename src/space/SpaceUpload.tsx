@@ -87,8 +87,8 @@ export default function SpaceUpload({
             Drop video, Live Photo, or 3DGS file
           </span>
           <span className="dropzone-sub">
-            MP4 / MOV / WebM · Live Photo (.heic + .mov) · .ply / .spz / .sog /
-            .splat
+            MP4 / MOV / WebM · Live Photo (.heic/.jpg + .mov) · .ply / .spz /
+            .sog / .splat
           </span>
           <span className="dropzone-cta">Choose files</span>
         </div>

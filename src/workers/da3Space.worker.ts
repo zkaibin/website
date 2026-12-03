@@ -12,9 +12,13 @@
 
 import type { DeviceProfile } from '../lib/device'
 import { fetchBinarySingleBuffer, settleMemory } from '../lib/memory'
+import {
+  computeSafeAttentionChunks,
+  rewriteAttentionQChunks,
+} from '../lib/onnxAttentionChunker'
 
 export interface Da3SpaceProgress {
-  stage: 'download' | 'load' | 'infer' | 'synthesize' | 'done'
+  stage: 'download' | 'load' | 'infer' | 'hero-depth' | 'synthesize' | 'done'
   progress: number
   label: string
 }
@@ -25,6 +29,8 @@ export interface Da3SpaceWorkerRequest {
   numViews: number
   height: number
   width: number
+  /** Optional override for Q-chunked attention count (auto-computed if omitted) */
+  attentionChunks?: number
   profile: DeviceProfile
 }
 
@@ -35,6 +41,8 @@ export interface Da3SpaceWorkerResult {
   intrinsics: Float32Array
   device: string
   modelId: string
+  attentionChunks: number
+  rewrittenBlocks: number
 }
 
 const MODEL_ID = 'onnx-community/depth-anything-v3-small'
@@ -107,6 +115,8 @@ ctx.onmessage = async (ev: MessageEvent<Da3SpaceWorkerRequest>) => {
     profile.isIOS || profile.isMobile || profile.preferFallback
   const useGpu =
     !profile.forceWasmML && profile.hasWebGPU && !profile.webgpuSoftware
+  const targetChunks =
+    ev.data.attentionChunks ?? computeSafeAttentionChunks(width, height)
 
   let session: import('onnxruntime-web').InferenceSession | null = null
 
@@ -118,7 +128,7 @@ ctx.onmessage = async (ev: MessageEvent<Da3SpaceWorkerRequest>) => {
       label: `Loading on-device Depth Anything 3 Small (~${APPROX_MB} MB, cached locally)…`,
     })
 
-    let onnxBytes: Uint8Array | null = await fetchCachedBinary(
+    let rawOnnxBytes: Uint8Array | null = await fetchCachedBinary(
       hfUrl(ONNX_FILE),
       (r, t) => {
         const pct = 6 + Math.round((r / Math.max(1, t)) * 4)
@@ -130,15 +140,36 @@ ctx.onmessage = async (ev: MessageEvent<Da3SpaceWorkerRequest>) => {
       },
     )
 
-    postStage('da3-space:download-weights', `Loading ${DATA_FILE} (~${APPROX_MB} MB)`)
+    // Rewrite unfused ViT MatMul->Softmax->MatMul attention blocks into Q-chunks
+    // so higher-resolution multi-view inference fits safely inside iPhone Safari RAM.
+    let onnxBytes: Uint8Array | null = rawOnnxBytes
+    let rewrittenBlocks = 0
+    let activeChunks = 1
+    try {
+      const rewritten = rewriteAttentionQChunks(rawOnnxBytes, targetChunks)
+      if (rewritten.rewrittenBlocks > 0) {
+        onnxBytes = rewritten.bytes
+        rewrittenBlocks = rewritten.rewrittenBlocks
+        activeChunks = rewritten.numChunks
+      }
+    } catch {
+      onnxBytes = rawOnnxBytes
+      rewrittenBlocks = 0
+      activeChunks = 1
+    }
+
+    postStage(
+      'da3-space:download-weights',
+      `Loading ${DATA_FILE} (~${APPROX_MB} MB${rewrittenBlocks > 0 ? `, Q-chunked ${rewrittenBlocks}×${activeChunks}` : ''})`,
+    )
     let dataBytes: Uint8Array | null = await fetchCachedBinary(
       hfUrl(DATA_FILE),
       (r, t) => {
         const frac = r / Math.max(1, t)
-        const pct = 10 + Math.round(frac * 38)
+        const pct = 10 + Math.round(frac * 32)
         postProgress({
           stage: 'download',
-          progress: Math.min(48, pct),
+          progress: Math.min(42, pct),
           label:
             frac >= 0.99
               ? 'Model weights cached — initializing runtime…'
@@ -149,12 +180,12 @@ ctx.onmessage = async (ev: MessageEvent<Da3SpaceWorkerRequest>) => {
 
     postStage(
       'da3-space:create-session',
-      `Creating ORT session (${useGpu ? 'webgpu|wasm' : 'wasm'})`,
+      `Creating ORT session (${useGpu ? 'webgpu|wasm' : 'wasm'}, Q-chunks=${activeChunks})`,
       useGpu ? 'webgpu|wasm' : 'wasm',
     )
     postProgress({
       stage: 'load',
-      progress: 50,
+      progress: 44,
       label: `Preparing ${useGpu ? 'WebGPU' : 'WASM'} multi-view 3D session…`,
     })
     await settleMemory(constrained, constrained ? 90 : 8)
@@ -186,27 +217,46 @@ ctx.onmessage = async (ev: MessageEvent<Da3SpaceWorkerRequest>) => {
       return opts
     }
 
+    const createWithFallback = async (graphBytes: Uint8Array) => {
+      try {
+        const s = await ort.InferenceSession.create(
+          graphBytes,
+          makeOptions(useGpu ? ['webgpu', 'wasm'] : ['wasm']),
+        )
+        return { session: s, device: useGpu ? 'webgpu' : 'wasm' }
+      } catch (err) {
+        if (useGpu) {
+          const s = await ort.InferenceSession.create(
+            graphBytes,
+            makeOptions(['wasm']),
+          )
+          return { session: s, device: 'wasm' }
+        }
+        throw err
+      }
+    }
+
     let device: string
     try {
       try {
-        session = await ort.InferenceSession.create(
-          onnxBytes,
-          makeOptions(useGpu ? ['webgpu', 'wasm'] : ['wasm']),
-        )
-        device = useGpu ? 'webgpu' : 'wasm'
+        const created = await createWithFallback(onnxBytes)
+        session = created.session
+        device = created.device
       } catch (err) {
-        if (useGpu) {
-          session = await ort.InferenceSession.create(
-            onnxBytes,
-            makeOptions(['wasm']),
-          )
-          device = 'wasm'
+        // Defensive fallback to unrewritten graph if ORT rejects rewritten Split
+        if (rewrittenBlocks > 0 && rawOnnxBytes) {
+          rewrittenBlocks = 0
+          activeChunks = 1
+          const created = await createWithFallback(rawOnnxBytes)
+          session = created.session
+          device = created.device
         } else {
           throw err
         }
       }
     } finally {
       onnxBytes = null
+      rawOnnxBytes = null
       externalDataEntries.length = 0
     }
 
@@ -214,13 +264,13 @@ ctx.onmessage = async (ev: MessageEvent<Da3SpaceWorkerRequest>) => {
 
     postStage(
       'da3-space:infer',
-      `Running ${numViews}-view depth + pose inference (${width}×${height})`,
+      `Running ${numViews}-view depth + pose inference (${width}×${height}, Q-chunks=${activeChunks})`,
       device,
     )
     postProgress({
       stage: 'infer',
-      progress: 58,
-      label: `Estimating ${numViews}-view camera poses & depth on-device (${width}×${height}, ${device})…`,
+      progress: 50,
+      label: `Estimating ${numViews}-view camera poses & depth (${width}×${height}, ${device})…`,
     })
 
     const inputName = session.inputNames[0] ?? 'pixel_values'
@@ -273,6 +323,8 @@ ctx.onmessage = async (ev: MessageEvent<Da3SpaceWorkerRequest>) => {
       intrinsics,
       device,
       modelId: MODEL_ID,
+      attentionChunks: activeChunks,
+      rewrittenBlocks,
     }
     ctx.postMessage({ type: 'result', result }, [
       depths.buffer,

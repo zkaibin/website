@@ -3,10 +3,14 @@ import assert from 'node:assert/strict'
 import {
   classifyUploadBatch,
   computeFrameSharpness,
+  computeThumbLuma,
   detectSplatFileKind,
   inspectHeicBytes,
   planSinglePassBins,
+  selectHeroKeyframeIndex,
   selectSharpestFrameIndices,
+  selectViewsWithHeroAndParallax,
+  thumbLumaDistance,
 } from '../src/space/videoIngest'
 
 function asciiBytes(s: string): Uint8Array {
@@ -85,6 +89,21 @@ describe('classifyUploadBatch', () => {
     assert.equal(summary.livePhotoPaired, true)
     assert.equal(summary.heicInfo?.hasDepthAux, true)
     assert.equal(summary.videoFile?.name, 'IMG_1024.MOV')
+    assert.equal(summary.stillFile?.name, 'IMG_1024.HEIC')
+  })
+
+  it('pairs converted Live Photo .JPG + .MOV files as live-photo with stillFile', async () => {
+    const jpg = new File([new Uint8Array([0xff, 0xd8, 0xff, 0xe0])], 'IMG_2048.JPG', {
+      type: 'image/jpeg',
+    })
+    const mov = new File([new Uint8Array(32)], 'IMG_2048.MOV', {
+      type: 'video/quicktime',
+    })
+    const summary = await classifyUploadBatch([jpg, mov])
+    assert.equal(summary.kind, 'live-photo')
+    assert.equal(summary.livePhotoPaired, true)
+    assert.equal(summary.stillFile?.name, 'IMG_2048.JPG')
+    assert.equal(summary.videoFile?.name, 'IMG_2048.MOV')
   })
 
   it('routes existing .ply files directly to splat viewing', async () => {
@@ -140,5 +159,53 @@ describe('frame sharpness & temporal bin selection', () => {
       )
     }
     assert.ok(flat[flat.length - 1] <= 3.0 - 0.14 + 1e-4)
+  })
+})
+
+describe('Hero & parallax-aware keyframe selection', () => {
+  it('picks explicit isHero frame first, or sharpest central 30-70% frame for video clips', () => {
+    // Video clip: frame 0 and 9 are sharp boundary frames, frame 5 is sharpest in central window
+    const videoFrames = Array.from({ length: 10 }, (_, i) => ({
+      timestampSec: i * 0.3,
+      sharpness: i === 0 ? 500 : i === 5 ? 240 : i === 9 ? 450 : 100,
+    }))
+    assert.equal(selectHeroKeyframeIndex(videoFrames, { isVideoClip: true }), 5)
+
+    // Explicit Hero still photo wins regardless of sharpness
+    const withExplicit = videoFrames.map((f, i) => ({
+      ...f,
+      isHero: i === 2,
+    }))
+    assert.equal(selectHeroKeyframeIndex(withExplicit, { isVideoClip: true }), 2)
+  })
+
+  it('places Hero at index 0, rejects blurry frames, and prefers high-parallax distinct views', () => {
+    const makeThumb = (val: number) => new Uint8Array(24 * 18).fill(val)
+    const frames = [
+      { timestampSec: 0.0, sharpness: 10, thumbLuma: makeThumb(10) }, // blurry end
+      { timestampSec: 0.4, sharpness: 120, thumbLuma: makeThumb(40) }, // distinct parallax
+      { timestampSec: 0.8, sharpness: 115, thumbLuma: makeThumb(120) }, // static clone of hero
+      { timestampSec: 1.2, sharpness: 150, thumbLuma: makeThumb(120), isHero: true }, // Hero
+      { timestampSec: 1.6, sharpness: 118, thumbLuma: makeThumb(122) }, // near-static clone of hero
+      { timestampSec: 2.0, sharpness: 130, thumbLuma: makeThumb(220) }, // distinct parallax
+      { timestampSec: 2.4, sharpness: 12, thumbLuma: makeThumb(250) }, // blurry end
+    ]
+
+    const picked = selectViewsWithHeroAndParallax(frames, 3, { isVideoClip: true })
+    assert.equal(picked[0], 3, 'Hero must always be View 0')
+    assert.equal(picked.length, 3)
+    assert.ok(picked.includes(1), 'Should select crisp left-parallax view 1')
+    assert.ok(picked.includes(5), 'Should select crisp right-parallax view 5')
+    assert.ok(!picked.includes(0) && !picked.includes(6), 'Should reject motion-blurred ends')
+  })
+
+  it('computes compact thumbLuma signatures and L1 visual distance', () => {
+    const black = new Uint8ClampedArray(32 * 24 * 4)
+    const white = new Uint8ClampedArray(32 * 24 * 4).fill(255)
+    const tBlack = computeThumbLuma(black, 32, 24)
+    const tWhite = computeThumbLuma(white, 32, 24)
+    assert.equal(tBlack.length, 24 * 18)
+    assert.equal(thumbLumaDistance(tBlack, tBlack), 0)
+    assert.ok(thumbLumaDistance(tBlack, tWhite) > 0.99)
   })
 })
