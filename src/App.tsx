@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import UploadHero from './components/UploadHero'
 import ProcessOverlay from './components/ProcessOverlay'
 import DebugOverlay from './components/DebugOverlay'
@@ -47,6 +47,16 @@ import {
   type StageBreadcrumb,
 } from './lib/diagnostics'
 
+const SpaceApp = lazy(() => import('./space/SpaceApp'))
+
+type AppMode = 'photo' | 'space'
+
+function readInitialMode(): AppMode {
+  if (typeof window === 'undefined') return 'photo'
+  const m = new URLSearchParams(window.location.search).get('mode')
+  return m === 'space' ? 'space' : 'photo'
+}
+
 type AppPhase =
   | 'landing'
   | 'processing'
@@ -59,6 +69,7 @@ type AppPhase =
 const LOCAL_API_PREF_KEY = 'photo3d-local-api-url'
 
 export default function App() {
+  const [appMode, setAppMode] = useState<AppMode>(readInitialMode)
   const [phase, setPhase] = useState<AppPhase>('landing')
   const [profile, setProfile] = useState<DeviceProfile | null>(null)
   const [progress, setProgress] = useState<
@@ -837,6 +848,18 @@ export default function App() {
     setCrashBanner(null)
   }
 
+  const switchMode = useCallback((next: AppMode) => {
+    setAppMode(next)
+    try {
+      const url = new URL(window.location.href)
+      if (next === 'space') url.searchParams.set('mode', 'space')
+      else url.searchParams.delete('mode')
+      window.history.replaceState(null, '', url.toString())
+    } catch {
+      /* ignore */
+    }
+  }, [])
+
   const hasDepth = Boolean(mesh?.depth)
   const hasSolid = Boolean(mesh?.solid)
   const hasGlb = Boolean(mesh?.glb)
@@ -845,12 +868,53 @@ export default function App() {
   const canMesh = Boolean(profile && canRunTripoSR(profile))
   const showLocalApi = Boolean(normalizeLocalApiBase(localApiUrl))
 
+  if (appMode === 'space') {
+    return (
+      <div className="app">
+        {showDebug && <DebugOverlay profile={profile} phase="space" />}
+        <Suspense
+          fallback={
+            <ProcessOverlay
+              title="Loading 3D Space"
+              label="Initializing Gaussian Splatting viewer…"
+              progress={35}
+              onCancel={() => switchMode('photo')}
+            />
+          }
+        >
+          <SpaceApp
+            profile={profile}
+            onSwitchToPhoto={() => switchMode('photo')}
+          />
+        </Suspense>
+      </div>
+    )
+  }
+
   return (
     <div className="app">
       {showDebug && <DebugOverlay profile={profile} phase={phase} />}
 
       {phase === 'landing' && (
         <>
+          <nav className="mode-switch" aria-label="Feature mode">
+            <button
+              type="button"
+              className="mode-switch-btn is-active"
+              aria-current="page"
+              onClick={() => switchMode('photo')}
+            >
+              Photo → 3D Model
+            </button>
+            <button
+              type="button"
+              className="mode-switch-btn"
+              onClick={() => switchMode('space')}
+            >
+              Video / Live Photo → 3D Space
+              <span className="mode-badge">3DGS</span>
+            </button>
+          </nav>
           {crashBanner && (
             <div className="crash-banner" role="alert">
               <div className="crash-banner-text">
