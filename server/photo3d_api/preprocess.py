@@ -152,7 +152,8 @@ def prepare_tripo_bundle(
   image: Image.Image,
   alpha: np.ndarray | None = None,
   max_proj_size: int = MAX_PROJ_SIZE,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+  return_frame: bool = False,
+):
   """
   Return (tensor [1,3,512,512], proj_rgb [P,P,3], proj_alpha [P,P]) in 0..1 where
   P = min(max_proj_size, subject frame size).
@@ -221,6 +222,8 @@ def prepare_tripo_bundle(
     erode_px=max(2, round(2 * scale)),
     iters=max(16, round(16 * scale)),
   )
+  if return_frame:
+    return tensor, proj_rgb, proj_alpha, (x0, y0, framed)
   return tensor, proj_rgb, proj_alpha
 
 
