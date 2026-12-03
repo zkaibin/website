@@ -821,6 +821,23 @@ input {
   background: var(--bg1);
 }
 
+.space-thumb.is-hero {
+  border-color: var(--accent);
+}
+
+.space-hero-badge {
+  display: inline-block;
+  margin-right: 0.35rem;
+  padding: 0.05rem 0.32rem;
+  border-radius: 3px;
+  background: rgba(110, 231, 255, 0.16);
+  color: var(--accent);
+  font-size: 0.66rem;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+}
+
 .space-thumb img {
   display: block;
   width: 100%;

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import ProcessOverlay from '../components/ProcessOverlay'
 import { downloadBlob } from '../lib/capture'
 import type { DeviceProfile } from '../lib/device'
+import { releaseCanvas } from '../lib/memory'
 import SpaceUpload, { type FrameBudgetPreset } from './SpaceUpload'
 import SpaceViewer, {
   type NavMode,
@@ -12,8 +13,10 @@ import SpaceViewer, {
 import {
   classifyUploadBatch,
   disposeKeyframes,
+  extractHeroStillKeyframe,
   extractImageKeyframes,
   extractVideoKeyframes,
+  selectHeroKeyframeIndex,
   stripExtension,
   type ExtractedKeyframe,
   type IngestProgress,
@@ -49,6 +52,7 @@ interface SpaceMeta {
   byteLength?: number
   splatCount?: number
   frameCount?: number
+  heroDims?: string
   durationSec?: number
   canDownloadOriginal: boolean
   originalBlob?: Blob
@@ -83,17 +87,32 @@ export default function SpaceApp({ profile, onSwitchToPhoto }: SpaceAppProps) {
   const abortRef = useRef<AbortController | null>(null)
   const viewerRef = useRef<SpaceViewerHandle>(null)
   const keyframesRef = useRef<ExtractedKeyframe[]>([])
+  const heroStillCanvasRef = useRef<HTMLCanvasElement | null>(null)
+  const sceneSourceRef = useRef<SpaceSceneSource | null>(null)
 
   useEffect(() => {
     keyframesRef.current = keyframes
   }, [keyframes])
 
   useEffect(() => {
+    sceneSourceRef.current = sceneSource
+  }, [sceneSource])
+
+  const releaseSceneSourceCanvas = useCallback((src: SpaceSceneSource | null) => {
+    if (src && src.kind === 'file' && src.heroSurface) {
+      releaseCanvas(src.heroSurface.textureCanvas)
+    }
+  }, [])
+
+  useEffect(() => {
     return () => {
       abortRef.current?.abort()
       disposeKeyframes(keyframesRef.current)
+      releaseCanvas(heroStillCanvasRef.current)
+      heroStillCanvasRef.current = null
+      releaseSceneSourceCanvas(sceneSourceRef.current)
     }
-  }, [])
+  }, [releaseSceneSourceCanvas])
 
   useEffect(() => {
     if (!statusToast) return
@@ -102,6 +121,8 @@ export default function SpaceApp({ profile, onSwitchToPhoto }: SpaceAppProps) {
   }, [statusToast])
 
   const clearKeyframes = useCallback(() => {
+    releaseCanvas(heroStillCanvasRef.current)
+    heroStillCanvasRef.current = null
     setKeyframes((prev) => {
       disposeKeyframes(prev)
       return []
@@ -114,12 +135,15 @@ export default function SpaceApp({ profile, onSwitchToPhoto }: SpaceAppProps) {
     clearKeyframes()
     setBatchInfo(null)
     setClipDurationSec(null)
-    setSceneSource(null)
+    setSceneSource((prev) => {
+      releaseSceneSourceCanvas(prev)
+      return null
+    })
     setSceneMeta(null)
     setAutoTour(false)
     setError(null)
     setPhase('landing')
-  }, [clearKeyframes])
+  }, [clearKeyframes, releaseSceneSourceCanvas])
 
   const openSampleSpace = useCallback(() => {
     clearKeyframes()
@@ -128,9 +152,12 @@ export default function SpaceApp({ profile, onSwitchToPhoto }: SpaceAppProps) {
     setNavMode('walk')
     setAutoTour(false)
     setSpeedScale(1)
-    setSceneSource({
-      kind: 'sample',
-      title: 'Courtyard Gallery (Sample 3DGS)',
+    setSceneSource((prev) => {
+      releaseSceneSourceCanvas(prev)
+      return {
+        kind: 'sample',
+        title: 'Courtyard Gallery (Sample 3DGS)',
+      }
     })
     setSceneMeta({
       title: 'Courtyard Gallery (Sample 3DGS)',
@@ -142,7 +169,7 @@ export default function SpaceApp({ profile, onSwitchToPhoto }: SpaceAppProps) {
     setStatusToast(
       'Walk with WASD / thumbstick · drag to look · double-click to teleport.',
     )
-  }, [clearKeyframes])
+  }, [clearKeyframes, releaseSceneSourceCanvas])
 
   const handleFiles = useCallback(
     async (files: File[]) => {
@@ -191,13 +218,16 @@ export default function SpaceApp({ profile, onSwitchToPhoto }: SpaceAppProps) {
           setNavMode('walk')
           setAutoTour(false)
           setSpeedScale(1)
-          setSceneSource({
-            kind: 'file',
-            title: batch.splatFile.name,
-            fileName: batch.splatFile.name,
-            fileBytes: bytes,
-            format: batch.splatFormat,
-            defaultFlipUp: defaultFlip,
+          setSceneSource((prev) => {
+            releaseSceneSourceCanvas(prev)
+            return {
+              kind: 'file',
+              title: batch.splatFile!.name,
+              fileName: batch.splatFile!.name,
+              fileBytes: bytes,
+              format: batch.splatFormat!,
+              defaultFlipUp: defaultFlip,
+            }
           })
           setSceneMeta({
             title: batch.splatFile.name,
@@ -215,16 +245,57 @@ export default function SpaceApp({ profile, onSwitchToPhoto }: SpaceAppProps) {
           return
         }
 
-        // Video or Live Photo (.mov) → extract sharp keyframes in browser
+        // Video or Live Photo (.heic/.jpg + .mov) → preserve full-res Hero still & extract sharp keyframes
         if (
           (batch.kind === 'video' || batch.kind === 'live-photo') &&
           batch.videoFile
         ) {
-          setSourceBaseName(stripExtension(batch.videoFile.name) || 'space')
+          setSourceBaseName(
+            stripExtension((batch.stillFile ?? batch.videoFile).name) || 'space',
+          )
+
+          let heroStill: {
+            keyframe: ExtractedKeyframe
+            heroCanvas: HTMLCanvasElement
+          } | null = null
+          if (batch.kind === 'live-photo' && batch.stillFile) {
+            setProgress({
+              stage: 'inspect',
+              progress: 4,
+              label: `Decoding full-res Hero photo (${batch.stillFile.name})…`,
+            })
+            const heroMaxEdge = Math.min(
+              profile?.maxTextureEdge ?? 2048,
+              profile?.isIOS ? (highDetail ? 2048 : 1536) : highDetail ? 3072 : 2048,
+            )
+            heroStill = await extractHeroStillKeyframe(batch.stillFile, {
+              maxEdge: heroMaxEdge,
+              signal: ac.signal,
+            })
+            if (ac.signal.aborted) {
+              if (heroStill) {
+                releaseCanvas(heroStill.heroCanvas)
+                disposeKeyframes([heroStill.keyframe])
+              }
+              throw new DOMException('Aborted', 'AbortError')
+            }
+            if (!heroStill) {
+              setBatchInfo((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      notice: `${prev.notice ?? ''} (Browser cannot decode ${batch.stillFile?.name} directly — using sharpest central .MOV frame as Hero instead.)`.trim(),
+                    }
+                  : prev,
+              )
+            }
+          }
+
           const { keyframes: frames, durationSec } =
             await extractVideoKeyframes(batch.videoFile, {
               targetFrames: frameBudget,
-              maxEdge: highDetail ? 960 : 768,
+              maxEdge: highDetail ? 1440 : 1280,
+              jpegQuality: 0.92,
               isIOS: Boolean(profile?.isIOS),
               signal: ac.signal,
               onProgress: (p) => {
@@ -233,10 +304,25 @@ export default function SpaceApp({ profile, onSwitchToPhoto }: SpaceAppProps) {
             })
           if (ac.signal.aborted) {
             disposeKeyframes(frames)
+            if (heroStill) {
+              releaseCanvas(heroStill.heroCanvas)
+              disposeKeyframes([heroStill.keyframe])
+            }
             throw new DOMException('Aborted', 'AbortError')
           }
-          setClipDurationSec(durationSec)
-          setKeyframes(frames)
+
+          if (heroStill) {
+            heroStillCanvasRef.current = heroStill.heroCanvas
+            const combined: ExtractedKeyframe[] = [
+              { ...heroStill.keyframe, index: 0, timestampSec: durationSec * 0.5 },
+              ...frames.map((f, i) => ({ ...f, index: i + 1 })),
+            ]
+            setClipDurationSec(durationSec)
+            setKeyframes(combined)
+          } else {
+            setClipDurationSec(durationSec)
+            setKeyframes(frames)
+          }
           setPhase('review')
           return
         }
@@ -246,7 +332,8 @@ export default function SpaceApp({ profile, onSwitchToPhoto }: SpaceAppProps) {
           setSourceBaseName(stripExtension(batch.photoFiles[0].name) || 'space')
           const frames = await extractImageKeyframes(batch.photoFiles, {
             maxFrames: frameBudget,
-            maxEdge: highDetail ? 960 : 768,
+            maxEdge: highDetail ? 1440 : 1280,
+            jpegQuality: 0.92,
             signal: ac.signal,
             onProgress: (p) => {
               if (!ac.signal.aborted) setProgress(p)
@@ -279,14 +366,20 @@ export default function SpaceApp({ profile, onSwitchToPhoto }: SpaceAppProps) {
         if (abortRef.current === ac) abortRef.current = null
       }
     },
-    [clearKeyframes, frameBudget, highDetail, profile],
+    [clearKeyframes, frameBudget, highDetail, profile, releaseSceneSourceCanvas],
   )
 
   const removeKeyframe = (idx: number) => {
     setKeyframes((prev) => {
       if (prev.length <= 1) return prev
       const target = prev[idx]
-      if (target) URL.revokeObjectURL(target.previewUrl)
+      if (target) {
+        URL.revokeObjectURL(target.previewUrl)
+        if (target.isHero) {
+          releaseCanvas(heroStillCanvasRef.current)
+          heroStillCanvasRef.current = null
+        }
+      }
       return prev.filter((_, i) => i !== idx)
     })
   }
@@ -301,7 +394,7 @@ export default function SpaceApp({ profile, onSwitchToPhoto }: SpaceAppProps) {
     setProgress({
       stage: 'download',
       progress: 2,
-      label: `Preparing on-device 3DGS (~${localSpaceModelApproxMb()} MB first visit)…`,
+      label: `Preparing Hero-anchored on-device 3D Space (~${localSpaceModelApproxMb()} MB first visit)…`,
     })
     setStatusToast(null)
 
@@ -309,40 +402,59 @@ export default function SpaceApp({ profile, onSwitchToPhoto }: SpaceAppProps) {
       const result = await generateLocalSplat(keyframes, profile, {
         highDetail,
         baseName: sourceBaseName,
+        isVideoClip: clipDurationSec !== null,
+        heroCanvas: heroStillCanvasRef.current,
+        refineHeroDepth: true,
         signal: ac.signal,
         onProgress: (p) => {
           if (!ac.signal.aborted) setProgress(p)
         },
       })
-      if (ac.signal.aborted) throw new DOMException('Aborted', 'AbortError')
+      if (ac.signal.aborted) {
+        releaseCanvas(result.heroSurface.textureCanvas)
+        throw new DOMException('Aborted', 'AbortError')
+      }
 
       setFlipUp(result.isOpenCvCoords)
-      setNavMode('walk')
+      setNavMode(result.recommendedNavMode)
       setAutoTour(false)
       setSpeedScale(1)
-      setSceneSource({
-        kind: 'file',
-        title: `${sourceBaseName} (On-device 3DGS)`,
-        fileName: result.fileName,
-        fileBytes: result.fileBytes,
-        format: 'ply',
-        defaultFlipUp: result.isOpenCvCoords,
-        cameraTrajectory: result.cameraTrajectory,
+      setSceneSource((prev) => {
+        releaseSceneSourceCanvas(prev)
+        return {
+          kind: 'file',
+          title: `${sourceBaseName} (Hero 3D Space)`,
+          fileName: result.fileName,
+          fileBytes: result.fileBytes,
+          format: 'ply',
+          defaultFlipUp: result.isOpenCvCoords,
+          cameraTrajectory: result.cameraTrajectory,
+          heroFovY: result.heroFovY,
+          heroPosition: result.heroPosition,
+          heroLookTarget: result.heroLookTarget,
+          baselineRatio: result.baselineRatio,
+          heroSurface: result.heroSurface,
+          buildExportPly: result.buildExportPly,
+        }
       })
       setSceneMeta({
-        title: `${sourceBaseName} (On-device 3DGS)`,
+        title: `${sourceBaseName} (Hero 3D Space)`,
         fileName: result.fileName,
         providerLabel: result.providerLabel,
         byteLength: result.byteLength,
         splatCount: result.splatCount,
         frameCount: result.frameCount,
+        heroDims: `${result.heroWidth}×${result.heroHeight}`,
         durationSec: result.durationSec,
         canDownloadOriginal: true,
-        originalBlob: result.blob,
       })
       setPhase('explore')
+      const modeHint =
+        result.recommendedNavMode === 'orbit'
+          ? 'Orbit/Parallax mode active (tap Mode: Orbit to Walk)'
+          : 'Walk mode active'
       setStatusToast(
-        `On-device 3DGS space ready (${result.splatCount.toLocaleString()} splats in ${result.durationSec.toFixed(1)}s · stayed in browser).`,
+        `Hero ${result.heroWidth}×${result.heroHeight} + ${result.splatCount.toLocaleString()} disocclusion splats ready in ${result.durationSec.toFixed(1)}s · ${modeHint}.`,
       )
     } catch (err) {
       if (
@@ -363,7 +475,14 @@ export default function SpaceApp({ profile, onSwitchToPhoto }: SpaceAppProps) {
     } finally {
       if (abortRef.current === ac) abortRef.current = null
     }
-  }, [keyframes, profile, highDetail, sourceBaseName])
+  }, [
+    keyframes,
+    profile,
+    highDetail,
+    sourceBaseName,
+    clipDurationSec,
+    releaseSceneSourceCanvas,
+  ])
 
   const handleViewerLoaded = useCallback((stats: SpaceViewerStats) => {
     setSceneMeta((prev) =>
@@ -393,7 +512,20 @@ export default function SpaceApp({ profile, onSwitchToPhoto }: SpaceAppProps) {
   }
 
   const onDownloadOriginal = async () => {
-    if (!sceneMeta?.originalBlob) return
+    if (!sceneMeta) return
+    if (sceneSource?.kind === 'file' && sceneSource.buildExportPly) {
+      setStatusToast('Synthesizing full pure-2DGS .ply for export…')
+      const plyBytes = sceneSource.buildExportPly()
+      const blob = new Blob([plyBytes.buffer as ArrayBuffer], {
+        type: 'application/octet-stream',
+      })
+      await downloadBlob(blob, sceneMeta.fileName)
+      setStatusToast(
+        `Downloaded ${sceneMeta.fileName} (${(blob.size / (1024 * 1024)).toFixed(1)} MB).`,
+      )
+      return
+    }
+    if (!sceneMeta.originalBlob) return
     await downloadBlob(sceneMeta.originalBlob, sceneMeta.fileName)
     setStatusToast(`Downloaded ${sceneMeta.fileName}.`)
   }
@@ -421,6 +553,12 @@ export default function SpaceApp({ profile, onSwitchToPhoto }: SpaceAppProps) {
   const totalKeyframesKb = Math.round(
     keyframes.reduce((acc, f) => acc + f.blob.size, 0) / 1024,
   )
+  const heroReviewIdx =
+    keyframes.length > 0
+      ? selectHeroKeyframeIndex(keyframes, {
+          isVideoClip: clipDurationSec !== null,
+        })
+      : -1
 
   return (
     <div className="space-app">
@@ -525,18 +663,26 @@ export default function SpaceApp({ profile, onSwitchToPhoto }: SpaceAppProps) {
 
             <div className="space-thumb-grid">
               {keyframes.map((frame, i) => (
-                <figure key={frame.fileName} className="space-thumb">
+                <figure
+                  key={frame.fileName}
+                  className={`space-thumb ${i === heroReviewIdx ? 'is-hero' : ''}`}
+                >
                   <img
                     src={frame.previewUrl}
-                    alt={`Keyframe ${i + 1}`}
+                    alt={i === heroReviewIdx ? `Hero frame ${i + 1}` : `Keyframe ${i + 1}`}
                     loading="lazy"
                   />
                   <figcaption>
                     <span>
+                      {i === heroReviewIdx && (
+                        <span className="space-hero-badge">Hero</span>
+                      )}
                       #{i + 1}
-                      {clipDurationSec !== null
-                        ? ` · ${frame.timestampSec.toFixed(1)}s`
-                        : ''}
+                      {frame.isHero
+                        ? ' · Full-res still'
+                        : clipDurationSec !== null
+                          ? ` · ${frame.timestampSec.toFixed(1)}s`
+                          : ''}
                     </span>
                     {keyframes.length > 1 && (
                       <button
@@ -555,10 +701,11 @@ export default function SpaceApp({ profile, onSwitchToPhoto }: SpaceAppProps) {
             </div>
 
             <p className="space-review-privacy">
-              <strong>On-device 3DGS</strong> runs Depth Anything 3 Small (~
-              {localSpaceModelApproxMb()} MB, cached locally, Apache-2.0) in an
-              isolated Web Worker directly in your browser — completely private
-              with no uploads.
+              <strong>On-device Hero 3D Space</strong> anchors the primary view
+              with the full-resolution Hero photo + 518px Depth Anything V2 Base
+              edges and fuses multi-view Depth Anything 3 Small (~
+              {localSpaceModelApproxMb()} MB, cached locally) 2DGS splats for
+              disoccluded background — 100% in your browser with no uploads.
             </p>
           </div>
         </section>
@@ -707,6 +854,7 @@ export default function SpaceApp({ profile, onSwitchToPhoto }: SpaceAppProps) {
             {sceneMeta && (
               <p className="attribution">
                 3DGS: {sceneMeta.providerLabel}
+                {sceneMeta.heroDims ? ` · Hero ${sceneMeta.heroDims}` : ''}
                 {sceneMeta.splatCount
                   ? ` · ${sceneMeta.splatCount.toLocaleString()} splats`
                   : ''}
@@ -716,7 +864,7 @@ export default function SpaceApp({ profile, onSwitchToPhoto }: SpaceAppProps) {
                 {sceneMeta.frameCount
                   ? ` · ${sceneMeta.frameCount} views`
                   : ''}
-                {' · '}Spark 2.4 WebGL2 Gaussian Splatting (MIT)
+                {' · '}Spark 2.4 WebGL2 2DGS (MIT)
               </p>
             )}
           </footer>

@@ -22,9 +22,11 @@ export interface UploadedBatchSummary {
   splatFormat?: SplatFormatKind
   videoFile?: File
   heicFile?: File
+  /** High-resolution still photo paired with a video (HEIC, JPEG, PNG, WebP) */
+  stillFile?: File
   heicInfo?: HeicInspection
   photoFiles: File[]
-  /** True when .heic and .mov share a basename or QuickTime content identifier */
+  /** True when still and .mov share a basename or QuickTime content identifier */
   livePhotoPaired: boolean
   /** Helpful user-facing explanation (e.g. Live Photo still-only warning) */
   notice?: string
@@ -39,6 +41,10 @@ export interface ExtractedKeyframe {
   blob: Blob
   previewUrl: string
   fileName: string
+  /** True when this keyframe is the lossless high-res Hero Still anchor (View 0) */
+  isHero?: boolean
+  /** Compact 24×18 grayscale signature for parallax-aware secondary frame selection */
+  thumbLuma?: Uint8Array
 }
 
 export type IngestProgress = {
@@ -276,24 +282,25 @@ export async function classifyUploadBatch(
     heicInfo = inspectHeicBytes(head)
   }
 
-  // 2. Apple Live Photo pair (.heic + .mov) or video + still
-  if (videos.length > 0 && heics.length > 0) {
+  // 2. Live Photo pair (.heic/.jpg/.png/.webp + .mov/.mp4)
+  if (videos.length > 0 && photos.length > 0) {
     const videoFile = videos[0]
-    const heicFile = heics[0]
+    const stillFile = heics[0] ?? photos[0]
     const pairedByName =
       stripExtension(videoFile.name).toLowerCase() ===
-      stripExtension(heicFile.name).toLowerCase()
+      stripExtension(stillFile.name).toLowerCase()
     const depthLabel = heicInfo?.hasDepthAux
-      ? ' Embedded Apple depth map detected in the HEIC.'
+      ? ' Embedded Apple depth metadata detected in the HEIC.'
       : ''
     return {
       kind: 'live-photo',
       videoFile,
-      heicFile,
+      heicFile: heics[0],
+      stillFile,
       heicInfo,
       photoFiles: photos,
       livePhotoPaired: pairedByName,
-      notice: `Apple Live Photo detected (${videoFile.name} + ${heicFile.name}).${depthLabel} Motion frames from the MOV will be used to build the 3D Gaussian Splat space.`,
+      notice: `Live Photo pair detected (${stillFile.name} + ${videoFile.name}).${depthLabel} Full-res still anchors the primary view; motion frames add 3D parallax & behind-subject fill.`,
     }
   }
 
@@ -335,6 +342,177 @@ export async function classifyUploadBatch(
     notice:
       'Unsupported file. Drop a short video (.mp4 / .mov / .webm), an Apple Live Photo pair (.heic + .mov), multiple photos, or a 3DGS file (.ply / .spz / .sog / .splat).',
   }
+}
+
+const THUMB_W = 24
+const THUMB_H = 18
+
+/**
+ * Extract a compact 24×18 grayscale signature from an RGBA buffer so we can
+ * score visual parallax / motion displacement between candidate keyframes
+ * with ~432 bytes per frame.
+ */
+export function computeThumbLuma(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+): Uint8Array {
+  const out = new Uint8Array(THUMB_W * THUMB_H)
+  if (width <= 0 || height <= 0) return out
+  for (let ty = 0; ty < THUMB_H; ty++) {
+    const sy = Math.min(height - 1, Math.floor(((ty + 0.5) * height) / THUMB_H))
+    const rowOff = sy * width
+    for (let tx = 0; tx < THUMB_W; tx++) {
+      const sx = Math.min(width - 1, Math.floor(((tx + 0.5) * width) / THUMB_W))
+      const o = (rowOff + sx) * 4
+      out[ty * THUMB_W + tx] = Math.round(
+        0.299 * rgba[o]! + 0.587 * rgba[o + 1]! + 0.114 * rgba[o + 2]!,
+      )
+    }
+  }
+  return out
+}
+
+/** Normalized L1 visual difference in [0, 1] between two 24×18 luma thumbs. */
+export function thumbLumaDistance(a?: Uint8Array, b?: Uint8Array): number {
+  if (!a || !b || a.length === 0 || a.length !== b.length) return 0
+  let sum = 0
+  for (let i = 0; i < a.length; i++) {
+    sum += Math.abs(a[i]! - b[i]!)
+  }
+  return sum / (a.length * 255)
+}
+
+/**
+ * Pick the best Hero keyframe index:
+ * 1. Explicit `isHero` still photo if present (e.g. Live Photo HEIC/JPEG).
+ * 2. For video clips (incl. iOS "Save as Video" Live Photos), pick the sharpest
+ *    frame inside the central 30%–70% temporal window where the shutter moment
+ *    lives, avoiding shaky raise/lower motion at the clip boundaries.
+ * 3. For photo bursts or short (<3) lists, pick the sharpest frame overall.
+ */
+export function selectHeroKeyframeIndex(
+  keyframes: readonly Pick<ExtractedKeyframe, 'sharpness' | 'isHero' | 'timestampSec'>[],
+  options?: { isVideoClip?: boolean },
+): number {
+  const n = keyframes.length
+  if (n <= 1) return 0
+
+  const explicitIdx = keyframes.findIndex((f) => f.isHero)
+  if (explicitIdx >= 0) return explicitIdx
+
+  const pickSharpestInRange = (start: number, end: number): number => {
+    let best = start
+    let bestScore = -Infinity
+    for (let i = start; i <= end; i++) {
+      const s = keyframes[i]?.sharpness ?? 0
+      if (s > bestScore) {
+        bestScore = s
+        best = i
+      }
+    }
+    return best
+  }
+
+  if (options?.isVideoClip && n >= 3) {
+    const start = Math.floor(n * 0.3)
+    const end = Math.max(start, Math.min(n - 1, Math.ceil(n * 0.7) - 1))
+    const centralIdx = pickSharpestInRange(start, end)
+    if ((keyframes[centralIdx]?.sharpness ?? 0) > 0) return centralIdx
+  }
+
+  return pickSharpestInRange(0, n - 1)
+}
+
+/**
+ * Select up to `maxViews` indices with the Hero frame ALWAYS at position 0,
+ * rejecting severely motion-blurred frames and greedily maximizing parallax
+ * diversity + temporal spread + sharpness for secondary views.
+ */
+export function selectViewsWithHeroAndParallax(
+  keyframes: readonly Pick<
+    ExtractedKeyframe,
+    'sharpness' | 'isHero' | 'timestampSec' | 'thumbLuma'
+  >[],
+  maxViews: number,
+  options?: { isVideoClip?: boolean },
+): number[] {
+  const n = keyframes.length
+  const target = Math.max(1, Math.min(n, Math.floor(maxViews)))
+  if (n === 0 || target <= 0) return []
+
+  const heroIdx = selectHeroKeyframeIndex(keyframes, options)
+  if (target === 1 || n === 1) return [heroIdx]
+
+  if (n <= target) {
+    const rest = Array.from({ length: n }, (_, i) => i).filter((i) => i !== heroIdx)
+    return [heroIdx, ...rest]
+  }
+
+  // Compute median sharpness among non-hero frames to filter blurry outlier ends
+  const nonHeroIndices = Array.from({ length: n }, (_, i) => i).filter(
+    (i) => i !== heroIdx,
+  )
+  const sharpVals = nonHeroIndices
+    .map((i) => keyframes[i]!.sharpness)
+    .sort((a, b) => a - b)
+  const medianSharp = sharpVals[Math.floor(sharpVals.length / 2)] ?? 0
+  const maxSharp = Math.max(1e-3, sharpVals[sharpVals.length - 1] ?? 1)
+  const blurFloor = medianSharp * 0.45
+
+  const crispCandidates = nonHeroIndices.filter(
+    (i) => keyframes[i]!.sharpness >= blurFloor,
+  )
+  const pool =
+    crispCandidates.length >= target - 1 ? crispCandidates : nonHeroIndices
+
+  const selected: number[] = [heroIdx]
+  const chosenSet = new Set<number>([heroIdx])
+  const hasThumbs = keyframes.every(
+    (f) => f.thumbLuma && f.thumbLuma.length === THUMB_W * THUMB_H,
+  )
+
+  while (selected.length < target) {
+    let bestIdx = -1
+    let bestScore = -Infinity
+
+    for (const cand of pool) {
+      if (chosenSet.has(cand)) continue
+
+      // Minimum temporal/index separation from all already-selected views
+      let minIdxDist = Infinity
+      let minVisualDist = Infinity
+      for (const sIdx of selected) {
+        minIdxDist = Math.min(minIdxDist, Math.abs(cand - sIdx) / Math.max(1, n - 1))
+        if (hasThumbs) {
+          minVisualDist = Math.min(
+            minVisualDist,
+            thumbLumaDistance(keyframes[cand]!.thumbLuma, keyframes[sIdx]!.thumbLuma),
+          )
+        }
+      }
+
+      const sharpNorm = Math.max(0, Math.min(1, keyframes[cand]!.sharpness / maxSharp))
+      // Penalize near-identical static frames when visual thumbs exist
+      const parallaxTerm = hasThumbs
+        ? Math.min(1, minVisualDist / 0.14)
+        : minIdxDist
+      const score = 0.48 * parallaxTerm + 0.34 * minIdxDist + 0.18 * sharpNorm
+
+      if (score > bestScore) {
+        bestScore = score
+        bestIdx = cand
+      }
+    }
+
+    if (bestIdx < 0) break
+    selected.push(bestIdx)
+    chosenSet.add(bestIdx)
+  }
+
+  // Keep Hero at slot 0; order secondary views chronologically for smooth camera trajectory
+  const secondary = selected.slice(1).sort((a, b) => a - b)
+  return [heroIdx, ...secondary]
 }
 
 /**
@@ -825,6 +1003,11 @@ async function extractByMutedPlayback(
           scoreCanvas.width,
           scoreCanvas.height,
         )
+        const thumbLuma = computeThumbLuma(
+          imgData.data,
+          scoreCanvas.width,
+          scoreCanvas.height,
+        )
         const blob = await canvasToJpeg(workCanvas, jpegQuality)
         if (settled || signal?.aborted) return
         keyframes.push({
@@ -836,6 +1019,7 @@ async function extractByMutedPlayback(
           blob,
           previewUrl: URL.createObjectURL(blob),
           fileName: `frame_${String(frameIdx + 1).padStart(3, '0')}.jpg`,
+          thumbLuma,
         })
         const pct =
           16 + Math.round((keyframes.length / targetTimestamps.length) * 80)
@@ -917,8 +1101,8 @@ export async function extractVideoKeyframes(
   },
 ): Promise<{ keyframes: ExtractedKeyframe[]; durationSec: number }> {
   const targetFrames = Math.max(2, Math.min(32, options?.targetFrames ?? 14))
-  const maxEdge = options?.maxEdge ?? 768
-  const jpegQuality = options?.jpegQuality ?? 0.88
+  const maxEdge = options?.maxEdge ?? 1280
+  const jpegQuality = options?.jpegQuality ?? 0.92
   const isIOS =
     options?.isIOS ??
     (typeof navigator !== 'undefined' &&
@@ -1005,6 +1189,7 @@ export async function extractVideoKeyframes(
         timestampSec: number
         sharpness: number
         blob: Blob
+        thumbLuma: Uint8Array
       } | null = null
 
       for (let cIdx = 0; cIdx < bin.timestamps.length; cIdx++) {
@@ -1053,7 +1238,12 @@ export async function extractVideoKeyframes(
         if (!bestFrame || sharpness >= bestFrame.sharpness) {
           workCtx.drawImage(video, 0, 0, width, height)
           const blob = await canvasToJpeg(workCanvas, jpegQuality)
-          bestFrame = { timestampSec: ts, sharpness, blob }
+          const thumbLuma = computeThumbLuma(
+            imgData.data,
+            scoreSize.width,
+            scoreSize.height,
+          )
+          bestFrame = { timestampSec: ts, sharpness, blob, thumbLuma }
         }
 
         processedCandidates++
@@ -1079,6 +1269,7 @@ export async function extractVideoKeyframes(
           blob: bestFrame.blob,
           previewUrl: URL.createObjectURL(bestFrame.blob),
           fileName: `frame_${String(frameNum + 1).padStart(3, '0')}.jpg`,
+          thumbLuma: bestFrame.thumbLuma,
         })
       }
     }
@@ -1138,6 +1329,119 @@ export async function extractVideoKeyframes(
 }
 
 /**
+ * Decode a Live Photo companion still (`.heic` / `.jpg` / `.png` / `.webp`) at
+ * full display resolution without double-JPEG loss so it anchors View 0's
+ * textured Hero Surface with original photo clarity. Returns `null` if the
+ * browser cannot decode HEIC (non-Safari desktop) so the caller falls back
+ * seamlessly to the sharpest central `.MOV` frame.
+ */
+export async function extractHeroStillKeyframe(
+  file: File,
+  options?: {
+    maxEdge?: number
+    signal?: AbortSignal
+  },
+): Promise<{
+  keyframe: ExtractedKeyframe
+  heroCanvas: HTMLCanvasElement
+} | null> {
+  const maxEdge = options?.maxEdge ?? 2048
+  const signal = options?.signal
+  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
+
+  let bitmap: ImageBitmap
+  try {
+    bitmap = await createImageBitmap(file, {
+      imageOrientation: 'from-image',
+    })
+  } catch {
+    // Non-Safari browsers cannot decode HEIC directly; caller falls back to MOV.
+    return null
+  }
+
+  const { width, height } = fitEdge(bitmap.width, bitmap.height, maxEdge)
+  const heroCanvas = document.createElement('canvas')
+  heroCanvas.width = width
+  heroCanvas.height = height
+  const scoreCanvas = document.createElement('canvas')
+
+  try {
+    const ctx = heroCanvas.getContext('2d', { willReadFrequently: true })
+    if (!ctx) {
+      releaseCanvas(heroCanvas)
+      throw new Error('2D canvas unavailable for Hero photo.')
+    }
+    ctx.imageSmoothingEnabled = true
+    ctx.imageSmoothingQuality = 'high'
+    ctx.drawImage(bitmap, 0, 0, width, height)
+
+    const scoreSize = fitEdge(width, height, 160)
+    scoreCanvas.width = scoreSize.width
+    scoreCanvas.height = scoreSize.height
+    const sCtx = scoreCanvas.getContext('2d', { willReadFrequently: true })
+    let sharpness = 1
+    let thumbLuma: Uint8Array | undefined
+    if (sCtx) {
+      sCtx.drawImage(heroCanvas, 0, 0, scoreSize.width, scoreSize.height)
+      const sData = sCtx.getImageData(0, 0, scoreSize.width, scoreSize.height)
+      sharpness = computeFrameSharpness(
+        sData.data,
+        scoreSize.width,
+        scoreSize.height,
+      )
+      thumbLuma = computeThumbLuma(
+        sData.data,
+        scoreSize.width,
+        scoreSize.height,
+      )
+    }
+
+    // Create a crisp review thumbnail blob without re-encoding the lossless heroCanvas
+    const thumbSize = fitEdge(width, height, 1024)
+    const previewCanvas = document.createElement('canvas')
+    previewCanvas.width = thumbSize.width
+    previewCanvas.height = thumbSize.height
+    let blob: Blob
+    try {
+      const pCtx = previewCanvas.getContext('2d')
+      if (!pCtx) throw new Error('Preview canvas unavailable.')
+      pCtx.imageSmoothingEnabled = true
+      pCtx.imageSmoothingQuality = 'high'
+      pCtx.drawImage(heroCanvas, 0, 0, thumbSize.width, thumbSize.height)
+      blob = await canvasToJpeg(previewCanvas, 0.94)
+    } finally {
+      releaseCanvas(previewCanvas)
+    }
+
+    if (signal?.aborted) {
+      releaseCanvas(heroCanvas)
+      throw new DOMException('Aborted', 'AbortError')
+    }
+
+    const previewUrl = URL.createObjectURL(blob)
+    const keyframe: ExtractedKeyframe = {
+      index: 0,
+      timestampSec: 0,
+      sharpness,
+      width,
+      height,
+      blob,
+      previewUrl,
+      fileName: `hero_${stripExtension(file.name) || 'still'}.jpg`,
+      isHero: true,
+      thumbLuma,
+    }
+    return { keyframe, heroCanvas }
+  } catch (err) {
+    releaseCanvas(heroCanvas)
+    throw err
+  } finally {
+    bitmap.close()
+    releaseCanvas(scoreCanvas)
+  }
+}
+
+/**
  * Normalize a user-uploaded set of photos (multi-view burst or single image)
  * into resized JPEG keyframes ready for 3DGS reconstruction.
  */
@@ -1152,8 +1456,8 @@ export async function extractImageKeyframes(
   },
 ): Promise<ExtractedKeyframe[]> {
   const maxFrames = Math.max(1, Math.min(32, options?.maxFrames ?? 24))
-  const maxEdge = options?.maxEdge ?? 768
-  const jpegQuality = options?.jpegQuality ?? 0.9
+  const maxEdge = options?.maxEdge ?? 1280
+  const jpegQuality = options?.jpegQuality ?? 0.92
   const signal = options?.signal
   const onProgress = options?.onProgress
 
@@ -1188,9 +1492,12 @@ export async function extractImageKeyframes(
         workCanvas.height = height
         const ctx = workCanvas.getContext('2d', { willReadFrequently: true })
         if (!ctx) throw new Error('2D canvas unavailable.')
+        ctx.imageSmoothingEnabled = true
+        ctx.imageSmoothingQuality = 'high'
         ctx.drawImage(bitmap, 0, 0, width, height)
         const imgData = ctx.getImageData(0, 0, width, height)
         const sharpness = computeFrameSharpness(imgData.data, width, height)
+        const thumbLuma = computeThumbLuma(imgData.data, width, height)
         const blob = await canvasToJpeg(workCanvas, jpegQuality)
         const previewUrl = URL.createObjectURL(blob)
         keyframes.push({
@@ -1202,6 +1509,7 @@ export async function extractImageKeyframes(
           blob,
           previewUrl,
           fileName: `view_${String(i + 1).padStart(3, '0')}.jpg`,
+          thumbLuma,
         })
       } finally {
         bitmap.close()

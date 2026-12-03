@@ -1,5 +1,5 @@
 /**
- * Multi-view Depth + Camera Pose → Anisotropic Surface-Aligned 3D Gaussian Splat (.ply).
+ * Multi-view Depth + Camera Pose → Surface-Aligned 2DGS / 3DGS Splat Synthesizer (.ply).
  *
  * Implements the exact Depth Anything 3 camera convention:
  * - `extrinsics[v]` is a 3×4 world-to-camera matrix `[R | t]` in OpenCV convention
@@ -7,17 +7,26 @@
  * - `intrinsics[v]` is a 3×3 pixel-space camera matrix `K`.
  * - `depths[v]` is positive scene depth `Z` in camera coordinates.
  *
- * For every confident, non-boundary pixel:
- * 1. Unprojects into world space via `c2w[v]` and aligns to camera 0 in OpenGL
- *    (+X right, +Y up, -Z forward) coordinates (`M @ w2c0`, `M = diag(1, -1, -1, 1)`).
- * 2. Computes local surface normals from neighboring 3D points so each Gaussian
- *    ellipsoid lies tangent to the reconstructed surface (anisotropic disc).
- * 3. Suppresses flying pixels across sharp depth discontinuities.
- * 4. Fuses redundant splats from overlapping views via confidence-weighted spatial
- *    voxel merging, then exports a standard INRIA binary little-endian `.ply`.
+ * Key quality improvements for Live Photo & video-to-3D-space:
+ * 1. Exact Hero View-0 alignment (`M @ w2c0`, `M = diag(1, -1, -1, 1)`), exporting
+ *    reconstructed `heroFovY`, `heroPosition`, `heroLookTarget`, and `baselineRatio`.
+ * 2. Hero Z-buffer visibility & dynamic-subject ghost gating: secondary video frames
+ *    only emit high-res surfels for disoccluded background, out-of-frustum regions,
+ *    Hero silhouette tear gaps, and wide-angle backup surfaces — never muddying or
+ *    ghosting the primary Hero view.
+ * 3. Depth-adaptive octree-band deduplication (fine cells in foreground, coarse in
+ *    background) + sharpest-view color winner (no blurry averaging across misaligned
+ *    frames) + importance-ranked budget capping with scale compensation.
+ * 4. True oriented 2D Gaussian Surfels (`scale_2 = -32 < -30`, Spark `enable2DGS: true`)
+ *    with tight pixel-matched tangent radii (`0.58×`).
  */
 
+import { sampleGridBilinear } from '../lib/depthTiling'
+import type { NormalizedIntrinsics } from './heroSurface'
+
 const SH_C0 = 0.28209479177387814
+/** Spark's LN_SCALE_ZERO threshold is -30; writing -32 activates true 2DGS surfels */
+export const LN_SCALE_2DGS_ZERO = -32.0
 
 export interface MultiViewGaussianInput {
   numViews: number
@@ -33,10 +42,14 @@ export interface MultiViewGaussianInput {
   intrinsics: Float32Array
   /** [numViews * height * width * 3] sRGB uint8 colors */
   rgbFrames: Uint8Array
-  /** Drop bottom fraction of confidence scores (default 0.12) */
+  /** Optional per-view sharpness scores for sharpest-view color winner */
+  viewSharpness?: readonly number[]
+  /** Drop bottom fraction of confidence scores on secondary views (default 0.12) */
   confDropPercentile?: number
   /** Cap total output splats (default 220_000) */
   maxSplats?: number
+  /** Emit flat 2DGS surfels (`scale_2 = -32`) for Spark `enable2DGS: true` (default true) */
+  use2DGS?: boolean
 }
 
 export interface SynthesizedGaussianSpace {
@@ -44,24 +57,68 @@ export interface SynthesizedGaussianSpace {
   splatCount: number
   cameraTrajectory: Array<[number, number, number]>
   sceneRadius: number
+  heroFovY: number
+  heroPosition: [number, number, number]
+  heroLookTarget: [number, number, number]
+  medianDepth: number
+  baselineRatio: number
+  medOffset: [number, number, number]
+  heroIntrinsicsNorm: NormalizedIntrinsics
+}
+
+export type SecondaryPointClass =
+  | 'behind-camera'
+  | 'out-of-frustum'
+  | 'hero-tear-fill'
+  | 'disoccluded'
+  | 'dynamic-ghost'
+  | 'hero-visible'
+
+export interface ViewCameraModel {
+  camToAligned: Float64Array
+  camCenter: [number, number, number]
+  invFx: number
+  invFy: number
+  cx: number
+  cy: number
+  focal: number
+  intrinsicsNorm: NormalizedIntrinsics
+}
+
+export interface AlignedSceneGeometry {
+  viewCameras: ViewCameraModel[]
+  rawCamCenters: Array<[number, number, number]>
+  cameraTrajectory: Array<[number, number, number]>
+  medOffset: [number, number, number]
+  heroPosition: [number, number, number]
+  heroLookTarget: [number, number, number]
+  heroFovY: number
+  heroIntrinsicsNorm: NormalizedIntrinsics
+  medianDepth: number
+  minDepth: number
+  maxDepth: number
+  avgFocal: number
+  sceneRadius: number
+  baselineRatio: number
+  confThreshold: number
 }
 
 type Mat4 = Float64Array // 16 elements, row-major
 
 function asHomogeneous44(ext34: Float32Array, offset: number): Mat4 {
   const m = new Float64Array(16)
-  m[0] = ext34[offset + 0]
-  m[1] = ext34[offset + 1]
-  m[2] = ext34[offset + 2]
-  m[3] = ext34[offset + 3]
-  m[4] = ext34[offset + 4]
-  m[5] = ext34[offset + 5]
-  m[6] = ext34[offset + 6]
-  m[7] = ext34[offset + 7]
-  m[8] = ext34[offset + 8]
-  m[9] = ext34[offset + 9]
-  m[10] = ext34[offset + 10]
-  m[11] = ext34[offset + 11]
+  m[0] = ext34[offset + 0]!
+  m[1] = ext34[offset + 1]!
+  m[2] = ext34[offset + 2]!
+  m[3] = ext34[offset + 3]!
+  m[4] = ext34[offset + 4]!
+  m[5] = ext34[offset + 5]!
+  m[6] = ext34[offset + 6]!
+  m[7] = ext34[offset + 7]!
+  m[8] = ext34[offset + 8]!
+  m[9] = ext34[offset + 9]!
+  m[10] = ext34[offset + 10]!
+  m[11] = ext34[offset + 11]!
   m[15] = 1
   return m
 }
@@ -72,10 +129,10 @@ function mulMat4(a: Mat4, b: Mat4): Mat4 {
     const r4 = r * 4
     for (let c = 0; c < 4; c++) {
       out[r4 + c] =
-        a[r4] * b[c] +
-        a[r4 + 1] * b[4 + c] +
-        a[r4 + 2] * b[8 + c] +
-        a[r4 + 3] * b[12 + c]
+        a[r4]! * b[c]! +
+        a[r4 + 1]! * b[4 + c]! +
+        a[r4 + 2]! * b[8 + c]! +
+        a[r4 + 3]! * b[12 + c]!
     }
   }
   return out
@@ -83,9 +140,9 @@ function mulMat4(a: Mat4, b: Mat4): Mat4 {
 
 /** Exact inverse of an affine 4×4 matrix (`[A | t; 0 0 0 1]`). */
 export function invertAffine44(m: Mat4): Mat4 {
-  const a00 = m[0], a01 = m[1], a02 = m[2], tx = m[3]
-  const a10 = m[4], a11 = m[5], a12 = m[6], ty = m[7]
-  const a20 = m[8], a21 = m[9], a22 = m[10], tz = m[11]
+  const a00 = m[0]!, a01 = m[1]!, a02 = m[2]!, tx = m[3]!
+  const a10 = m[4]!, a11 = m[5]!, a12 = m[6]!, ty = m[7]!
+  const a20 = m[8]!, a21 = m[9]!, a22 = m[10]!, tz = m[11]!
 
   const c00 = a11 * a22 - a12 * a21
   const c01 = -(a10 * a22 - a12 * a20)
@@ -96,7 +153,6 @@ export function invertAffine44(m: Mat4): Mat4 {
   inv[15] = 1
 
   if (!Number.isFinite(det) || Math.abs(det) < 1e-12) {
-    // Fallback to rigid transpose inverse
     inv[0] = a00; inv[1] = a10; inv[2] = a20
     inv[4] = a01; inv[5] = a11; inv[6] = a21
     inv[8] = a02; inv[9] = a12; inv[10] = a22
@@ -170,43 +226,182 @@ function percentileSorted(sorted: Float32Array, p: number): number {
     sorted.length - 1,
     Math.max(0, Math.floor(p * (sorted.length - 1))),
   )
-  return sorted[idx]
+  return sorted[idx]!
 }
 
 /**
- * Build a navigable, surface-aligned anisotropic 3D Gaussian Splat `.ply`
- * from multi-view DA3 predictions (`predicted_depth`, `confidence`,
- * `extrinsics`, `intrinsics`) and the corresponding RGB keyframes.
+ * Compute vertical FOV in degrees from camera focal length `fy` and image height,
+ * clamped to a sensible photographic range `[25°, 80°]`.
  */
-export function depthViewsToGaussianPly(
-  input: MultiViewGaussianInput,
-): SynthesizedGaussianSpace {
+export function computeHeroFovY(fy: number, height: number): number {
+  if (!Number.isFinite(fy) || Math.abs(fy) < 1 || !Number.isFinite(height) || height <= 0) {
+    return 54
+  }
+  const rad = 2 * Math.atan(height / (2 * Math.abs(fy)))
+  const deg = (rad * 180) / Math.PI
+  return Math.max(25, Math.min(80, deg))
+}
+
+/**
+ * Compute normalized camera baseline span relative to median scene depth.
+ * Small-baseline Live Photos typically have `baselineRatio < 0.25`; wide
+ * panning room walks have `baselineRatio >= 0.25`.
+ */
+export function computeBaselineRatio(
+  cameraTrajectory: readonly [number, number, number][],
+  medianDepth: number,
+): number {
+  if (cameraTrajectory.length < 2) return 0
+  let maxDist = 0
+  for (let i = 0; i < cameraTrajectory.length; i++) {
+    const a = cameraTrajectory[i]!
+    for (let j = i + 1; j < cameraTrajectory.length; j++) {
+      const b = cameraTrajectory[j]!
+      const d = Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2])
+      if (d > maxDist) maxDist = d
+    }
+  }
+  return maxDist / Math.max(0.1, medianDepth)
+}
+
+/**
+ * Pick default navigation mode from camera baseline:
+ * - Narrow-baseline Live Photos (`baselineRatio < 0.25`): `'orbit'` (Parallax / Orbit
+ *   centered on Hero subject so users immediately enjoy crisp 3D depth without
+ *   flying into void; Walk remains one tap away).
+ * - Wide-baseline panning clips (`baselineRatio >= 0.25`): `'walk'`.
+ */
+export function recommendedNavModeForBaseline(
+  baselineRatio: number,
+): 'orbit' | 'walk' {
+  return baselineRatio < 0.25 ? 'orbit' : 'walk'
+}
+
+/**
+ * Depth-adaptive spatial hash key (octree depth bands).
+ * Cell size scales proportionally to distance `r` from Hero camera (`~0.82 * r / focal`),
+ * preserving fine detail on close foreground subjects while cleanly deduplicating
+ * redundant background splats across views.
+ */
+export function computeDepthAdaptiveCellKey(
+  wx: number,
+  wy: number,
+  wz: number,
+  medianDepth: number,
+  avgFocal: number,
+  densityScale = 0.82,
+): string {
+  const r = Math.max(medianDepth * 0.1, Math.hypot(wx, wy, wz))
+  const band = Math.max(-4, Math.min(6, Math.floor(Math.log2(r / Math.max(1e-3, medianDepth)))))
+  const bandDepth = Math.max(1e-3, medianDepth * Math.pow(2, band))
+  const cellSize = Math.max(1e-4, (bandDepth / Math.max(30, avgFocal)) * densityScale)
+  const invCell = 1 / cellSize
+  const vx = Math.round(wx * invCell)
+  const vy = Math.round(wy * invCell)
+  const vz = Math.round(wz * invCell)
+  return `${band}:${vx},${vy},${vz}`
+}
+
+/**
+ * Classify a 3D point unprojected from a secondary view against Hero View 0's
+ * depth buffer & silhouette tear mask (in uncentered aligned OpenGL coordinates,
+ * where Hero camera sits at origin `(0, 0, 0)` looking along `-Z`).
+ */
+export function classifySecondaryPointAgainstHero(params: {
+  wx: number
+  wy: number
+  wz: number
+  heroDepth: Float32Array
+  heroTearMask: Uint8Array
+  heroWidth: number
+  heroHeight: number
+  heroIntrinsicsNorm: NormalizedIntrinsics
+}): SecondaryPointClass {
+  const {
+    wx,
+    wy,
+    wz,
+    heroDepth,
+    heroTearMask,
+    heroWidth,
+    heroHeight,
+    heroIntrinsicsNorm,
+  } = params
+
+  const zProj = -wz
+  if (!Number.isFinite(zProj) || zProj <= 1e-4) {
+    return 'behind-camera'
+  }
+
+  const u = (wx / zProj) * heroIntrinsicsNorm.fxNorm + heroIntrinsicsNorm.cxNorm
+  const v = (-wy / zProj) * heroIntrinsicsNorm.fyNorm + heroIntrinsicsNorm.cyNorm
+
+  if (u < 0 || u >= 1 || v < 0 || v >= 1) {
+    return 'out-of-frustum'
+  }
+
+  const px = Math.min(heroWidth - 1, Math.max(0, Math.round(u * (heroWidth - 1))))
+  const py = Math.min(heroHeight - 1, Math.max(0, Math.round(v * (heroHeight - 1))))
+  const heroZ = sampleGridBilinear(heroDepth, heroWidth, heroHeight, u, v)
+  if (!Number.isFinite(heroZ) || heroZ <= 1e-4) {
+    return 'hero-tear-fill'
+  }
+
+  // Strictly floating in front of Hero geometry → likely moving subject in Live Photo
+  if (zProj < heroZ * 0.92) {
+    return 'dynamic-ghost'
+  }
+
+  // Behind a Hero depth discontinuity tear edge → allow filling silhouette cracks
+  if (heroTearMask[py * heroWidth + px] === 1 && zProj >= heroZ * 0.95) {
+    return 'hero-tear-fill'
+  }
+
+  // True disocclusion behind Hero foreground surface
+  if (zProj > heroZ * 1.055) {
+    return 'disoccluded'
+  }
+
+  return 'hero-visible'
+}
+
+/**
+ * Build aligned View-0 OpenGL camera models, median scene center, hero framing,
+ * and baseline metrics from DA3 outputs + refined Hero depth.
+ */
+export function buildAlignedSceneGeometry(params: {
+  numViews: number
+  da3Width: number
+  da3Height: number
+  depths: Float32Array
+  confidences: Float32Array
+  extrinsics: Float32Array
+  intrinsics: Float32Array
+  heroDepth?: Float32Array
+  heroDepthWidth?: number
+  heroDepthHeight?: number
+  confDropPercentile?: number
+}): AlignedSceneGeometry {
   const {
     numViews,
-    width,
-    height,
+    da3Width,
+    da3Height,
     depths,
     confidences,
     extrinsics,
     intrinsics,
-    rgbFrames,
-  } = input
-  const confDropPercentile = input.confDropPercentile ?? 0.12
-  const maxSplats = Math.max(2_000, input.maxSplats ?? 220_000)
-
-  const pixelsPerView = width * height
+  } = params
+  const confDropPercentile = params.confDropPercentile ?? 0.12
+  const pixelsPerView = da3Width * da3Height
   const totalPixels = numViews * pixelsPerView
-  if (numViews <= 0 || pixelsPerView <= 0) {
-    throw new Error('No depth views to synthesize.')
-  }
 
-  // 1. Compute global confidence threshold & depth outlier ceiling on a stride sample.
+  // 1. Global confidence floor (used for secondary views) & depth range
   const sampleStride = Math.max(1, Math.floor(totalPixels / 16_384))
   const confSamples: number[] = []
   const depthSamples: number[] = []
   for (let i = 0; i < totalPixels; i += sampleStride) {
-    const d = depths[i]
-    const c = confidences[i]
+    const d = depths[i]!
+    const c = confidences[i]!
     if (Number.isFinite(d) && d > 1e-4 && Number.isFinite(c)) {
       confSamples.push(c)
       depthSamples.push(d)
@@ -225,7 +420,7 @@ export function depthViewsToGaussianPly(
   )
   const minDepth = Math.max(1e-3, percentileSorted(depthArr, 0.005) * 0.5)
 
-  // 2. Camera-0 OpenGL alignment transform: A_no_center = M @ w2c0
+  // 2. Camera-0 OpenGL alignment: alignNoCenter = diag(1, -1, -1, 1) @ w2c0
   const w2c0 = asHomogeneous44(extrinsics, 0)
   const cvToGl = new Float64Array(16)
   cvToGl[0] = 1
@@ -234,334 +429,233 @@ export function depthViewsToGaussianPly(
   cvToGl[15] = 1
   const alignNoCenter = mulMat4(cvToGl, w2c0)
 
-  // Precompute per-view cam-to-aligned-world transforms (`T_v = alignNoCenter @ c2w[v]`)
-  // and camera centers in aligned OpenGL world space.
-  const viewTransforms: Mat4[] = []
+  const viewCameras: ViewCameraModel[] = []
   const rawCamCenters: Array<[number, number, number]> = []
-  const viewInvK: Array<{
-    invFx: number
-    invFy: number
-    cx: number
-    cy: number
-    focal: number
-  }> = []
 
   for (let v = 0; v < numViews; v++) {
     const w2c = asHomogeneous44(extrinsics, v * 12)
     const c2w = invertAffine44(w2c)
     const camToAligned = mulMat4(alignNoCenter, c2w)
-    viewTransforms.push(camToAligned)
-    rawCamCenters.push([camToAligned[3], camToAligned[7], camToAligned[11]])
+    const camCenter: [number, number, number] = [
+      camToAligned[3]!,
+      camToAligned[7]!,
+      camToAligned[11]!,
+    ]
+    rawCamCenters.push(camCenter)
 
     const kOff = v * 9
-    const fxRaw = intrinsics[kOff + 0]
-    const fyRaw = intrinsics[kOff + 4]
-    const cxRaw = intrinsics[kOff + 2]
-    const cyRaw = intrinsics[kOff + 5]
-    const fx =
-      Number.isFinite(fxRaw) && Math.abs(fxRaw) > 1 ? fxRaw : width * 0.9
-    const fy =
-      Number.isFinite(fyRaw) && Math.abs(fyRaw) > 1 ? fyRaw : height * 0.9
-    const cx = Number.isFinite(cxRaw) && cxRaw > 0 ? cxRaw : width * 0.5
-    const cy = Number.isFinite(cyRaw) && cyRaw > 0 ? cyRaw : height * 0.5
-    viewInvK.push({
+    const fxRaw = intrinsics[kOff + 0]!
+    const fyRaw = intrinsics[kOff + 4]!
+    const cxRaw = intrinsics[kOff + 2]!
+    const cyRaw = intrinsics[kOff + 5]!
+    const rawValid =
+      Number.isFinite(fxRaw) &&
+      Math.abs(fxRaw) > 1 &&
+      Number.isFinite(fyRaw) &&
+      Math.abs(fyRaw) > 1
+    // Keep fx/fy consistent with the valid photographic FOV range [25°, 80°]
+    // so Hero mesh unprojection and PerspectiveCamera FOV match 1:1 even on
+    // low-parallax or flat synthetic inputs.
+    const minFy = da3Height / (2 * Math.tan((40 * Math.PI) / 180)) // 80° max FOV
+    const maxFy = da3Height / (2 * Math.tan((12.5 * Math.PI) / 180)) // 25° min FOV
+    const fyUnclamped = rawValid ? Math.abs(fyRaw) : da3Height * 0.9
+    const fy = Math.max(minFy, Math.min(maxFy, fyUnclamped))
+    const focalScale = fy / Math.max(1e-4, fyUnclamped)
+    const fx = rawValid ? Math.abs(fxRaw) * focalScale : da3Width * 0.9
+    const cx = Number.isFinite(cxRaw) && cxRaw > 0 && cxRaw < da3Width ? cxRaw : da3Width * 0.5
+    const cy = Number.isFinite(cyRaw) && cyRaw > 0 && cyRaw < da3Height ? cyRaw : da3Height * 0.5
+
+    viewCameras.push({
+      camToAligned,
+      camCenter,
       invFx: 1 / fx,
       invFy: 1 / fy,
       cx,
       cy,
-      focal: 0.5 * (Math.abs(fx) + Math.abs(fy)),
+      focal: 0.5 * (fx + fy),
+      intrinsicsNorm: {
+        fxNorm: fx / da3Width,
+        fyNorm: fy / da3Height,
+        cxNorm: cx / da3Width,
+        cyNorm: cy / da3Height,
+      },
     })
   }
 
-  // 3. Estimate median base pixel footprint for spatial voxel fusion.
   const avgFocal =
-    viewInvK.reduce((acc, k) => acc + k.focal, 0) / Math.max(1, numViews)
-  const medianPixelWorld = medianDepth / Math.max(30, avgFocal)
-  // Voxel size slightly under pixel footprint fuses duplicate multi-view surfaces
-  // while preserving single-view crispness.
-  const voxelSize = Math.max(1e-4, medianPixelWorld * 0.85)
-  const invVoxel = 1 / voxelSize
+    viewCameras.reduce((acc, c) => acc + c.focal, 0) / Math.max(1, numViews)
+  const heroCam = viewCameras[0]!
+  const heroIntrinsicsNorm = heroCam.intrinsicsNorm
+  const heroFovY = computeHeroFovY(1 / heroCam.invFy, da3Height)
 
-  // Spatial voxel hash map storing confidence-weighted fused splat attributes.
-  // Flat typed arrays avoid creating hundreds of thousands of JS objects!
-  const initialCap = Math.min(totalPixels, Math.round(maxSplats * 1.45))
-  const vPos = new Float32Array(initialCap * 3)
-  const vCol = new Float32Array(initialCap * 3)
-  const vNorm = new Float32Array(initialCap * 3)
-  const vScale = new Float32Array(initialCap * 2) // [sTangent1, sTangent2]
-  const vOpacity = new Float32Array(initialCap)
-  const vWeight = new Float32Array(initialCap)
-  const voxelIndex = new Map<string, number>()
-  let fusedCount = 0
+  // 3. Estimate scene median coordinate & radius from Hero view unprojection
+  const hDepth = params.heroDepth ?? depths.subarray(0, pixelsPerView)
+  const hW = params.heroDepthWidth ?? da3Width
+  const hH = params.heroDepthHeight ?? da3Height
+  const statStep = Math.max(1, Math.floor(Math.sqrt((hW * hH) / 2048)))
+  const xs: number[] = []
+  const ys: number[] = []
+  const zs: number[] = []
+  const invFxN = 1 / heroIntrinsicsNorm.fxNorm
+  const invFyN = 1 / heroIntrinsicsNorm.fyNorm
 
-  // Subsample stride if total pixels greatly exceed budget
-  const pixelStep = totalPixels > maxSplats * 2.4 ? 2 : 1
-  const viewPts = new Float32Array(pixelsPerView * 3)
-  const viewValid = new Uint8Array(pixelsPerView)
-
-  for (let v = 0; v < numViews; v++) {
-    const T = viewTransforms[v]
-    const camX = rawCamCenters[v][0]
-    const camY = rawCamCenters[v][1]
-    const camZ = rawCamCenters[v][2]
-    const { invFx, invFy, cx, cy, focal } = viewInvK[v]
-    const dBase = v * pixelsPerView
-    const rgbBase = dBase * 3
-
-    // Unproject all pixels of view v into aligned OpenGL world space
-    for (let y = 0; y < height; y++) {
-      const rayY = (y - cy) * invFy
-      const rowOff = y * width
-      for (let x = 0; x < width; x++) {
-        const idx = rowOff + x
-        const d = depths[dBase + idx]
-        const c = confidences[dBase + idx]
-        if (
-          !Number.isFinite(d) ||
-          d < minDepth ||
-          d > maxDepth ||
-          !Number.isFinite(c) ||
-          c < confThreshold
-        ) {
-          viewValid[idx] = 0
-          continue
-        }
-        const xc = (x - cx) * invFx * d
-        const yc = rayY * d
-        const zc = d
-        const wx = T[0] * xc + T[1] * yc + T[2] * zc + T[3]
-        const wy = T[4] * xc + T[5] * yc + T[6] * zc + T[7]
-        const wz = T[8] * xc + T[9] * yc + T[10] * zc + T[11]
-        viewPts[idx * 3] = wx
-        viewPts[idx * 3 + 1] = wy
-        viewPts[idx * 3 + 2] = wz
-        viewValid[idx] = 1
-      }
-    }
-
-    // Compute surface normals, prune depth cliffs, and fuse into voxel grid
-    const footprintFactor = pixelStep === 1 ? 0.92 : 1.55
-    for (let y = 0; y < height; y += pixelStep) {
-      const rowOff = y * width
-      for (let x = 0; x < width; x += pixelStep) {
-        const idx = rowOff + x
-        if (!viewValid[idx]) continue
-
-        const d = depths[dBase + idx]
-        // Depth discontinuity check (flying pixel suppression)
-        let maxRelJump = 0
-        if (x > 0 && viewValid[idx - 1]) {
-          maxRelJump = Math.max(
-            maxRelJump,
-            Math.abs(depths[dBase + idx - 1] - d) / d,
-          )
-        }
-        if (x + 1 < width && viewValid[idx + 1]) {
-          maxRelJump = Math.max(
-            maxRelJump,
-            Math.abs(depths[dBase + idx + 1] - d) / d,
-          )
-        }
-        if (y > 0 && viewValid[idx - width]) {
-          maxRelJump = Math.max(
-            maxRelJump,
-            Math.abs(depths[dBase + idx - width] - d) / d,
-          )
-        }
-        if (y + 1 < height && viewValid[idx + width]) {
-          maxRelJump = Math.max(
-            maxRelJump,
-            Math.abs(depths[dBase + idx + width] - d) / d,
-          )
-        }
-        // Drop harsh occlusion cliff flying pixels
-        if (maxRelJump > 0.16) continue
-
-        const wx = viewPts[idx * 3]
-        const wy = viewPts[idx * 3 + 1]
-        const wz = viewPts[idx * 3 + 2]
-
-        // Estimate local tangent vectors (du, dv) from valid neighbors
-        const leftOk =
-          x > 0 &&
-          viewValid[idx - 1] &&
-          Math.abs(depths[dBase + idx - 1] - d) / d < 0.08
-        const rightOk =
-          x + 1 < width &&
-          viewValid[idx + 1] &&
-          Math.abs(depths[dBase + idx + 1] - d) / d < 0.08
-        const upOk =
-          y > 0 &&
-          viewValid[idx - width] &&
-          Math.abs(depths[dBase + idx - width] - d) / d < 0.08
-        const downOk =
-          y + 1 < height &&
-          viewValid[idx + width] &&
-          Math.abs(depths[dBase + idx + width] - d) / d < 0.08
-
-        let dux = 0, duy = 0, duz = 0
-        let dvx = 0, dvy = 0, dvz = 0
-        if (leftOk && rightOk) {
-          dux = (viewPts[(idx + 1) * 3] - viewPts[(idx - 1) * 3]) * 0.5
-          duy = (viewPts[(idx + 1) * 3 + 1] - viewPts[(idx - 1) * 3 + 1]) * 0.5
-          duz = (viewPts[(idx + 1) * 3 + 2] - viewPts[(idx - 1) * 3 + 2]) * 0.5
-        } else if (rightOk) {
-          dux = viewPts[(idx + 1) * 3] - wx
-          duy = viewPts[(idx + 1) * 3 + 1] - wy
-          duz = viewPts[(idx + 1) * 3 + 2] - wz
-        } else if (leftOk) {
-          dux = wx - viewPts[(idx - 1) * 3]
-          duy = wy - viewPts[(idx - 1) * 3 + 1]
-          duz = wz - viewPts[(idx - 1) * 3 + 2]
-        }
-
-        if (upOk && downOk) {
-          dvx = (viewPts[(idx + width) * 3] - viewPts[(idx - width) * 3]) * 0.5
-          dvy =
-            (viewPts[(idx + width) * 3 + 1] - viewPts[(idx - width) * 3 + 1]) *
-            0.5
-          dvz =
-            (viewPts[(idx + width) * 3 + 2] - viewPts[(idx - width) * 3 + 2]) *
-            0.5
-        } else if (downOk) {
-          dvx = viewPts[(idx + width) * 3] - wx
-          dvy = viewPts[(idx + width) * 3 + 1] - wy
-          dvz = viewPts[(idx + width) * 3 + 2] - wz
-        } else if (upOk) {
-          dvx = wx - viewPts[(idx - width) * 3]
-          dvy = wy - viewPts[(idx - width) * 3 + 1]
-          dvz = wz - viewPts[(idx - width) * 3 + 2]
-        }
-
-        // Surface normal = normalize(du × dv), oriented toward camera
-        let nx = duy * dvz - duz * dvy
-        let ny = duz * dvx - dux * dvz
-        let nz = dux * dvy - duy * dvx
-        const nLen = Math.hypot(nx, ny, nz)
-        const toCamX = camX - wx
-        const toCamY = camY - wy
-        const toCamZ = camZ - wz
-        if (nLen > 1e-8) {
-          nx /= nLen
-          ny /= nLen
-          nz /= nLen
-          if (nx * toCamX + ny * toCamY + nz * toCamZ < 0) {
-            nx = -nx
-            ny = -ny
-            nz = -nz
-          }
-        } else {
-          const tcLen = Math.hypot(toCamX, toCamY, toCamZ) || 1
-          nx = toCamX / tcLen
-          ny = toCamY / tcLen
-          nz = toCamZ / tcLen
-        }
-
-        // Tangent radii match projected pixel footprint, gently widened on oblique angles
-        const baseRadius = (d / Math.max(30, focal)) * footprintFactor
-        const duLen = Math.hypot(dux, duy, duz)
-        const dvLen = Math.hypot(dvx, dvy, dvz)
-        const s1 =
-          duLen > 1e-6
-            ? Math.max(baseRadius * 0.65, Math.min(baseRadius * 2.1, duLen * 0.88))
-            : baseRadius
-        const s2 =
-          dvLen > 1e-6
-            ? Math.max(baseRadius * 0.65, Math.min(baseRadius * 2.1, dvLen * 0.88))
-            : baseRadius
-
-        // Soften opacity slightly near moderate depth transitions
-        const edgeFade = maxRelJump > 0.08 ? 0.72 : 0.94
-        const weight = Math.max(0.05, confidences[dBase + idx])
-        const r = rgbFrames[rgbBase + idx * 3] / 255
-        const g = rgbFrames[rgbBase + idx * 3 + 1] / 255
-        const b = rgbFrames[rgbBase + idx * 3 + 2] / 255
-
-        const vx = Math.round(wx * invVoxel)
-        const vy = Math.round(wy * invVoxel)
-        const vz = Math.round(wz * invVoxel)
-        const key = `${vx},${vy},${vz}`
-        const existing = voxelIndex.get(key)
-
-        if (existing !== undefined) {
-          const wOld = vWeight[existing]
-          const wNew = wOld + weight
-          const a = wOld / wNew
-          const wB = weight / wNew
-          vPos[existing * 3] = vPos[existing * 3] * a + wx * wB
-          vPos[existing * 3 + 1] = vPos[existing * 3 + 1] * a + wy * wB
-          vPos[existing * 3 + 2] = vPos[existing * 3 + 2] * a + wz * wB
-          vCol[existing * 3] = vCol[existing * 3] * a + r * wB
-          vCol[existing * 3 + 1] = vCol[existing * 3 + 1] * a + g * wB
-          vCol[existing * 3 + 2] = vCol[existing * 3 + 2] * a + b * wB
-          vNorm[existing * 3] = vNorm[existing * 3] * a + nx * wB
-          vNorm[existing * 3 + 1] = vNorm[existing * 3 + 1] * a + ny * wB
-          vNorm[existing * 3 + 2] = vNorm[existing * 3 + 2] * a + nz * wB
-          vScale[existing * 2] = Math.min(vScale[existing * 2], s1) * 0.6 + s1 * 0.4
-          vScale[existing * 2 + 1] =
-            Math.min(vScale[existing * 2 + 1], s2) * 0.6 + s2 * 0.4
-          vOpacity[existing] = Math.max(vOpacity[existing], edgeFade)
-          vWeight[existing] = wNew
-        } else if (fusedCount < initialCap) {
-          const slot = fusedCount++
-          voxelIndex.set(key, slot)
-          vPos[slot * 3] = wx
-          vPos[slot * 3 + 1] = wy
-          vPos[slot * 3 + 2] = wz
-          vCol[slot * 3] = r
-          vCol[slot * 3 + 1] = g
-          vCol[slot * 3 + 2] = b
-          vNorm[slot * 3] = nx
-          vNorm[slot * 3 + 1] = ny
-          vNorm[slot * 3 + 2] = nz
-          vScale[slot * 2] = s1
-          vScale[slot * 2 + 1] = s2
-          vOpacity[slot] = edgeFade
-          vWeight[slot] = weight
-        }
-      }
+  for (let y = 0; y < hH; y += statStep) {
+    const v = hH <= 1 ? 0.5 : y / (hH - 1)
+    const rayY = (v - heroIntrinsicsNorm.cyNorm) * invFyN
+    for (let x = 0; x < hW; x += statStep) {
+      const d = hDepth[y * hW + x]!
+      if (!Number.isFinite(d) || d < minDepth || d > maxDepth) continue
+      const u = hW <= 1 ? 0.5 : x / (hW - 1)
+      xs.push((u - heroIntrinsicsNorm.cxNorm) * invFxN * d)
+      ys.push(-rayY * d)
+      zs.push(-d)
     }
   }
 
-  voxelIndex.clear()
-
-  if (fusedCount === 0) {
-    throw new Error(
-      'No valid 3D Gaussian splats survived confidence filtering. Try a clip with more texture or better lighting.',
-    )
-  }
-
-  // 4. Center the reconstructed scene on its median coordinate and compute radius.
-  const statSamples = Math.min(fusedCount, 4096)
-  const sxArr = new Float32Array(statSamples)
-  const syArr = new Float32Array(statSamples)
-  const szArr = new Float32Array(statSamples)
-  for (let i = 0; i < statSamples; i++) {
-    const src = Math.min(fusedCount - 1, Math.floor((i / statSamples) * fusedCount))
-    sxArr[i] = vPos[src * 3]
-    syArr[i] = vPos[src * 3 + 1]
-    szArr[i] = vPos[src * 3 + 2]
-  }
-  sxArr.sort()
-  syArr.sort()
-  szArr.sort()
-
-  const medX = percentileSorted(sxArr, 0.5)
-  const medY = percentileSorted(syArr, 0.5)
-  const medZ = percentileSorted(szArr, 0.5)
-  const extentX = Math.max(1e-3, percentileSorted(sxArr, 0.95) - percentileSorted(sxArr, 0.05))
-  const extentY = Math.max(1e-3, percentileSorted(syArr, 0.95) - percentileSorted(syArr, 0.05))
-  const extentZ = Math.max(1e-3, percentileSorted(szArr, 0.95) - percentileSorted(szArr, 0.05))
+  const sxArr = Float32Array.from(xs).sort()
+  const syArr = Float32Array.from(ys).sort()
+  const szArr = Float32Array.from(zs).sort()
+  const medX = sxArr.length > 0 ? percentileSorted(sxArr, 0.5) : 0
+  const medY = syArr.length > 0 ? percentileSorted(syArr, 0.5) : 0
+  const medZ = szArr.length > 0 ? percentileSorted(szArr, 0.5) : -medianDepth
+  const extentX = sxArr.length > 1 ? Math.max(1e-3, percentileSorted(sxArr, 0.95) - percentileSorted(sxArr, 0.05)) : medianDepth
+  const extentY = syArr.length > 1 ? Math.max(1e-3, percentileSorted(syArr, 0.95) - percentileSorted(syArr, 0.05)) : medianDepth
+  const extentZ = szArr.length > 1 ? Math.max(1e-3, percentileSorted(szArr, 0.95) - percentileSorted(szArr, 0.05)) : medianDepth
   const sceneRadius = Math.max(0.25, Math.hypot(extentX, extentY, extentZ) * 0.5)
 
   const cameraTrajectory: Array<[number, number, number]> = rawCamCenters.map(
     ([cx, cy, cz]) => [cx - medX, cy - medY, cz - medZ],
   )
+  const heroPosition: [number, number, number] = cameraTrajectory[0] ?? [-medX, -medY, -medZ]
+  // Strictly along Hero Camera 0's optical axis (-Z in aligned OpenGL world) at medianDepth
+  const heroLookTarget: [number, number, number] = [
+    heroPosition[0],
+    heroPosition[1],
+    heroPosition[2] - medianDepth,
+  ]
+  const baselineRatio = computeBaselineRatio(cameraTrajectory, medianDepth)
 
-  // 5. Subsample cleanly if fusedCount > maxSplats and encode standard INRIA 3DGS .ply
-  const stride = fusedCount > maxSplats ? fusedCount / maxSplats : 1
-  const outCount = stride > 1 ? maxSplats : fusedCount
+  return {
+    viewCameras,
+    rawCamCenters,
+    cameraTrajectory,
+    medOffset: [medX, medY, medZ],
+    heroPosition,
+    heroLookTarget,
+    heroFovY,
+    heroIntrinsicsNorm,
+    medianDepth,
+    minDepth,
+    maxDepth,
+    avgFocal,
+    sceneRadius,
+    baselineRatio,
+    confThreshold,
+  }
+}
 
+/**
+ * Edge-preserving bilinear depth sample: if the 4 surrounding DA3 depth texels
+ * cross a sharp discontinuity (>10% jump), falls back to nearest texel so
+ * upsampled secondary pixels never float in mid-air across silhouettes.
+ */
+function sampleDepthEdgePreserving(
+  depth: Float32Array,
+  width: number,
+  height: number,
+  u: number,
+  v: number,
+): number {
+  const x = Math.min(width - 1, Math.max(0, u * (width - 1)))
+  const y = Math.min(height - 1, Math.max(0, v * (height - 1)))
+  const x0 = Math.floor(x)
+  const y0 = Math.floor(y)
+  const x1 = Math.min(width - 1, x0 + 1)
+  const y1 = Math.min(height - 1, y0 + 1)
+  const tx = x - x0
+  const ty = y - y0
+
+  const d00 = depth[y0 * width + x0]!
+  const d10 = depth[y0 * width + x1]!
+  const d01 = depth[y1 * width + x0]!
+  const d11 = depth[y1 * width + x1]!
+  const minD = Math.min(d00, d10, d01, d11)
+  const maxD = Math.max(d00, d10, d01, d11)
+
+  if (minD <= 1e-4 || maxD / minD > 1.1) {
+    const nx = tx < 0.5 ? x0 : x1
+    const ny = ty < 0.5 ? y0 : y1
+    return depth[ny * width + nx]!
+  }
+
+  return (
+    (d00 * (1 - tx) + d10 * tx) * (1 - ty) +
+    (d01 * (1 - tx) + d11 * tx) * ty
+  )
+}
+
+interface EncodedSplatBuffers {
+  count: number
+  vPos: Float32Array
+  vCol: Float32Array
+  vNorm: Float32Array
+  vScale: Float32Array
+  vOpacity: Float32Array
+  vScore: Float32Array
+}
+
+function encodePlyFromBuffers(params: {
+  buffers: EncodedSplatBuffers
+  medOffset: [number, number, number]
+  sceneRadius: number
+  maxSplats: number
+  use2DGS: boolean
+}): { plyBytes: Uint8Array; splatCount: number } {
+  const { buffers, medOffset, sceneRadius, maxSplats, use2DGS } = params
+  const { count, vPos, vCol, vNorm, vScale, vOpacity, vScore } = buffers
+
+  // Importance-ranked selection with scale compensation when over budget
+  let selectedIndices: Uint32Array
+  let scaleBoost = 1.0
+  if (count <= maxSplats) {
+    selectedIndices = new Uint32Array(count)
+    for (let i = 0; i < count; i++) selectedIndices[i] = i
+  } else {
+    // Score quantile filter + deterministic hash tie-breaker (avoids scanline stripe holes!)
+    const sampleN = Math.min(count, 8192)
+    const sampleScores = new Float32Array(sampleN)
+    for (let i = 0; i < sampleN; i++) {
+      sampleScores[i] = vScore[Math.floor((i * count) / sampleN)]!
+    }
+    sampleScores.sort()
+    const keepFrac = maxSplats / count
+    const scoreCutoff = percentileSorted(sampleScores, Math.max(0, 1 - keepFrac * 1.08))
+
+    const picked = new Uint32Array(maxSplats)
+    let outIdx = 0
+    // First pass: keep highest-score splats with deterministic Knuth hash mixing
+    const step = count / maxSplats
+    for (let i = 0; i < count && outIdx < maxSplats; i++) {
+      if (vScore[i]! > scoreCutoff) {
+        picked[outIdx++] = i
+      }
+    }
+    // Fill remaining slots evenly across hash-shuffled indices if ties left room
+    if (outIdx < maxSplats) {
+      const needed = maxSplats - outIdx
+      const fillStride = count / needed
+      for (let k = 0; k < needed && outIdx < maxSplats; k++) {
+        const idx = Math.min(count - 1, Math.floor((k + 0.5) * fillStride))
+        if (vScore[idx]! <= scoreCutoff) {
+          picked[outIdx++] = idx
+        }
+      }
+    }
+    selectedIndices = picked.subarray(0, outIdx)
+    scaleBoost = Math.min(1.45, Math.sqrt(step))
+  }
+
+  const outCount = selectedIndices.length
   const headerText = [
     'ply',
     'format binary_little_endian 1.0',
@@ -598,24 +692,23 @@ export function depthViewsToGaussianPly(
     outCount * bytesPerSplat,
   )
 
-  const scaleMin = Math.max(1e-4, sceneRadius * 0.0008)
-  const scaleMax = Math.max(0.02, sceneRadius * 0.06)
+  const [medX, medY, medZ] = medOffset
+  const scaleMin = Math.max(1e-4, sceneRadius * 0.0005)
+  const scaleMax = Math.max(0.02, sceneRadius * 0.05)
 
   for (let i = 0; i < outCount; i++) {
-    const src =
-      stride > 1 ? Math.min(fusedCount - 1, Math.floor(i * stride)) : i
-    const x = vPos[src * 3] - medX
-    const y = vPos[src * 3 + 1] - medY
-    const z = vPos[src * 3 + 2] - medZ
+    const src = selectedIndices[i]!
+    const x = vPos[src * 3]! - medX
+    const y = vPos[src * 3 + 1]! - medY
+    const z = vPos[src * 3 + 2]! - medZ
 
-    const r = vCol[src * 3]
-    const g = vCol[src * 3 + 1]
-    const b = vCol[src * 3 + 2]
+    const r = vCol[src * 3]!
+    const g = vCol[src * 3 + 1]!
+    const b = vCol[src * 3 + 2]!
 
-    // Orthonormal tangent basis (t1, t2, n) for surface-aligned anisotropic disc
-    let nx = vNorm[src * 3]
-    let ny = vNorm[src * 3 + 1]
-    let nz = vNorm[src * 3 + 2]
+    let nx = vNorm[src * 3]!
+    let ny = vNorm[src * 3 + 1]!
+    let nz = vNorm[src * 3 + 2]!
     const nLen = Math.hypot(nx, ny, nz)
     if (nLen > 1e-6) {
       nx /= nLen
@@ -627,7 +720,6 @@ export function depthViewsToGaussianPly(
       nz = 1
     }
 
-    // Reference axis least aligned with normal
     const refX = Math.abs(ny) < 0.9 ? 0 : 1
     const refY = Math.abs(ny) < 0.9 ? 1 : 0
     const refZ = 0
@@ -649,12 +741,13 @@ export function depthViewsToGaussianPly(
       nx, ny, nz,
     )
 
-    const s1 = Math.max(scaleMin, Math.min(scaleMax, vScale[src * 2]))
-    const s2 = Math.max(scaleMin, Math.min(scaleMax, vScale[src * 2 + 1]))
-    // Flattened surface-normal thickness (anisotropic disc splat)
-    const sN = Math.max(scaleMin * 0.35, Math.min(s1, s2) * 0.24)
+    const s1 = Math.max(scaleMin, Math.min(scaleMax, vScale[src * 2]! * scaleBoost))
+    const s2 = Math.max(scaleMin, Math.min(scaleMax, vScale[src * 2 + 1]! * scaleBoost))
+    const logSn = use2DGS
+      ? LN_SCALE_2DGS_ZERO
+      : Math.log(Math.max(scaleMin * 0.3, Math.min(s1, s2) * 0.2))
 
-    const op = Math.max(0.1, Math.min(0.98, vOpacity[src]))
+    const op = Math.max(0.1, Math.min(0.99, vOpacity[src]!))
     const logitOp = Math.log(op / (1 - op))
 
     const off = i * bytesPerSplat
@@ -667,18 +760,859 @@ export function depthViewsToGaussianPly(
     outView.setFloat32(off + 24, logitOp, true)
     outView.setFloat32(off + 28, Math.log(s1), true)
     outView.setFloat32(off + 32, Math.log(s2), true)
-    outView.setFloat32(off + 36, Math.log(sN), true)
+    outView.setFloat32(off + 36, logSn, true)
     outView.setFloat32(off + 40, qw, true)
     outView.setFloat32(off + 44, qx, true)
     outView.setFloat32(off + 48, qy, true)
     outView.setFloat32(off + 52, qz, true)
   }
 
+  return { plyBytes, splatCount: outCount }
+}
+
+/**
+ * Streaming, memory-safe accumulator for secondary video frames in
+ * Hero-Anchored Hybrid 3D Space. Processes ONE high-resolution secondary frame
+ * at a time, gating every pixel against Hero View 0's depth buffer + tear mask
+ * to eliminate primary-view blurring and dynamic-subject ghosting.
+ */
+export class StreamingDisocclusionAccumulator {
+  private readonly geometry: AlignedSceneGeometry
+  private readonly heroDepth: Float32Array
+  private readonly heroTearMask: Uint8Array
+  private readonly heroWidth: number
+  private readonly heroHeight: number
+  private readonly maxSplats: number
+  private readonly use2DGS: boolean
+  private readonly capacity: number
+
+  private readonly vPos: Float32Array
+  private readonly vCol: Float32Array
+  private readonly vNorm: Float32Array
+  private readonly vScale: Float32Array
+  private readonly vOpacity: Float32Array
+  private readonly vScore: Float32Array
+  private readonly cellIndex = new Map<string, number>()
+  private fusedCount = 0
+
+  public stats = {
+    outOfFrustum: 0,
+    disoccluded: 0,
+    tearFill: 0,
+    wideAngleBackup: 0,
+    rejectedHeroVisible: 0,
+    rejectedDynamicGhost: 0,
+  }
+
+  constructor(params: {
+    geometry: AlignedSceneGeometry
+    heroDepth: Float32Array
+    heroTearMask: Uint8Array
+    heroWidth: number
+    heroHeight: number
+    maxSplats: number
+    use2DGS?: boolean
+  }) {
+    this.geometry = params.geometry
+    this.heroDepth = params.heroDepth
+    this.heroTearMask = params.heroTearMask
+    this.heroWidth = params.heroWidth
+    this.heroHeight = params.heroHeight
+    this.maxSplats = Math.max(2_000, params.maxSplats)
+    this.use2DGS = params.use2DGS ?? true
+    this.capacity = Math.round(this.maxSplats * 1.35)
+
+    this.vPos = new Float32Array(this.capacity * 3)
+    this.vCol = new Float32Array(this.capacity * 3)
+    this.vNorm = new Float32Array(this.capacity * 3)
+    this.vScale = new Float32Array(this.capacity * 2)
+    this.vOpacity = new Float32Array(this.capacity)
+    this.vScore = new Float32Array(this.capacity)
+  }
+
+  private pushSplat(
+    wx: number,
+    wy: number,
+    wz: number,
+    r: number,
+    g: number,
+    b: number,
+    nx: number,
+    ny: number,
+    nz: number,
+    s1: number,
+    s2: number,
+    opacity: number,
+    score: number,
+    cellFocal: number,
+  ): void {
+    const key = computeDepthAdaptiveCellKey(
+      wx,
+      wy,
+      wz,
+      this.geometry.medianDepth,
+      cellFocal,
+      0.85,
+    )
+    const existing = this.cellIndex.get(key)
+
+    if (existing !== undefined) {
+      const oldScore = this.vScore[existing]!
+      const colorDiff =
+        Math.abs(this.vCol[existing * 3]! - r) +
+        Math.abs(this.vCol[existing * 3 + 1]! - g) +
+        Math.abs(this.vCol[existing * 3 + 2]! - b)
+
+      if (colorDiff < 0.2) {
+        // Consistent views: gently stabilize position/normal & lightly denoise color
+        const wNew = oldScore + score
+        const a = oldScore / wNew
+        const wB = score / wNew
+        this.vPos[existing * 3] = this.vPos[existing * 3]! * a + wx * wB
+        this.vPos[existing * 3 + 1] = this.vPos[existing * 3 + 1]! * a + wy * wB
+        this.vPos[existing * 3 + 2] = this.vPos[existing * 3 + 2]! * a + wz * wB
+        this.vCol[existing * 3] = this.vCol[existing * 3]! * a + r * wB
+        this.vCol[existing * 3 + 1] = this.vCol[existing * 3 + 1]! * a + g * wB
+        this.vCol[existing * 3 + 2] = this.vCol[existing * 3 + 2]! * a + b * wB
+        this.vNorm[existing * 3] = this.vNorm[existing * 3]! * a + nx * wB
+        this.vNorm[existing * 3 + 1] = this.vNorm[existing * 3 + 1]! * a + ny * wB
+        this.vNorm[existing * 3 + 2] = this.vNorm[existing * 3 + 2]! * a + nz * wB
+        this.vScale[existing * 2] = Math.min(this.vScale[existing * 2]!, s1) * 0.65 + s1 * 0.35
+        this.vScale[existing * 2 + 1] = Math.min(this.vScale[existing * 2 + 1]!, s2) * 0.65 + s2 * 0.35
+        this.vOpacity[existing] = Math.max(this.vOpacity[existing]!, opacity)
+        this.vScore[existing] = Math.max(oldScore, score)
+      } else if (score > oldScore) {
+        // Sharpest / highest-confidence winner takes color (never averages misaligned edges!)
+        this.vPos[existing * 3] = wx
+        this.vPos[existing * 3 + 1] = wy
+        this.vPos[existing * 3 + 2] = wz
+        this.vCol[existing * 3] = r
+        this.vCol[existing * 3 + 1] = g
+        this.vCol[existing * 3 + 2] = b
+        this.vNorm[existing * 3] = nx
+        this.vNorm[existing * 3 + 1] = ny
+        this.vNorm[existing * 3 + 2] = nz
+        this.vScale[existing * 2] = s1
+        this.vScale[existing * 2 + 1] = s2
+        this.vOpacity[existing] = opacity
+        this.vScore[existing] = score
+      }
+    } else if (this.fusedCount < this.capacity) {
+      const slot = this.fusedCount++
+      this.cellIndex.set(key, slot)
+      this.vPos[slot * 3] = wx
+      this.vPos[slot * 3 + 1] = wy
+      this.vPos[slot * 3 + 2] = wz
+      this.vCol[slot * 3] = r
+      this.vCol[slot * 3 + 1] = g
+      this.vCol[slot * 3 + 2] = b
+      this.vNorm[slot * 3] = nx
+      this.vNorm[slot * 3 + 1] = ny
+      this.vNorm[slot * 3 + 2] = nz
+      this.vScale[slot * 2] = s1
+      this.vScale[slot * 2 + 1] = s2
+      this.vOpacity[slot] = opacity
+      this.vScore[slot] = score
+    }
+  }
+
+  /**
+   * Stream a single high-resolution secondary video frame through the Hero
+   * visibility & ghost gate and accumulate surviving 2DGS surfels.
+   */
+  public ingestSecondaryFrame(params: {
+    viewIndex: number
+    /** High-res RGBA pixels [frameHeight * frameWidth * 4] */
+    frameRgba: Uint8ClampedArray
+    frameWidth: number
+    frameHeight: number
+    da3Depth: Float32Array
+    da3Conf: Float32Array
+    da3Width: number
+    da3Height: number
+    /** Normalized sharpness weight in [0.25..2.0] */
+    sharpnessWeight: number
+  }): void {
+    const {
+      viewIndex,
+      frameRgba,
+      frameWidth,
+      frameHeight,
+      da3Depth,
+      da3Conf,
+      da3Width,
+      da3Height,
+      sharpnessWeight,
+    } = params
+
+    const cam = this.geometry.viewCameras[viewIndex]
+    if (!cam) return
+
+    const T = cam.camToAligned
+    const [camX, camY, camZ] = cam.camCenter
+    const { minDepth, maxDepth, confThreshold, heroIntrinsicsNorm, baselineRatio } =
+      this.geometry
+
+    // Normalized intrinsics for this secondary frame's high-res pixel grid
+    const fxHi = cam.intrinsicsNorm.fxNorm * frameWidth
+    const fyHi = cam.intrinsicsNorm.fyNorm * frameHeight
+    const cxHi = cam.intrinsicsNorm.cxNorm * frameWidth
+    const cyHi = cam.intrinsicsNorm.cyNorm * frameHeight
+    const invFxHi = 1 / Math.max(1, fxHi)
+    const invFyHi = 1 / Math.max(1, fyHi)
+    const focalHi = 0.5 * (fxHi + fyHi)
+
+    // Angle between Hero view and this camera around median depth point (0, 0, -medianDepth)
+    const targetZ = -this.geometry.medianDepth
+    const vx0 = 0
+    const vy0 = 0
+    const vz0 = -targetZ // (0, 0, +medianDepth)
+    const vxv = camX
+    const vyv = camY
+    const vzv = camZ - targetZ
+    const lenV = Math.hypot(vxv, vyv, vzv) || 1
+    const cosCamAngle = Math.max(-1, Math.min(1, (vx0 * vxv + vy0 * vyv + vz0 * vzv) / (Math.abs(vz0) * lenV)))
+    const camAngleDeg = (Math.acos(cosCamAngle) * 180) / Math.PI
+    const allowWideBackup = baselineRatio >= 0.25 && camAngleDeg > 18
+
+    // Sample grid step: keep per-frame work snappy while retaining high-res pixels
+    const pixelStep = frameWidth * frameHeight > 450_000 ? 2 : 1
+    const footprintFactor = pixelStep === 1 ? 0.62 : 1.12
+
+    for (let y = 0; y < frameHeight; y += pixelStep) {
+      const v = frameHeight <= 1 ? 0.5 : y / (frameHeight - 1)
+      const rayY = (y - cyHi) * invFyHi
+      const rowOff = y * frameWidth
+      for (let x = 0; x < frameWidth; x += pixelStep) {
+        const u = frameWidth <= 1 ? 0.5 : x / (frameWidth - 1)
+        const d = sampleDepthEdgePreserving(da3Depth, da3Width, da3Height, u, v)
+        const c = sampleGridBilinear(da3Conf, da3Width, da3Height, u, v)
+        if (
+          !Number.isFinite(d) ||
+          d < minDepth ||
+          d > maxDepth ||
+          !Number.isFinite(c) ||
+          c < confThreshold
+        ) {
+          continue
+        }
+
+        // Cliff check in DA3 grid so we don't emit interpolated flying pixels
+        const dxU = Math.min(1, u + 1 / da3Width)
+        const dyV = Math.min(1, v + 1 / da3Height)
+        const dRight = sampleDepthEdgePreserving(da3Depth, da3Width, da3Height, dxU, v)
+        const dDown = sampleDepthEdgePreserving(da3Depth, da3Width, da3Height, u, dyV)
+        const jumpR = dRight > 1e-4 ? Math.abs(dRight - d) / d : 0
+        const jumpD = dDown > 1e-4 ? Math.abs(dDown - d) / d : 0
+        const maxJump = Math.max(jumpR, jumpD)
+        if (maxJump > 0.14) continue
+
+        const xc = (x - cxHi) * invFxHi * d
+        const yc = rayY * d
+        const zc = d
+        let wx = T[0]! * xc + T[1]! * yc + T[2]! * zc + T[3]!
+        let wy = T[4]! * xc + T[5]! * yc + T[6]! * zc + T[7]!
+        let wz = T[8]! * xc + T[9]! * yc + T[10]! * zc + T[11]!
+
+        const cls = classifySecondaryPointAgainstHero({
+          wx,
+          wy,
+          wz,
+          heroDepth: this.heroDepth,
+          heroTearMask: this.heroTearMask,
+          heroWidth: this.heroWidth,
+          heroHeight: this.heroHeight,
+          heroIntrinsicsNorm,
+        })
+
+        if (cls === 'behind-camera') continue
+        if (cls === 'dynamic-ghost') {
+          this.stats.rejectedDynamicGhost++
+          continue
+        }
+        if (cls === 'hero-visible') {
+          if (!allowWideBackup) {
+            this.stats.rejectedHeroVisible++
+            continue
+          }
+          // Slightly recess backup splat behind Hero mesh so it never z-fights on primary view,
+          // while immediately appearing when Hero triangles discard at steep side angles.
+          const recess = 1.008
+          wx *= recess
+          wy *= recess
+          wz *= recess
+          this.stats.wideAngleBackup++
+        } else if (cls === 'out-of-frustum') {
+          this.stats.outOfFrustum++
+        } else if (cls === 'disoccluded') {
+          this.stats.disoccluded++
+        } else if (cls === 'hero-tear-fill') {
+          this.stats.tearFill++
+        }
+
+        // Estimate local tangent vectors & camera-facing normal
+        const rx = (x + pixelStep - cxHi) * invFxHi * (jumpR < 0.08 ? dRight : d)
+        const ry = rayY * (jumpR < 0.08 ? dRight : d)
+        const rz = jumpR < 0.08 ? dRight : d
+        const dux = T[0]! * rx + T[1]! * ry + T[2]! * rz + T[3]! - wx
+        const duy = T[4]! * rx + T[5]! * ry + T[6]! * rz + T[7]! - wy
+        const duz = T[8]! * rx + T[9]! * ry + T[10]! * rz + T[11]! - wz
+
+        const dx2 = (x - cxHi) * invFxHi * (jumpD < 0.08 ? dDown : d)
+        const dy2 = (y + pixelStep - cyHi) * invFyHi * (jumpD < 0.08 ? dDown : d)
+        const dz2 = jumpD < 0.08 ? dDown : d
+        const dvx = T[0]! * dx2 + T[1]! * dy2 + T[2]! * dz2 + T[3]! - wx
+        const dvy = T[4]! * dx2 + T[5]! * dy2 + T[6]! * dz2 + T[7]! - wy
+        const dvz = T[8]! * dx2 + T[9]! * dy2 + T[10]! * dz2 + T[11]! - wz
+
+        let nx = duy * dvz - duz * dvy
+        let ny = duz * dvx - dux * dvz
+        let nz = dux * dvy - duy * dvx
+        const nLen = Math.hypot(nx, ny, nz)
+        const toCamX = camX - wx
+        const toCamY = camY - wy
+        const toCamZ = camZ - wz
+        if (nLen > 1e-8) {
+          nx /= nLen
+          ny /= nLen
+          nz /= nLen
+          if (nx * toCamX + ny * toCamY + nz * toCamZ < 0) {
+            nx = -nx
+            ny = -ny
+            nz = -nz
+          }
+        } else {
+          const tcLen = Math.hypot(toCamX, toCamY, toCamZ) || 1
+          nx = toCamX / tcLen
+          ny = toCamY / tcLen
+          nz = toCamZ / tcLen
+        }
+
+        const baseRadius = (d / Math.max(30, focalHi)) * footprintFactor
+        const duLen = Math.hypot(dux, duy, duz)
+        const dvLen = Math.hypot(dvx, dvy, dvz)
+        const s1 =
+          duLen > 1e-6
+            ? Math.max(baseRadius * 0.55, Math.min(baseRadius * 1.45, duLen * 0.65))
+            : baseRadius
+        const s2 =
+          dvLen > 1e-6
+            ? Math.max(baseRadius * 0.55, Math.min(baseRadius * 1.45, dvLen * 0.65))
+            : baseRadius
+
+        const rgbaOff = (rowOff + x) * 4
+        const r = frameRgba[rgbaOff]! / 255
+        const g = frameRgba[rgbaOff + 1]! / 255
+        const b = frameRgba[rgbaOff + 2]! / 255
+        const opacity = cls === 'hero-tear-fill' ? 0.96 : maxJump > 0.08 ? 0.84 : 0.96
+        const noveltyBoost =
+          cls === 'out-of-frustum' ? 1.35 : cls === 'disoccluded' ? 1.25 : 1.0
+        const score = Math.max(0.05, c) * sharpnessWeight * noveltyBoost
+
+        this.pushSplat(
+          wx,
+          wy,
+          wz,
+          r,
+          g,
+          b,
+          nx,
+          ny,
+          nz,
+          s1,
+          s2,
+          opacity,
+          score,
+          focalHi,
+        )
+      }
+    }
+  }
+
+  /**
+   * Finalize the Hybrid disocclusion/side-view 2DGS PLY for live Spark viewing.
+   * If zero secondary splats survived (e.g. single still photo), emits a minimal
+   * recessed fallback so Spark's SplatMesh always initializes cleanly.
+   */
+  public finalizeHybridPly(): { plyBytes: Uint8Array; splatCount: number } {
+    this.cellIndex.clear()
+
+    if (this.fusedCount === 0) {
+      // Single-photo or zero-parallax fallback: emit 1 tiny transparent sentinel splat
+      // behind the Hero surface so Spark initializes cleanly with zero visual clutter.
+      const vPos = new Float32Array([0, 0, -this.geometry.medianDepth * 1.02])
+      const vCol = new Float32Array([0.05, 0.07, 0.1])
+      const vNorm = new Float32Array([0, 0, 1])
+      const vScale = new Float32Array([1e-4, 1e-4])
+      const vOpacity = new Float32Array([0.1])
+      const vScore = new Float32Array([1])
+      return encodePlyFromBuffers({
+        buffers: { count: 1, vPos, vCol, vNorm, vScale, vOpacity, vScore },
+        medOffset: this.geometry.medOffset,
+        sceneRadius: this.geometry.sceneRadius,
+        maxSplats: 1,
+        use2DGS: this.use2DGS,
+      })
+    }
+
+    return encodePlyFromBuffers({
+      buffers: {
+        count: this.fusedCount,
+        vPos: this.vPos,
+        vCol: this.vCol,
+        vNorm: this.vNorm,
+        vScale: this.vScale,
+        vOpacity: this.vOpacity,
+        vScore: this.vScore,
+      },
+      medOffset: this.geometry.medOffset,
+      sceneRadius: this.geometry.sceneRadius,
+      maxSplats: this.maxSplats,
+      use2DGS: this.use2DGS,
+    })
+  }
+
+  /**
+   * Build a complete standalone Pure-2DGS `.ply` combining crisp high-res Hero
+   * surfels (sampled directly from the Hero canvas + refined Hero depth with
+   * zero confidence drop) + the accumulated secondary disocclusion surfels.
+   * Called lazily on Download PLY / Download SPZ so live viewing stays lean.
+   */
+  public buildPure2DgsExportPly(params: {
+    heroRgba: Uint8ClampedArray
+    heroRgbWidth: number
+    heroRgbHeight: number
+    maxExportSplats: number
+  }): { plyBytes: Uint8Array; splatCount: number } {
+    const { heroRgba, heroRgbWidth, heroRgbHeight, maxExportSplats } = params
+    const heroCap = Math.min(heroRgbWidth * heroRgbHeight, Math.round(maxExportSplats * 0.7))
+    const step = Math.max(1, Math.ceil(Math.sqrt((heroRgbWidth * heroRgbHeight) / Math.max(1, heroCap))))
+    const heroCols = Math.ceil(heroRgbWidth / step)
+    const heroRows = Math.ceil(heroRgbHeight / step)
+    const maxTotal = heroCols * heroRows + this.fusedCount
+
+    const vPos = new Float32Array(maxTotal * 3)
+    const vCol = new Float32Array(maxTotal * 3)
+    const vNorm = new Float32Array(maxTotal * 3)
+    const vScale = new Float32Array(maxTotal * 2)
+    const vOpacity = new Float32Array(maxTotal)
+    const vScore = new Float32Array(maxTotal)
+    let count = 0
+
+    const { heroIntrinsicsNorm } = this.geometry
+    const fx = heroIntrinsicsNorm.fxNorm * heroRgbWidth
+    const fy = heroIntrinsicsNorm.fyNorm * heroRgbHeight
+    const cx = heroIntrinsicsNorm.cxNorm * heroRgbWidth
+    const cy = heroIntrinsicsNorm.cyNorm * heroRgbHeight
+    const invFx = 1 / Math.max(1, fx)
+    const invFy = 1 / Math.max(1, fy)
+    const focal = 0.5 * (fx + fy)
+    const footprintFactor = step * 0.62
+
+    // 1. High-res Hero surfels (never confidence-dropped!)
+    for (let y = 0; y < heroRgbHeight; y += step) {
+      const v = heroRgbHeight <= 1 ? 0.5 : y / (heroRgbHeight - 1)
+      const rayY = (y - cy) * invFy
+      const rowOff = y * heroRgbWidth
+      for (let x = 0; x < heroRgbWidth; x += step) {
+        const u = heroRgbWidth <= 1 ? 0.5 : x / (heroRgbWidth - 1)
+        const d = sampleDepthEdgePreserving(
+          this.heroDepth,
+          this.heroWidth,
+          this.heroHeight,
+          u,
+          v,
+        )
+        if (!Number.isFinite(d) || d <= 1e-4) continue
+
+        const wx = (x - cx) * invFx * d
+        const wy = -rayY * d
+        const wz = -d
+
+        // Estimate Hero surface normal from refined depth
+        const uR = Math.min(1, (x + step) / Math.max(1, heroRgbWidth - 1))
+        const vD = Math.min(1, (y + step) / Math.max(1, heroRgbHeight - 1))
+        const dR = sampleDepthEdgePreserving(this.heroDepth, this.heroWidth, this.heroHeight, uR, v)
+        const dD = sampleDepthEdgePreserving(this.heroDepth, this.heroWidth, this.heroHeight, u, vD)
+        const useR = dR > 1e-4 && Math.abs(dR - d) / d < 0.1 ? dR : d
+        const useD = dD > 1e-4 && Math.abs(dD - d) / d < 0.1 ? dD : d
+
+        const dux = (x + step - cx) * invFx * useR - wx
+        const duy = -rayY * useR - wy
+        const duz = -useR - wz
+        const dvx = (x - cx) * invFx * useD - wx
+        const dvy = -(y + step - cy) * invFy * useD - wy
+        const dvz = -useD - wz
+
+        let nx = duy * dvz - duz * dvy
+        let ny = duz * dvx - dux * dvz
+        let nz = dux * dvy - duy * dvx
+        const nLen = Math.hypot(nx, ny, nz)
+        if (nLen > 1e-8) {
+          nx /= nLen
+          ny /= nLen
+          nz /= nLen
+          if (nx * -wx + ny * -wy + nz * -wz < 0) {
+            nx = -nx
+            ny = -ny
+            nz = -nz
+          }
+        } else {
+          nx = 0
+          ny = 0
+          nz = 1
+        }
+
+        const baseRadius = (d / Math.max(30, focal)) * footprintFactor
+        const rgbaOff = (rowOff + x) * 4
+        const slot = count++
+        vPos[slot * 3] = wx
+        vPos[slot * 3 + 1] = wy
+        vPos[slot * 3 + 2] = wz
+        vCol[slot * 3] = heroRgba[rgbaOff]! / 255
+        vCol[slot * 3 + 1] = heroRgba[rgbaOff + 1]! / 255
+        vCol[slot * 3 + 2] = heroRgba[rgbaOff + 2]! / 255
+        vNorm[slot * 3] = nx
+        vNorm[slot * 3 + 1] = ny
+        vNorm[slot * 3 + 2] = nz
+        vScale[slot * 2] = baseRadius
+        vScale[slot * 2 + 1] = baseRadius
+        vOpacity[slot] = 0.99
+        // Give Hero surfels high priority score so they survive budget capping
+        vScore[slot] = 100
+      }
+    }
+
+    // 2. Append disocclusion & side-view surfels
+    for (let i = 0; i < this.fusedCount; i++) {
+      const slot = count++
+      vPos[slot * 3] = this.vPos[i * 3]!
+      vPos[slot * 3 + 1] = this.vPos[i * 3 + 1]!
+      vPos[slot * 3 + 2] = this.vPos[i * 3 + 2]!
+      vCol[slot * 3] = this.vCol[i * 3]!
+      vCol[slot * 3 + 1] = this.vCol[i * 3 + 1]!
+      vCol[slot * 3 + 2] = this.vCol[i * 3 + 2]!
+      vNorm[slot * 3] = this.vNorm[i * 3]!
+      vNorm[slot * 3 + 1] = this.vNorm[i * 3 + 1]!
+      vNorm[slot * 3 + 2] = this.vNorm[i * 3 + 2]!
+      vScale[slot * 2] = this.vScale[i * 2]!
+      vScale[slot * 2 + 1] = this.vScale[i * 2 + 1]!
+      vOpacity[slot] = this.vOpacity[i]!
+      vScore[slot] = this.vScore[i]!
+    }
+
+    return encodePlyFromBuffers({
+      buffers: { count, vPos, vCol, vNorm, vScale, vOpacity, vScore },
+      medOffset: this.geometry.medOffset,
+      sceneRadius: this.geometry.sceneRadius,
+      maxSplats: maxExportSplats,
+      use2DGS: this.use2DGS,
+    })
+  }
+}
+
+/**
+ * Build a navigable, surface-aligned 2DGS / 3DGS `.ply` directly from
+ * multi-view DA3 predictions (`predicted_depth`, `confidence`, `extrinsics`,
+ * `intrinsics`) and the corresponding RGB keyframes.
+ *
+ * Upgraded with:
+ * - Zero confidence drop on Hero View 0
+ * - Depth-adaptive octree-band deduplication
+ * - Sharpest-view color winner (no blurry multi-view edge averaging)
+ * - Tight 2DGS oriented surfels + exact Hero camera metadata
+ */
+export function depthViewsToGaussianPly(
+  input: MultiViewGaussianInput,
+): SynthesizedGaussianSpace {
+  const {
+    numViews,
+    width,
+    height,
+    depths,
+    confidences,
+    extrinsics,
+    intrinsics,
+    rgbFrames,
+  } = input
+  const confDropPercentile = input.confDropPercentile ?? 0.12
+  const maxSplats = Math.max(2_000, input.maxSplats ?? 220_000)
+  const use2DGS = input.use2DGS ?? true
+
+  const pixelsPerView = width * height
+  const totalPixels = numViews * pixelsPerView
+  if (numViews <= 0 || pixelsPerView <= 0) {
+    throw new Error('No depth views to synthesize.')
+  }
+
+  const sceneGeo = buildAlignedSceneGeometry({
+    numViews,
+    da3Width: width,
+    da3Height: height,
+    depths,
+    confidences,
+    extrinsics,
+    intrinsics,
+    confDropPercentile,
+  })
+
+  const { minDepth, maxDepth, confThreshold, avgFocal, medianDepth } = sceneGeo
+
+  const initialCap = Math.min(totalPixels, Math.round(maxSplats * 1.45))
+  const vPos = new Float32Array(initialCap * 3)
+  const vCol = new Float32Array(initialCap * 3)
+  const vNorm = new Float32Array(initialCap * 3)
+  const vScale = new Float32Array(initialCap * 2)
+  const vOpacity = new Float32Array(initialCap)
+  const vScore = new Float32Array(initialCap)
+  const cellIndex = new Map<string, number>()
+  let fusedCount = 0
+
+  const pixelStep = totalPixels > maxSplats * 2.8 ? 2 : 1
+  const viewPts = new Float32Array(pixelsPerView * 3)
+  const viewValid = new Uint8Array(pixelsPerView)
+
+  // Normalize optional per-view sharpness scores
+  const maxSharp = input.viewSharpness
+    ? Math.max(1e-3, ...input.viewSharpness)
+    : 1
+
+  for (let v = 0; v < numViews; v++) {
+    const cam = sceneGeo.viewCameras[v]!
+    const T = cam.camToAligned
+    const [camX, camY, camZ] = cam.camCenter
+    const { invFx, invFy, cx, cy, focal } = cam
+    const dBase = v * pixelsPerView
+    const rgbBase = dBase * 3
+    const isHeroView = v === 0
+    const sharpWeight = input.viewSharpness?.[v]
+      ? 0.5 + 1.5 * (input.viewSharpness[v]! / maxSharp)
+      : isHeroView
+        ? 1.5
+        : 1.0
+
+    for (let y = 0; y < height; y++) {
+      const rayY = (y - cy) * invFy
+      const rowOff = y * width
+      for (let x = 0; x < width; x++) {
+        const idx = rowOff + x
+        const d = depths[dBase + idx]!
+        const c = confidences[dBase + idx]!
+        if (
+          !Number.isFinite(d) ||
+          d < minDepth ||
+          d > maxDepth ||
+          !Number.isFinite(c) ||
+          (!isHeroView && c < confThreshold)
+        ) {
+          viewValid[idx] = 0
+          continue
+        }
+        const xc = (x - cx) * invFx * d
+        const yc = rayY * d
+        const zc = d
+        viewPts[idx * 3] = T[0]! * xc + T[1]! * yc + T[2]! * zc + T[3]!
+        viewPts[idx * 3 + 1] = T[4]! * xc + T[5]! * yc + T[6]! * zc + T[7]!
+        viewPts[idx * 3 + 2] = T[8]! * xc + T[9]! * yc + T[10]! * zc + T[11]!
+        viewValid[idx] = 1
+      }
+    }
+
+    const footprintFactor = pixelStep === 1 ? 0.62 : 1.15
+    for (let y = 0; y < height; y += pixelStep) {
+      const rowOff = y * width
+      for (let x = 0; x < width; x += pixelStep) {
+        const idx = rowOff + x
+        if (!viewValid[idx]) continue
+
+        const d = depths[dBase + idx]!
+        let maxRelJump = 0
+        if (x > 0 && viewValid[idx - 1]) {
+          maxRelJump = Math.max(maxRelJump, Math.abs(depths[dBase + idx - 1]! - d) / d)
+        }
+        if (x + 1 < width && viewValid[idx + 1]) {
+          maxRelJump = Math.max(maxRelJump, Math.abs(depths[dBase + idx + 1]! - d) / d)
+        }
+        if (y > 0 && viewValid[idx - width]) {
+          maxRelJump = Math.max(maxRelJump, Math.abs(depths[dBase + idx - width]! - d) / d)
+        }
+        if (y + 1 < height && viewValid[idx + width]) {
+          maxRelJump = Math.max(maxRelJump, Math.abs(depths[dBase + idx + width]! - d) / d)
+        }
+        // Keep Hero view silhouettes intact; prune harsh flying cliffs on secondary views
+        if (!isHeroView && maxRelJump > 0.15) continue
+
+        const wx = viewPts[idx * 3]!
+        const wy = viewPts[idx * 3 + 1]!
+        const wz = viewPts[idx * 3 + 2]!
+
+        const leftOk = x > 0 && viewValid[idx - 1] && Math.abs(depths[dBase + idx - 1]! - d) / d < 0.08
+        const rightOk = x + 1 < width && viewValid[idx + 1] && Math.abs(depths[dBase + idx + 1]! - d) / d < 0.08
+        const upOk = y > 0 && viewValid[idx - width] && Math.abs(depths[dBase + idx - width]! - d) / d < 0.08
+        const downOk = y + 1 < height && viewValid[idx + width] && Math.abs(depths[dBase + idx + width]! - d) / d < 0.08
+
+        let dux = 0, duy = 0, duz = 0
+        let dvx = 0, dvy = 0, dvz = 0
+        if (leftOk && rightOk) {
+          dux = (viewPts[(idx + 1) * 3]! - viewPts[(idx - 1) * 3]!) * 0.5
+          duy = (viewPts[(idx + 1) * 3 + 1]! - viewPts[(idx - 1) * 3 + 1]!) * 0.5
+          duz = (viewPts[(idx + 1) * 3 + 2]! - viewPts[(idx - 1) * 3 + 2]!) * 0.5
+        } else if (rightOk) {
+          dux = viewPts[(idx + 1) * 3]! - wx
+          duy = viewPts[(idx + 1) * 3 + 1]! - wy
+          duz = viewPts[(idx + 1) * 3 + 2]! - wz
+        } else if (leftOk) {
+          dux = wx - viewPts[(idx - 1) * 3]!
+          duy = wy - viewPts[(idx - 1) * 3 + 1]!
+          duz = wz - viewPts[(idx - 1) * 3 + 2]!
+        }
+
+        if (upOk && downOk) {
+          dvx = (viewPts[(idx + width) * 3]! - viewPts[(idx - width) * 3]!) * 0.5
+          dvy = (viewPts[(idx + width) * 3 + 1]! - viewPts[(idx - width) * 3 + 1]!) * 0.5
+          dvz = (viewPts[(idx + width) * 3 + 2]! - viewPts[(idx - width) * 3 + 2]!) * 0.5
+        } else if (downOk) {
+          dvx = viewPts[(idx + width) * 3]! - wx
+          dvy = viewPts[(idx + width) * 3 + 1]! - wy
+          dvz = viewPts[(idx + width) * 3 + 2]! - wz
+        } else if (upOk) {
+          dvx = wx - viewPts[(idx - width) * 3]!
+          dvy = wy - viewPts[(idx - width) * 3 + 1]!
+          dvz = wz - viewPts[(idx - width) * 3 + 2]!
+        }
+
+        let nx = duy * dvz - duz * dvy
+        let ny = duz * dvx - dux * dvz
+        let nz = dux * dvy - duy * dvx
+        const nLen = Math.hypot(nx, ny, nz)
+        const toCamX = camX - wx
+        const toCamY = camY - wy
+        const toCamZ = camZ - wz
+        if (nLen > 1e-8) {
+          nx /= nLen
+          ny /= nLen
+          nz /= nLen
+          if (nx * toCamX + ny * toCamY + nz * toCamZ < 0) {
+            nx = -nx
+            ny = -ny
+            nz = -nz
+          }
+        } else {
+          const tcLen = Math.hypot(toCamX, toCamY, toCamZ) || 1
+          nx = toCamX / tcLen
+          ny = toCamY / tcLen
+          nz = toCamZ / tcLen
+        }
+
+        const baseRadius = (d / Math.max(30, focal)) * footprintFactor
+        const duLen = Math.hypot(dux, duy, duz)
+        const dvLen = Math.hypot(dvx, dvy, dvz)
+        const s1 =
+          duLen > 1e-6
+            ? Math.max(baseRadius * 0.55, Math.min(baseRadius * 1.45, duLen * 0.65))
+            : baseRadius
+        const s2 =
+          dvLen > 1e-6
+            ? Math.max(baseRadius * 0.55, Math.min(baseRadius * 1.45, dvLen * 0.65))
+            : baseRadius
+
+        const opacity = isHeroView ? 0.99 : maxRelJump > 0.08 ? 0.8 : 0.96
+        const score = Math.max(0.05, confidences[dBase + idx]!) * sharpWeight * (isHeroView ? 2.5 : 1.0)
+        const r = rgbFrames[rgbBase + idx * 3]! / 255
+        const g = rgbFrames[rgbBase + idx * 3 + 1]! / 255
+        const b = rgbFrames[rgbBase + idx * 3 + 2]! / 255
+
+        const key = computeDepthAdaptiveCellKey(wx, wy, wz, medianDepth, avgFocal, 0.82)
+        const existing = cellIndex.get(key)
+
+        if (existing !== undefined) {
+          const oldScore = vScore[existing]!
+          const colorDiff =
+            Math.abs(vCol[existing * 3]! - r) +
+            Math.abs(vCol[existing * 3 + 1]! - g) +
+            Math.abs(vCol[existing * 3 + 2]! - b)
+
+          if (colorDiff < 0.2) {
+            const wNew = oldScore + score
+            const a = oldScore / wNew
+            const wB = score / wNew
+            vPos[existing * 3] = vPos[existing * 3]! * a + wx * wB
+            vPos[existing * 3 + 1] = vPos[existing * 3 + 1]! * a + wy * wB
+            vPos[existing * 3 + 2] = vPos[existing * 3 + 2]! * a + wz * wB
+            vCol[existing * 3] = vCol[existing * 3]! * a + r * wB
+            vCol[existing * 3 + 1] = vCol[existing * 3 + 1]! * a + g * wB
+            vCol[existing * 3 + 2] = vCol[existing * 3 + 2]! * a + b * wB
+            vNorm[existing * 3] = vNorm[existing * 3]! * a + nx * wB
+            vNorm[existing * 3 + 1] = vNorm[existing * 3 + 1]! * a + ny * wB
+            vNorm[existing * 3 + 2] = vNorm[existing * 3 + 2]! * a + nz * wB
+            vScale[existing * 2] = Math.min(vScale[existing * 2]!, s1) * 0.65 + s1 * 0.35
+            vScale[existing * 2 + 1] = Math.min(vScale[existing * 2 + 1]!, s2) * 0.65 + s2 * 0.35
+            vOpacity[existing] = Math.max(vOpacity[existing]!, opacity)
+            vScore[existing] = Math.max(oldScore, score)
+          } else if (score > oldScore) {
+            vPos[existing * 3] = wx
+            vPos[existing * 3 + 1] = wy
+            vPos[existing * 3 + 2] = wz
+            vCol[existing * 3] = r
+            vCol[existing * 3 + 1] = g
+            vCol[existing * 3 + 2] = b
+            vNorm[existing * 3] = nx
+            vNorm[existing * 3 + 1] = ny
+            vNorm[existing * 3 + 2] = nz
+            vScale[existing * 2] = s1
+            vScale[existing * 2 + 1] = s2
+            vOpacity[existing] = opacity
+            vScore[existing] = score
+          }
+        } else if (fusedCount < initialCap) {
+          const slot = fusedCount++
+          cellIndex.set(key, slot)
+          vPos[slot * 3] = wx
+          vPos[slot * 3 + 1] = wy
+          vPos[slot * 3 + 2] = wz
+          vCol[slot * 3] = r
+          vCol[slot * 3 + 1] = g
+          vCol[slot * 3 + 2] = b
+          vNorm[slot * 3] = nx
+          vNorm[slot * 3 + 1] = ny
+          vNorm[slot * 3 + 2] = nz
+          vScale[slot * 2] = s1
+          vScale[slot * 2 + 1] = s2
+          vOpacity[slot] = opacity
+          vScore[slot] = score
+        }
+      }
+    }
+  }
+
+  cellIndex.clear()
+
+  if (fusedCount === 0) {
+    throw new Error(
+      'No valid 3D Gaussian splats survived filtering. Try a clip with more texture or better lighting.',
+    )
+  }
+
+  const encoded = encodePlyFromBuffers({
+    buffers: { count: fusedCount, vPos, vCol, vNorm, vScale, vOpacity, vScore },
+    medOffset: sceneGeo.medOffset,
+    sceneRadius: sceneGeo.sceneRadius,
+    maxSplats,
+    use2DGS,
+  })
+
   return {
-    plyBytes,
-    splatCount: outCount,
-    cameraTrajectory,
-    sceneRadius,
+    plyBytes: encoded.plyBytes,
+    splatCount: encoded.splatCount,
+    cameraTrajectory: sceneGeo.cameraTrajectory,
+    sceneRadius: sceneGeo.sceneRadius,
+    heroFovY: sceneGeo.heroFovY,
+    heroPosition: sceneGeo.heroPosition,
+    heroLookTarget: sceneGeo.heroLookTarget,
+    medianDepth: sceneGeo.medianDepth,
+    baselineRatio: sceneGeo.baselineRatio,
+    medOffset: sceneGeo.medOffset,
+    heroIntrinsicsNorm: sceneGeo.heroIntrinsicsNorm,
   }
 }
 

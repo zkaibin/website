@@ -45,6 +45,23 @@ export interface AttentionRewriteResult {
   numChunks: number
 }
 
+/**
+ * Compute a safe ONNX opset-18 Split(axis=-2, num_outputs=K) chunk count so
+ * both per-view frame attention (`M = (W/14)*(H/14) + registers`) and global
+ * cross-view attention split cleanly with non-empty final chunks:
+ * `(K - 1) * ceil((M + 8) / K) < M`.
+ */
+export function computeSafeAttentionChunks(width: number, height: number): number {
+  const minPatches = Math.max(16, Math.floor(width / 14) * Math.floor(height / 14))
+  let k = Math.min(16, Math.max(4, Math.floor(Math.sqrt(minPatches)) - 1))
+  while (k > 2) {
+    const chunkMax = Math.ceil((minPatches + 8) / k)
+    if ((k - 1) * chunkMax < minPatches) break
+    k--
+  }
+  return Math.max(2, k)
+}
+
 const textEncoder = new TextEncoder()
 const textDecoder = new TextDecoder()
 

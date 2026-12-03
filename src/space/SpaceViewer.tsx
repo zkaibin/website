@@ -9,6 +9,7 @@ import {
 import * as THREE from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 import {
+  PackedSplats,
   SparkRenderer,
   SplatFileType,
   SplatMesh,
@@ -17,6 +18,12 @@ import {
 import { downloadCanvasPng } from '../lib/capture'
 import type { SplatFormatKind } from './videoIngest'
 import { populateSampleSplatSpace } from './sampleSpace'
+import {
+  buildHeroSurfaceGeometry,
+  createHeroPhotoTexture,
+  createHeroSurfaceMaterial,
+  type HeroSurfacePayload,
+} from './heroSurface'
 
 export type NavMode = 'walk' | 'orbit'
 
@@ -35,6 +42,18 @@ export type SpaceSceneSource =
       defaultFlipUp: boolean
       /** Optional reconstructed camera trajectory from input video frames */
       cameraTrajectory?: Array<[number, number, number]>
+      /** Optional exact Hero camera vertical FOV in degrees from K[0] */
+      heroFovY?: number
+      /** Optional exact Hero camera world position */
+      heroPosition?: [number, number, number]
+      /** Optional exact Hero optical-axis look target */
+      heroLookTarget?: [number, number, number]
+      /** Normalized camera baseline span relative to median depth */
+      baselineRatio?: number
+      /** Optional full-resolution unlit Hero Depth Surface (Hybrid mode) */
+      heroSurface?: HeroSurfacePayload
+      /** Optional lazy pure-2DGS PLY builder for complete standalone exports */
+      buildExportPly?: () => Uint8Array
     }
 
 export interface SpaceViewerStats {
@@ -85,6 +104,9 @@ interface ViewerRuntime {
   scene: THREE.Scene
   camera: THREE.PerspectiveCamera
   splatMesh: SplatMesh
+  heroMesh: THREE.Mesh | null
+  heroMaterial: THREE.ShaderMaterial | null
+  heroBaseCamPos: THREE.Vector3 | null
   orbit: OrbitControls
   spawnPos: THREE.Vector3
   spawnTarget: THREE.Vector3
@@ -186,10 +208,18 @@ const SpaceViewer = forwardRef<SpaceViewerHandle, Props>(function SpaceViewer(
   useEffect(() => {
     const rt = runtimeRef.current
     if (!rt) return
-    if (flipUp) {
-      rt.splatMesh.quaternion.set(1, 0, 0, 0)
-    } else {
-      rt.splatMesh.quaternion.identity()
+    const flipQuat = flipUp
+      ? new THREE.Quaternion(1, 0, 0, 0)
+      : new THREE.Quaternion()
+    rt.splatMesh.quaternion.copy(flipQuat)
+    if (rt.heroMesh) {
+      rt.heroMesh.quaternion.copy(flipQuat)
+    }
+    if (rt.heroMaterial && rt.heroBaseCamPos) {
+      const flippedHeroPos = rt.heroBaseCamPos.clone().applyQuaternion(flipQuat)
+      ;(rt.heroMaterial.uniforms.uHeroCamPos.value as THREE.Vector3).copy(
+        flippedHeroPos,
+      )
     }
     if (rt.splatMesh.isInitialized) {
       rt.reframe(flipUp)
@@ -258,6 +288,22 @@ const SpaceViewer = forwardRef<SpaceViewerHandle, Props>(function SpaceViewer(
     },
     async exportSpzBlob() {
       const rt = runtimeRef.current
+      if (source.kind === 'file' && source.buildExportPly) {
+        const exportPlyBytes = source.buildExportPly()
+        const packed = new PackedSplats({
+          fileBytes: exportPlyBytes,
+          fileType: SplatFileType.PLY,
+        })
+        try {
+          await packed.initialized
+          const { fileBytes } = await writeSpz(packed, { version: 3 })
+          return new Blob([fileBytes.buffer as ArrayBuffer], {
+            type: 'application/octet-stream',
+          })
+        } finally {
+          packed.dispose()
+        }
+      }
       if (!rt?.splatMesh.packedSplats) {
         throw new Error('Gaussian splat scene is still loading.')
       }
@@ -281,7 +327,34 @@ const SpaceViewer = forwardRef<SpaceViewerHandle, Props>(function SpaceViewer(
     const scene = new THREE.Scene()
     scene.background = new THREE.Color(0x05080c)
 
-    const camera = new THREE.PerspectiveCamera(62, width / height, 0.03, 250)
+    const baseHeroFov =
+      source.kind === 'file' &&
+      typeof source.heroFovY === 'number' &&
+      Number.isFinite(source.heroFovY)
+        ? source.heroFovY
+        : 62
+    const heroPhotoAspect =
+      source.kind === 'file' && source.heroSurface
+        ? source.heroSurface.depthWidth /
+          Math.max(1, source.heroSurface.depthHeight)
+        : null
+    const computeFittedFov = (viewW: number, viewH: number): number => {
+      if (!heroPhotoAspect || viewW <= 0 || viewH <= 0) return baseHeroFov
+      const viewAspect = viewW / viewH
+      if (viewAspect >= heroPhotoAspect) return baseHeroFov
+      // On narrow portrait viewports (e.g. iPhone viewing a landscape Live Photo),
+      // widen vertical FOV gently so the full Hero photo fits horizontally.
+      const halfRad = (baseHeroFov * Math.PI) / 360
+      const fitRad = 2 * Math.atan(Math.tan(halfRad) * (heroPhotoAspect / viewAspect))
+      return Math.min(84, (fitRad * 180) / Math.PI)
+    }
+
+    const camera = new THREE.PerspectiveCamera(
+      computeFittedFov(width, height),
+      width / height,
+      0.03,
+      250,
+    )
     camera.position.set(0, 1.5, 4.2)
 
     // Spark recommends antialias: false for Gaussian Splatting speed & VRAM.
@@ -291,9 +364,7 @@ const SpaceViewer = forwardRef<SpaceViewerHandle, Props>(function SpaceViewer(
       powerPreference: isMobile ? 'default' : 'high-performance',
       alpha: false,
     })
-    renderer.setPixelRatio(
-      Math.min(window.devicePixelRatio || 1, isMobile ? 1.5 : 2),
-    )
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2))
     renderer.setSize(width, height, false)
     renderer.outputColorSpace = THREE.SRGBColorSpace
     mount.appendChild(renderer.domElement)
@@ -306,12 +377,55 @@ const SpaceViewer = forwardRef<SpaceViewerHandle, Props>(function SpaceViewer(
       'Photo3D 3D Gaussian Splat virtual space viewer',
     )
 
+    const isHybridHero = Boolean(source.kind === 'file' && source.heroSurface)
     const spark = new SparkRenderer({
       renderer,
+      enable2DGS: true,
+      blurAmount: isHybridHero ? 0.0 : 0.3,
       maxStdDev: isMobile ? Math.sqrt(6) : Math.sqrt(8),
-      lodSplatScale: isMobile ? 0.65 : 1.0,
+      lodSplatScale: isMobile ? (isHybridHero ? 0.85 : 0.65) : 1.0,
     })
     scene.add(spark)
+
+    let heroMesh: THREE.Mesh | null = null
+    let heroGeometry: THREE.BufferGeometry | null = null
+    let heroMaterial: THREE.ShaderMaterial | null = null
+    let heroTexture: THREE.Texture | null = null
+    let heroBaseCamPos: THREE.Vector3 | null = null
+
+    if (source.kind === 'file' && source.heroSurface) {
+      const hs = source.heroSurface
+      heroGeometry = buildHeroSurfaceGeometry({
+        depth: hs.depth,
+        depthWidth: hs.depthWidth,
+        depthHeight: hs.depthHeight,
+        intrinsicsNorm: hs.intrinsicsNorm,
+        medOffset: hs.medOffset,
+        heroCamPos: hs.heroCamPos,
+        medianDepth: hs.medianDepth,
+        gridLongEdge: hs.gridLongEdge,
+        tearRatio: hs.tearRatio,
+      })
+      heroTexture = createHeroPhotoTexture(hs.textureCanvas, isMobile)
+      heroBaseCamPos = new THREE.Vector3(
+        hs.heroCamPos[0],
+        hs.heroCamPos[1],
+        hs.heroCamPos[2],
+      )
+      const initialHeroPos = flipUp
+        ? heroBaseCamPos.clone().applyQuaternion(new THREE.Quaternion(1, 0, 0, 0))
+        : heroBaseCamPos.clone()
+      heroMaterial = createHeroSurfaceMaterial({
+        texture: heroTexture,
+        heroCamPos: [initialHeroPos.x, initialHeroPos.y, initialHeroPos.z],
+        medianDepth: hs.medianDepth,
+      })
+      heroMesh = new THREE.Mesh(heroGeometry, heroMaterial)
+      if (flipUp) {
+        heroMesh.quaternion.set(1, 0, 0, 0)
+      }
+      scene.add(heroMesh)
+    }
 
     let splatMesh: SplatMesh
     if (source.kind === 'sample') {
@@ -350,6 +464,9 @@ const SpaceViewer = forwardRef<SpaceViewerHandle, Props>(function SpaceViewer(
       scene,
       camera,
       splatMesh,
+      heroMesh,
+      heroMaterial,
+      heroBaseCamPos,
       orbit,
       spawnPos: new THREE.Vector3(0, 1.55, 4.35),
       spawnTarget: new THREE.Vector3(0, 1.4, 0),
@@ -375,10 +492,18 @@ const SpaceViewer = forwardRef<SpaceViewerHandle, Props>(function SpaceViewer(
           }
         } else {
           this.splatMesh.updateMatrixWorld(true)
-          const localBox = this.splatMesh.getBoundingBox(true)
-          const worldBox = localBox
-            .clone()
-            .applyMatrix4(this.splatMesh.matrixWorld)
+          const worldBox = new THREE.Box3()
+          const splatBox = this.splatMesh.getBoundingBox(true)
+          if (!splatBox.isEmpty()) {
+            worldBox.union(splatBox.clone().applyMatrix4(this.splatMesh.matrixWorld))
+          }
+          if (this.heroMesh) {
+            this.heroMesh.updateMatrixWorld(true)
+            const hb = this.heroMesh.geometry.boundingBox
+            if (hb && !hb.isEmpty()) {
+              worldBox.union(hb.clone().applyMatrix4(this.heroMesh.matrixWorld))
+            }
+          }
           const size = worldBox.getSize(new THREE.Vector3())
           const center = worldBox.getCenter(new THREE.Vector3())
           const rawRadius = size.length() * 0.5
@@ -397,7 +522,23 @@ const SpaceViewer = forwardRef<SpaceViewerHandle, Props>(function SpaceViewer(
           )
           this.trajectoryPoints = traj
 
-          if (traj.length > 0 && validBox) {
+          if (source.heroPosition && source.heroLookTarget) {
+            // Exact Hero camera pose & optical axis (pixel-accurate primary view!)
+            this.spawnPos
+              .set(
+                source.heroPosition[0],
+                source.heroPosition[1],
+                source.heroPosition[2],
+              )
+              .applyQuaternion(flipQuat)
+            this.spawnTarget
+              .set(
+                source.heroLookTarget[0],
+                source.heroLookTarget[1],
+                source.heroLookTarget[2],
+              )
+              .applyQuaternion(flipQuat)
+          } else if (traj.length > 0 && validBox) {
             this.spawnPos.copy(traj[0])
             this.spawnTarget.copy(center)
             if (this.spawnPos.distanceTo(this.spawnTarget) < 0.15) {
@@ -539,6 +680,12 @@ const SpaceViewer = forwardRef<SpaceViewerHandle, Props>(function SpaceViewer(
         point: THREE.Vector3
         object: THREE.Object3D
       }> = []
+      if (heroMesh) {
+        const meshHits = raycaster.intersectObject(heroMesh, false)
+        for (const h of meshHits) {
+          hits.push({ distance: h.distance, point: h.point, object: h.object })
+        }
+      }
       splatMesh.raycast(raycaster, hits)
       if (hits.length === 0) return
       hits.sort((a, b) => a.distance - b.distance)
@@ -808,6 +955,7 @@ const SpaceViewer = forwardRef<SpaceViewerHandle, Props>(function SpaceViewer(
       const w = mount.clientWidth
       const h = mount.clientHeight
       if (w < 2 || h < 2) return
+      camera.fov = computeFittedFov(w, h)
       camera.aspect = w / h
       camera.updateProjectionMatrix()
       renderer.setSize(w, h, false)
@@ -828,6 +976,12 @@ const SpaceViewer = forwardRef<SpaceViewerHandle, Props>(function SpaceViewer(
       canvas.removeEventListener('pointercancel', onPointerUp)
       canvas.removeEventListener('wheel', onWheel)
       orbit.dispose()
+      if (heroMesh) {
+        scene.remove(heroMesh)
+      }
+      heroGeometry?.dispose()
+      heroMaterial?.dispose()
+      heroTexture?.dispose()
       scene.remove(splatMesh)
       splatMesh.dispose()
       scene.remove(spark)
