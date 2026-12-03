@@ -7,13 +7,14 @@
  * lets the next page load report the exact stage where the crash occurred.
  */
 
-export type RunKind = 'depth' | 'tripo' | 'cloud' | 'local'
+export type RunKind = 'depth' | 'tripo' | 'cloud' | 'local' | 'space'
 export type ActiveWorkerKind =
   | 'none'
   | 'depth'
   | 'matte'
   | 'tripo-encoder'
   | 'tripo-decoder'
+  | 'da3-space'
 
 export interface StageHistoryEntry {
   stage: string

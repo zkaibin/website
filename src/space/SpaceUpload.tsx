@@ -124,7 +124,7 @@ export default function SpaceUpload({
               checked={highDetail}
               onChange={(e) => onHighDetailChange(e.target.checked)}
             />
-            <span>High-res cloud inference (slower)</span>
+            <span>Higher detail (more views &amp; resolution, slower)</span>
           </label>
         </div>
 
@@ -149,9 +149,9 @@ export default function SpaceUpload({
         </div>
 
         <p className="privacy-note">
-          Keyframe extraction and <code>.ply</code>/<code>.spz</code> viewing
-          stay on-device. Cloud 3DGS (Depth Anything 3 on Hugging Face) is
-          opt-in after you preview the extracted frames.
+          On-device 3DGS (Depth Anything 3 Small ONNX, ~100 MB cached locally)
+          and <code>.ply</code>/<code>.spz</code> viewing run 100% in your
+          browser with no quota limits. Cloud 3DGS is optional.
         </p>
       </div>
     </section>

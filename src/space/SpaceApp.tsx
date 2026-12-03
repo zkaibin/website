@@ -25,12 +25,18 @@ import {
   parsePlyVertexCount,
   type CloudSplatProgress,
 } from './cloudSplat'
+import {
+  generateLocalSplat,
+  localSpaceModelApproxMb,
+  type LocalSplatProgress,
+} from './localSplat'
 
 type SpacePhase =
   | 'landing'
   | 'extracting'
   | 'review'
-  | 'reconstructing'
+  | 'reconstructing-local'
+  | 'reconstructing-cloud'
   | 'explore'
   | 'error'
 
@@ -55,13 +61,13 @@ export default function SpaceApp({ profile, onSwitchToPhoto }: SpaceAppProps) {
   const [phase, setPhase] = useState<SpacePhase>('landing')
   const [frameBudget, setFrameBudget] = useState<FrameBudgetPreset>(16)
   const [highDetail, setHighDetail] = useState(false)
-  const [progress, setProgress] = useState<IngestProgress | CloudSplatProgress>(
-    {
-      stage: 'inspect',
-      progress: 0,
-      label: 'Preparing…',
-    },
-  )
+  const [progress, setProgress] = useState<
+    IngestProgress | LocalSplatProgress | CloudSplatProgress
+  >({
+    stage: 'inspect',
+    progress: 0,
+    label: 'Preparing…',
+  })
   const [batchInfo, setBatchInfo] = useState<UploadedBatchSummary | null>(null)
   const [sourceBaseName, setSourceBaseName] = useState('space')
   const [clipDurationSec, setClipDurationSec] = useState<number | null>(null)
@@ -276,7 +282,7 @@ export default function SpaceApp({ profile, onSwitchToPhoto }: SpaceAppProps) {
         if (abortRef.current === ac) abortRef.current = null
       }
     },
-    [clearKeyframes, frameBudget, highDetail],
+    [clearKeyframes, frameBudget, highDetail, profile],
   )
 
   const removeKeyframe = (idx: number) => {
@@ -288,17 +294,91 @@ export default function SpaceApp({ profile, onSwitchToPhoto }: SpaceAppProps) {
     })
   }
 
+  const runLocalReconstruction = useCallback(async () => {
+    if (keyframes.length === 0 || !profile) return
+    abortRef.current?.abort()
+    const ac = new AbortController()
+    abortRef.current = ac
+
+    setPhase('reconstructing-local')
+    setProgress({
+      stage: 'download',
+      progress: 2,
+      label: `Preparing on-device 3DGS (~${localSpaceModelApproxMb()} MB first visit)…`,
+    })
+    setStatusToast(null)
+
+    try {
+      const result = await generateLocalSplat(keyframes, profile, {
+        highDetail,
+        baseName: sourceBaseName,
+        signal: ac.signal,
+        onProgress: (p) => {
+          if (!ac.signal.aborted) setProgress(p)
+        },
+      })
+      if (ac.signal.aborted) throw new DOMException('Aborted', 'AbortError')
+
+      setFlipUp(result.isOpenCvCoords)
+      setNavMode('walk')
+      setAutoTour(false)
+      setSpeedScale(1)
+      setSceneSource({
+        kind: 'file',
+        title: `${sourceBaseName} (On-device 3DGS)`,
+        fileName: result.fileName,
+        fileBytes: result.fileBytes,
+        format: 'ply',
+        defaultFlipUp: result.isOpenCvCoords,
+        cameraTrajectory: result.cameraTrajectory,
+      })
+      setSceneMeta({
+        title: `${sourceBaseName} (On-device 3DGS)`,
+        fileName: result.fileName,
+        providerLabel: result.providerLabel,
+        byteLength: result.byteLength,
+        splatCount: result.splatCount,
+        frameCount: result.frameCount,
+        durationSec: result.durationSec,
+        canDownloadOriginal: true,
+        originalBlob: result.blob,
+      })
+      setPhase('explore')
+      setStatusToast(
+        `On-device 3DGS space ready (${result.splatCount.toLocaleString()} splats in ${result.durationSec.toFixed(1)}s · stayed in browser).`,
+      )
+    } catch (err) {
+      if (
+        ac.signal.aborted ||
+        (err instanceof DOMException && err.name === 'AbortError')
+      ) {
+        setPhase('review')
+        setStatusToast('On-device 3DGS cancelled — keyframes kept.')
+        return
+      }
+      console.error(err)
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'On-device 3DGS reconstruction failed.'
+      setPhase('review')
+      setStatusToast(msg)
+    } finally {
+      if (abortRef.current === ac) abortRef.current = null
+    }
+  }, [keyframes, profile, highDetail, sourceBaseName])
+
   const runCloudReconstruction = useCallback(async () => {
     if (keyframes.length === 0) return
     abortRef.current?.abort()
     const ac = new AbortController()
     abortRef.current = ac
 
-    setPhase('reconstructing')
+    setPhase('reconstructing-cloud')
     setProgress({
       stage: 'upload',
       progress: 2,
-      label: 'Preparing keyframes for Depth Anything 3 (3DGS)…',
+      label: 'Preparing keyframes for Depth Anything 3 (Cloud)…',
     })
     setStatusToast(null)
 
@@ -361,7 +441,7 @@ export default function SpaceApp({ profile, onSwitchToPhoto }: SpaceAppProps) {
     } finally {
       if (abortRef.current === ac) abortRef.current = null
     }
-  }, [keyframes, highDetail, sourceBaseName])
+  }, [keyframes, profile, highDetail, sourceBaseName])
 
   const handleViewerLoaded = useCallback((stats: SpaceViewerStats) => {
     setSceneMeta((prev) =>
@@ -453,19 +533,25 @@ export default function SpaceApp({ profile, onSwitchToPhoto }: SpaceAppProps) {
         />
       )}
 
-      {(phase === 'extracting' || phase === 'reconstructing') && (
+      {(phase === 'extracting' ||
+        phase === 'reconstructing-local' ||
+        phase === 'reconstructing-cloud') && (
         <ProcessOverlay
           label={progress.label}
           progress={progress.progress}
           title={
-            phase === 'reconstructing'
-              ? 'Building 3D Gaussian Splat space'
-              : 'Extracting sharp keyframes'
+            phase === 'reconstructing-local'
+              ? 'Building on-device 3DGS space'
+              : phase === 'reconstructing-cloud'
+                ? 'Building cloud 3DGS space'
+                : 'Extracting sharp keyframes'
           }
           privacyNote={
-            phase === 'reconstructing'
-              ? 'Uploads extracted keyframes to the public Depth Anything 3 Hugging Face Space (ZeroGPU, free, Apache-2.0). Not private.'
-              : 'Keyframe blur scoring and resizing run locally in your browser — nothing is uploaded yet.'
+            phase === 'reconstructing-local'
+              ? `100% private in-browser Depth Anything 3 Small (~${localSpaceModelApproxMb()} MB first run, cached locally) in an isolated Web Worker. No cloud upload or IP quota.`
+              : phase === 'reconstructing-cloud'
+                ? 'Uploads extracted keyframes to the public Depth Anything 3 Hugging Face Space (ZeroGPU, free, Apache-2.0, daily IP quota applies). Not private.'
+                : 'Keyframe blur scoring and resizing run locally in your browser — nothing is uploaded.'
           }
           onCancel={() => abortRef.current?.abort()}
         />
@@ -486,7 +572,7 @@ export default function SpaceApp({ profile, onSwitchToPhoto }: SpaceAppProps) {
                     ? `Sampled sharpest frames across ${clipDurationSec.toFixed(1)}s clip`
                     : 'Prepared multi-view images'}
                   {' · '}
-                  {(totalUploadKb / 1024).toFixed(2)} MB total upload
+                  {(totalUploadKb / 1024).toFixed(2)} MB
                   {batchInfo?.heicInfo?.hasDepthAux
                     ? ' · Apple HEIC depth metadata detected'
                     : ''}
@@ -503,9 +589,17 @@ export default function SpaceApp({ profile, onSwitchToPhoto }: SpaceAppProps) {
                 <button
                   type="button"
                   className="btn primary"
+                  disabled={!profile}
+                  onClick={() => void runLocalReconstruction()}
+                >
+                  On-device 3DGS (private)
+                </button>
+                <button
+                  type="button"
+                  className="btn ghost"
                   onClick={() => void runCloudReconstruction()}
                 >
-                  Build 3DGS Space (free cloud)
+                  Cloud 3DGS (HF Space)
                 </button>
               </div>
             </div>
@@ -552,8 +646,11 @@ export default function SpaceApp({ profile, onSwitchToPhoto }: SpaceAppProps) {
             </div>
 
             <p className="space-review-privacy">
-              Clicking <strong>Build 3DGS Space</strong> uploads these{' '}
-              {keyframes.length} resized JPEG frames to the public{' '}
+              <strong>On-device 3DGS</strong> runs Depth Anything 3 Small (~
+              {localSpaceModelApproxMb()} MB, cached locally, Apache-2.0) in an
+              isolated Web Worker directly in your browser — completely private
+              with no IP quota limits. <strong>Cloud 3DGS</strong> is optional
+              and uploads frames to the public{' '}
               <a
                 href="https://huggingface.co/spaces/depth-anything/depth-anything-3"
                 target="_blank"
@@ -561,8 +658,7 @@ export default function SpaceApp({ profile, onSwitchToPhoto }: SpaceAppProps) {
               >
                 Depth Anything 3
               </a>{' '}
-              Space (ZeroGPU A10G, free, no API key). Remove any blurry frames
-              above first for a cleaner virtual space.
+              Hugging Face Space (subject to ZeroGPU daily IP limits).
             </p>
           </div>
         </section>
