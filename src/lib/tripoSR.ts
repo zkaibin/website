@@ -31,6 +31,13 @@ import {
   MAX_PROJ_SIZE_DESKTOP,
   prepareTripoInput,
 } from './tripoPreprocess'
+import { detectFaceContourUv } from './faceLandmarks'
+import {
+  smoothHeadDeform,
+  temperEarChromaU8,
+  type HeadDeformInput,
+} from './headDeform'
+import { earZonesFor } from './meshPostProcess'
 import {
   fetchBinarySingleBuffer,
   settleMemory,
@@ -346,6 +353,12 @@ export async function generateTripoMesh(
     texSizes.projSize,
   )
   matte = null
+  const headContourUv = await detectFaceContourUv(source, prepared.frame)
+  const headDeform = headContourUv
+    ? { contourUv: headContourUv, projAlpha: prepared.projAlpha, projSize: prepared.projSize }
+    : undefined
+  const earZones = headContourUv ? earZonesFor(headContourUv) : []
+  if (headContourUv) temperEarChromaU8(prepared.projRgb, prepared.projSize, headContourUv)
   const projRgb = prepared.projRgb
   const projAlpha = prepared.projAlpha
   const imgSize = prepared.width
@@ -413,6 +426,7 @@ export async function generateTripoMesh(
       batchSize,
       slabCells,
       profile,
+      headDeform,
     }
     const decRes = await runIsolatedWorker<
       TripoDecoderRequest,
@@ -445,6 +459,7 @@ export async function generateTripoMesh(
       profile,
       signal,
       onProgress,
+      headDeform,
     )
     positions = decRes.positions
     colors = decRes.colors
@@ -475,6 +490,7 @@ export async function generateTripoMesh(
     projAlpha,
     projSize,
     atlasSize: texSizes.atlasSize,
+    earZones,
   })
 
   await settleMemory(constrained, profile.isIOS ? 96 : 8)
@@ -732,6 +748,7 @@ async function runDecoderMainThread(
   profile: DeviceProfile,
   signal: AbortSignal | undefined,
   onProgress?: (p: TripoProgress) => void,
+  headDeform?: HeadDeformInput,
 ): Promise<TripoDecoderResult> {
   const constrained = tripoConstrainedPath(profile)
   const useGpu = preferWebGpu(profile)
@@ -1022,6 +1039,15 @@ async function runDecoderMainThread(
       0.35,
       constrained ? () => yieldToBrowser(16) : undefined,
     )
+    if (headDeform) {
+      smoothHeadDeform(
+        mesh.positions,
+        mesh.indices,
+        headDeform.projAlpha,
+        headDeform.projSize,
+        headDeform.contourUv,
+      )
+    }
 
     const vertCount = mesh.positions.length / 3
     const colors = new Float32Array(vertCount * 3)

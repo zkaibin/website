@@ -25,6 +25,8 @@ export interface TripoPreparedImage {
   height: number
   /** Projection photo side (512..1024) */
   projSize: number
+  /** Subject crop in source pixels: top-left (x0, y0) and square side */
+  frame: { x0: number; y0: number; framed: number }
 }
 
 /**
@@ -473,6 +475,7 @@ export function prepareTripoInput(
       width: INPUT_SIZE,
       height: INPUT_SIZE,
       projSize,
+      frame: { x0, y0, framed },
     }
   } finally {
     releaseCanvas(cut)
