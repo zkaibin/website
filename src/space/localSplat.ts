@@ -47,6 +47,9 @@ import {
   snapDepthTransitionPixels,
 } from './heroDepthRefine'
 import { synthesizeHeroBackgroundLayer } from './heroDisocclusionFill'
+import { decodeHeroAuxDisparity } from './heicDepthDecode'
+import { inpaintHeroHoles } from './heroInpaint'
+import { countHoles, MIGAN_APPROX_MB } from '../lib/inpaintPrep'
 import type { HeroSurfacePayload } from './heroSurface'
 import { computeSafeAttentionChunks } from '../lib/onnxAttentionChunker'
 import type {
@@ -82,6 +85,10 @@ export interface LocalSplatResult {
   baselineRatio: number
   recommendedNavMode: 'orbit' | 'walk'
   isOpenCvCoords: boolean
+  /** True when Apple HEIC auxiliary depth was used instead of DA2 */
+  heroAuxDepthApplied: boolean
+  /** True when occluded background colours came from MI-GAN */
+  neuralFillApplied: boolean
   /** Full-resolution Hero Depth Surface rendered alongside Spark 2DGS */
   heroSurface: HeroSurfacePayload
   /** Lazily synthesizes a standalone pure-2DGS `.ply` (Hero + disocclusion) for export */
@@ -375,7 +382,7 @@ function extractCanvasRgba(
 }
 
 export function localSpaceModelApproxMb(): number {
-  return 105
+  return 105 + MIGAN_APPROX_MB
 }
 
 /**
@@ -394,6 +401,10 @@ export async function generateLocalSplat(
     heroCanvas?: HTMLCanvasElement | null
     /** Refine Hero silhouette depth with 518px DA2 Base q8 (default true) */
     refineHeroDepth?: boolean
+    /** Source HEIC still; its Apple depth auxiliary replaces DA2 when decodable */
+    heroHeicFile?: File | null
+    /** Fill occluded background colours with MI-GAN when available (default true) */
+    neuralInpaint?: boolean
     signal?: AbortSignal
     onProgress?: (p: LocalSplatProgress) => void
   },
@@ -511,6 +522,8 @@ export async function generateLocalSplat(
     let refinedWidth: number
     let refinedHeight: number
     let heroDepthRefined = false
+    let heroAuxApplied = false
+    let neuralFillApplied = false
 
     if (refineHeroDepth) {
       updateStageBreadcrumb(
@@ -529,7 +542,22 @@ export async function generateLocalSplat(
           !profile.isMobile && profile.inferenceLongEdge < 518
             ? { ...profile, inferenceLongEdge: 518, depthTileEdge: 518 }
             : profile
-        const da2Res = await estimateDepth(
+        const auxTarget = fitToMaxEdge(
+          ownedHeroCanvas.width,
+          ownedHeroCanvas.height,
+          heroDepthProfile.inferenceLongEdge,
+        )
+        const heicAux = options?.heroHeicFile
+          ? await decodeHeroAuxDisparity(
+              options.heroHeicFile,
+              auxTarget.width,
+              auxTarget.height,
+            )
+          : null
+        heroAuxApplied = Boolean(heicAux)
+        const da2Res: { depth: Float32Array; width: number; height: number } = heicAux
+          ? { depth: heicAux.disparity, width: heicAux.width, height: heicAux.height }
+          : await estimateDepth(
           ownedHeroCanvas,
           heroDepthProfile,
           'quality',
@@ -691,6 +719,7 @@ export async function generateLocalSplat(
       heroHeight: refinedHeight,
       maxSplats: budget.maxSplats,
       use2DGS: true,
+      heroRgba: guideRgba,
     })
 
     const maxSharp = Math.max(
@@ -769,7 +798,7 @@ export async function generateLocalSplat(
       progress: 96,
       label: 'Synthesizing clean background fill behind foreground silhouettes…',
     })
-    const bgLayer = synthesizeHeroBackgroundLayer({
+    const bgInput = {
       heroDepth: refinedDepth,
       heroRgba: guideRgba,
       width: refinedWidth,
@@ -777,7 +806,48 @@ export async function generateLocalSplat(
       heroIntrinsicsNorm: sceneGeo.heroIntrinsicsNorm,
       tearRatio: HERO_TEAR_RATIO,
       maxFillRadius: profile.isIOS ? 50 : 64,
-    })
+    }
+    const proceduralLayer = synthesizeHeroBackgroundLayer(bgInput)
+    let neuralFill: Uint8Array | undefined
+    if (options?.neuralInpaint !== false && proceduralLayer.count > 0) {
+      const holeMask = new Uint8Array(refinedWidth * refinedHeight)
+      for (let i = 0; i < holeMask.length; i++) {
+        if (proceduralLayer.mask[i] === 2) holeMask[i] = 1
+      }
+      if (countHoles(holeMask) > 0) {
+        try {
+          neuralFill =
+            (await inpaintHeroHoles({
+              rgba: guideRgba,
+              width: refinedWidth,
+              height: refinedHeight,
+              holeMask,
+              signal,
+              onProgress: (p) => {
+                if (signal?.aborted) return
+                onProgress?.({
+                  stage: 'synthesize',
+                  progress: 96,
+                  label: `Neural fill behind subject (MI-GAN)… ${p.label}`,
+                })
+              },
+            })) ?? undefined
+        } catch (err) {
+          if (
+            signal?.aborted ||
+            (err instanceof DOMException && err.name === 'AbortError')
+          ) {
+            throw err
+          }
+          console.warn('MI-GAN fill unavailable; using procedural background fill.', err)
+          neuralFill = undefined
+        }
+      }
+    }
+    neuralFillApplied = Boolean(neuralFill)
+    const bgLayer = neuralFill
+      ? synthesizeHeroBackgroundLayer({ ...bgInput, neuralFill })
+      : proceduralLayer
     accumulator.ingestSynthesizedBackgroundSurfels(bgLayer)
 
     const hybrid = accumulator.finalizeHybridPly()
@@ -841,9 +911,15 @@ export async function generateLocalSplat(
       byteLength: hybrid.plyBytes.byteLength,
       splatCount: hybrid.splatCount,
       providerId: inference.modelId,
-      providerLabel: heroDepthRefined
-        ? `Hybrid Hero + DA3 Small & DA2 Base (${inference.device})`
-        : `Hybrid Hero + DA3 Small (${inference.device})`,
+      providerLabel: `Hybrid Hero + DA3 Small${
+        heroAuxApplied
+          ? ' & Apple HEIC depth'
+          : heroDepthRefined
+            ? ' & DA2 Base'
+            : ''
+      }${neuralFillApplied ? ' + MI-GAN fill' : ''} (${inference.device})`,
+      heroAuxDepthApplied: heroAuxApplied,
+      neuralFillApplied,
       device: inference.device,
       frameCount: selectedFrames.length,
       inferenceWidth: budget.width,

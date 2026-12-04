@@ -60,6 +60,11 @@ export interface HeroBackgroundSynthesisParams {
   tearRatio?: number
   /** Maximum inward fill radius in depth-grid pixels (default 56) */
   maxFillRadius?: number
+  /**
+   * Optional neural colours for occluded interior pixels (RGB interleaved, width * height * 3).
+   * Only pixels in the occluded fill mask use these; geometry stays procedural.
+   */
+  neuralFill?: Uint8Array
 }
 
 const DIR4_X = [-1, 1, 0, 0] as const
@@ -75,6 +80,7 @@ export function synthesizeHeroBackgroundLayer(
   params: HeroBackgroundSynthesisParams,
 ): SynthesizedBackgroundLayer {
   const { heroDepth, heroRgba, width, height, heroIntrinsicsNorm } = params
+  const neuralFill = params.neuralFill
   const tearRatio = params.tearRatio ?? 1.15
   const maxFillRadius = Math.max(8, Math.min(80, params.maxFillRadius ?? 56))
   const n = width * height
@@ -807,9 +813,15 @@ export function synthesizeHeroBackgroundLayer(
       positions[out * 3] = wx
       positions[out * 3 + 1] = wy
       positions[out * 3 + 2] = wz
-      colors[out * 3] = fillR[idx]!
-      colors[out * 3 + 1] = fillG[idx]!
-      colors[out * 3 + 2] = fillB[idx]!
+      if (m === 2 && neuralFill && neuralFill.length >= (idx + 1) * 3) {
+        colors[out * 3] = neuralFill[idx * 3]! / 255
+        colors[out * 3 + 1] = neuralFill[idx * 3 + 1]! / 255
+        colors[out * 3 + 2] = neuralFill[idx * 3 + 2]! / 255
+      } else {
+        colors[out * 3] = fillR[idx]!
+        colors[out * 3 + 1] = fillG[idx]!
+        colors[out * 3 + 2] = fillB[idx]!
+      }
       normals[out * 3] = nx
       normals[out * 3 + 1] = ny
       normals[out * 3 + 2] = nz

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import ProcessOverlay from '../components/ProcessOverlay'
 import { downloadBlob } from '../lib/capture'
+import { buildSpaceSceneGlb, canvasToJpegBytes } from './spaceGlbExport'
 import type { DeviceProfile } from '../lib/device'
 import { releaseCanvas } from '../lib/memory'
 import SpaceUpload, { type FrameBudgetPreset } from './SpaceUpload'
@@ -83,12 +84,14 @@ export default function SpaceApp({ profile, onSwitchToPhoto }: SpaceAppProps) {
   const [autoTour, setAutoTour] = useState(false)
   const [speedScale, setSpeedScale] = useState(1)
   const [exportingSpz, setExportingSpz] = useState(false)
+  const [exportingGlb, setExportingGlb] = useState(false)
   const [savingPng, setSavingPng] = useState(false)
   const [statusToast, setStatusToast] = useState<string | null>(null)
   const [reconError, setReconError] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
 
   const abortRef = useRef<AbortController | null>(null)
+  const heroHeicFileRef = useRef<File | null>(null)
   const viewerRef = useRef<SpaceViewerHandle>(null)
   const keyframesRef = useRef<ExtractedKeyframe[]>([])
   const heroStillCanvasRef = useRef<HTMLCanvasElement | null>(null)
@@ -197,6 +200,7 @@ export default function SpaceApp({ profile, onSwitchToPhoto }: SpaceAppProps) {
         const batch = await classifyUploadBatch(files)
         if (ac.signal.aborted) throw new DOMException('Aborted', 'AbortError')
         setBatchInfo(batch)
+        heroHeicFileRef.current = batch.heicFile ?? null
 
         if (batch.kind === 'unsupported') {
           setError(batch.notice || 'Unsupported file type.')
@@ -461,6 +465,7 @@ export default function SpaceApp({ profile, onSwitchToPhoto }: SpaceAppProps) {
         isVideoClip: clipDurationSec !== null,
         heroCanvas: heroStillCanvasRef.current,
         refineHeroDepth: true,
+        heroHeicFile: heroHeicFileRef.current,
         signal: ac.signal,
         onProgress: (p) => {
           if (!ac.signal.aborted) setProgress(p)
@@ -589,6 +594,38 @@ export default function SpaceApp({ profile, onSwitchToPhoto }: SpaceAppProps) {
     if (!sceneMeta.originalBlob) return
     await downloadBlob(sceneMeta.originalBlob, sceneMeta.fileName)
     setStatusToast(`Downloaded ${sceneMeta.fileName}.`)
+  }
+
+  const onDownloadBlenderGlb = async () => {
+    if (sceneSource?.kind !== 'file' || !sceneSource.heroSurface || exportingGlb) {
+      return
+    }
+    setExportingGlb(true)
+    try {
+      const hero = sceneSource.heroSurface
+      const textureBytes = await canvasToJpegBytes(hero.textureCanvas, 0.92)
+      const glb = buildSpaceSceneGlb(hero, {
+        textureBytes,
+        mimeType: 'image/jpeg',
+        heroFovY: sceneSource.heroFovY,
+        cameraPath: sceneSource.cameraTrajectory,
+      })
+      const base = stripExtension(sceneMeta?.fileName || 'space')
+      await downloadBlob(
+        new Blob([glb], { type: 'model/gltf-binary' }),
+        `${base}-blender.glb`,
+      )
+      setStatusToast(
+        `Blender .glb downloaded (${(glb.byteLength / (1024 * 1024)).toFixed(1)} MB) with Hero camera & path.`,
+      )
+    } catch (err) {
+      console.error(err)
+      setStatusToast(
+        err instanceof Error ? err.message : 'Blender .glb export failed.',
+      )
+    } finally {
+      setExportingGlb(false)
+    }
   }
 
   const onDownloadSpz = async () => {
@@ -872,6 +909,17 @@ export default function SpaceApp({ profile, onSwitchToPhoto }: SpaceAppProps) {
                     Download PLY
                   </button>
                 )}
+              {sceneSource?.kind === 'file' && sceneSource.heroSurface && (
+                <button
+                  type="button"
+                  className="btn ghost"
+                  onClick={() => void onDownloadBlenderGlb()}
+                  disabled={exportingGlb}
+                  title="Textured Hero mesh + camera with captured path for Blender"
+                >
+                  {exportingGlb ? 'Exporting…' : 'Blender .glb'}
+                </button>
+              )}
               <button
                 type="button"
                 className="btn ghost"

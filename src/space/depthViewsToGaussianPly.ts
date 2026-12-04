@@ -881,6 +881,42 @@ function encodePlyFromBuffers(params: {
   return { plyBytes, splatCount: outCount }
 }
 
+export const PHOTOMETRIC_MIN_PAIRS = 200
+const PHOTOMETRIC_SAMPLE_TARGET = 4096
+
+function clampUnit(v: number): number {
+  return v <= 0 ? 0 : v >= 1 ? 1 : v
+}
+
+/**
+ * Per-channel exposure / white-balance gain that maps a secondary frame onto the
+ * Hero photo. Uses the median Hero/view ratio over well-exposed correspondences so
+ * a few mis-projected pixels cannot pull the fit, and clamps to a plausible range.
+ * `hero` and `view` are interleaved RGB in 0..1 with `count` matched pixel pairs.
+ */
+export function fitPhotometricGain(
+  hero: Float32Array,
+  view: Float32Array,
+  count: number,
+): [number, number, number] {
+  const gain: [number, number, number] = [1, 1, 1]
+  if (count < PHOTOMETRIC_MIN_PAIRS) return gain
+  const ratios = new Float32Array(count)
+  for (let c = 0; c < 3; c++) {
+    let n = 0
+    for (let i = 0; i < count; i++) {
+      const h = hero[i * 3 + c]!
+      const s = view[i * 3 + c]!
+      if (s < 0.08 || h < 0.08 || s > 0.92 || h > 0.92) continue
+      ratios[n++] = h / s
+    }
+    if (n < PHOTOMETRIC_MIN_PAIRS / 4) continue
+    const median = ratios.subarray(0, n).sort()[n >> 1]!
+    gain[c] = Math.min(1.4, Math.max(0.7, median))
+  }
+  return gain
+}
+
 /**
  * Streaming, memory-safe accumulator for secondary video frames in
  * Hero-Anchored Hybrid 3D Space. Processes ONE high-resolution secondary frame
@@ -893,6 +929,7 @@ export class StreamingDisocclusionAccumulator {
   private readonly heroTearMask: Uint8Array
   private readonly heroWidth: number
   private readonly heroHeight: number
+  private readonly heroRgba: Uint8ClampedArray | null
   private readonly maxSplats: number
   private readonly use2DGS: boolean
   private readonly capacity: number
@@ -915,6 +952,8 @@ export class StreamingDisocclusionAccumulator {
     synthesizedBackground: 0,
     rejectedHeroVisible: 0,
     rejectedDynamicGhost: 0,
+    /** Gain applied to the most recently ingested secondary view (RGB) */
+    photometricGain: [1, 1, 1] as [number, number, number],
   }
 
   constructor(params: {
@@ -925,8 +964,11 @@ export class StreamingDisocclusionAccumulator {
     heroHeight: number
     maxSplats: number
     use2DGS?: boolean
+    /** Hero RGBA at heroWidth × heroHeight, used for photometric matching */
+    heroRgba?: Uint8ClampedArray
   }) {
     this.geometry = params.geometry
+    this.heroRgba = params.heroRgba ?? null
     this.heroDepth = params.heroDepth
     this.heroTearMask = params.heroTearMask
     this.heroWidth = params.heroWidth
@@ -942,6 +984,101 @@ export class StreamingDisocclusionAccumulator {
     this.vScale = new Float32Array(this.capacity * 2)
     this.vOpacity = new Float32Array(this.capacity)
     this.vScore = new Float32Array(this.capacity)
+  }
+
+  /**
+   * Sample Hero-visible correspondences for one secondary view and fit its colour gain.
+   * Only points that project inside the Hero frustum and pass the Hero visibility gate
+   * are used, so the gain compares the same surface seen from two cameras.
+   */
+  private estimateViewPhotometricGain(
+    frameRgba: Uint8ClampedArray,
+    frameWidth: number,
+    frameHeight: number,
+    cam: ViewCameraModel,
+    da3Depth: Float32Array,
+    da3Conf: Float32Array,
+    da3Width: number,
+    da3Height: number,
+  ): [number, number, number] {
+    const heroRgba = this.heroRgba
+    if (!heroRgba) return [1, 1, 1]
+    const { minDepth, maxDepth, confThreshold, heroIntrinsicsNorm } = this.geometry
+    const T = cam.camToAligned
+    const fxHi = cam.intrinsicsNorm.fxNorm * frameWidth
+    const fyHi = cam.intrinsicsNorm.fyNorm * frameHeight
+    const cxHi = cam.intrinsicsNorm.cxNorm * frameWidth
+    const cyHi = cam.intrinsicsNorm.cyNorm * frameHeight
+    const invFxHi = 1 / Math.max(1, fxHi)
+    const invFyHi = 1 / Math.max(1, fyHi)
+
+    const stride = Math.max(
+      1,
+      Math.round(Math.sqrt((frameWidth * frameHeight) / PHOTOMETRIC_SAMPLE_TARGET)),
+    )
+    const capacity =
+      Math.ceil(frameWidth / stride) * Math.ceil(frameHeight / stride)
+    const hero = new Float32Array(capacity * 3)
+    const view = new Float32Array(capacity * 3)
+    let count = 0
+
+    for (let y = 0; y < frameHeight; y += stride) {
+      const v = frameHeight <= 1 ? 0.5 : y / (frameHeight - 1)
+      const rayY = (y - cyHi) * invFyHi
+      for (let x = 0; x < frameWidth; x += stride) {
+        const u = frameWidth <= 1 ? 0.5 : x / (frameWidth - 1)
+        const d = sampleDepthEdgePreserving(da3Depth, da3Width, da3Height, u, v)
+        const c = sampleGridBilinear(da3Conf, da3Width, da3Height, u, v)
+        if (
+          !Number.isFinite(d) ||
+          d < minDepth ||
+          d > maxDepth ||
+          !Number.isFinite(c) ||
+          c < confThreshold
+        ) {
+          continue
+        }
+
+        const xc = (x - cxHi) * invFxHi * d
+        const yc = rayY * d
+        const zc = d
+        const wx = T[0]! * xc + T[1]! * yc + T[2]! * zc + T[3]!
+        const wy = T[4]! * xc + T[5]! * yc + T[6]! * zc + T[7]!
+        const wz = T[8]! * xc + T[9]! * yc + T[10]! * zc + T[11]!
+
+        const cls = classifySecondaryPointAgainstHero({
+          wx,
+          wy,
+          wz,
+          heroDepth: this.heroDepth,
+          heroTearMask: this.heroTearMask,
+          heroWidth: this.heroWidth,
+          heroHeight: this.heroHeight,
+          heroIntrinsicsNorm,
+        })
+        if (cls !== 'hero-visible') continue
+
+        const zProj = -wz
+        const hu = (wx / zProj) * heroIntrinsicsNorm.fxNorm + heroIntrinsicsNorm.cxNorm
+        const hv = (-wy / zProj) * heroIntrinsicsNorm.fyNorm + heroIntrinsicsNorm.cyNorm
+        if (hu < 0 || hu >= 1 || hv < 0 || hv >= 1) continue
+        const hx = Math.min(this.heroWidth - 1, Math.max(0, Math.round(hu * (this.heroWidth - 1))))
+        const hy = Math.min(this.heroHeight - 1, Math.max(0, Math.round(hv * (this.heroHeight - 1))))
+
+        const ho = (hy * this.heroWidth + hx) * 4
+        const so = (y * frameWidth + x) * 4
+        const p = count * 3
+        hero[p] = heroRgba[ho]! / 255
+        hero[p + 1] = heroRgba[ho + 1]! / 255
+        hero[p + 2] = heroRgba[ho + 2]! / 255
+        view[p] = frameRgba[so]! / 255
+        view[p + 1] = frameRgba[so + 1]! / 255
+        view[p + 2] = frameRgba[so + 2]! / 255
+        count++
+      }
+    }
+
+    return fitPhotometricGain(hero, view, count)
   }
 
   private pushSplat(
@@ -1107,6 +1244,18 @@ export class StreamingDisocclusionAccumulator {
     const pixelStep = frameWidth * frameHeight > 450_000 ? 2 : 1
     const footprintFactor = pixelStep === 1 ? 0.62 : 1.12
 
+    const [gainR, gainG, gainB] = this.estimateViewPhotometricGain(
+      frameRgba,
+      frameWidth,
+      frameHeight,
+      cam,
+      da3Depth,
+      da3Conf,
+      da3Width,
+      da3Height,
+    )
+    this.stats.photometricGain = [gainR, gainG, gainB]
+
     for (let y = 0; y < frameHeight; y += pixelStep) {
       const v = frameHeight <= 1 ? 0.5 : y / (frameHeight - 1)
       const rayY = (y - cyHi) * invFyHi
@@ -1234,9 +1383,9 @@ export class StreamingDisocclusionAccumulator {
             : baseRadius
 
         const rgbaOff = (rowOff + x) * 4
-        const r = frameRgba[rgbaOff]! / 255
-        const g = frameRgba[rgbaOff + 1]! / 255
-        const b = frameRgba[rgbaOff + 2]! / 255
+        const r = clampUnit((frameRgba[rgbaOff]! / 255) * gainR)
+        const g = clampUnit((frameRgba[rgbaOff + 1]! / 255) * gainG)
+        const b = clampUnit((frameRgba[rgbaOff + 2]! / 255) * gainB)
         const opacity = cls === 'hero-tear-fill' ? 0.96 : maxJump > 0.08 ? 0.84 : 0.96
         const noveltyBoost =
           cls === 'out-of-frustum' ? 1.35 : cls === 'disoccluded' ? 1.25 : 1.0
