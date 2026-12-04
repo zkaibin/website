@@ -217,4 +217,12 @@ describe('Hero & parallax-aware keyframe selection', () => {
     assert.equal(thumbLumaDistance(tBlack, tBlack), 0)
     assert.ok(thumbLumaDistance(tBlack, tWhite) > 0.99)
   })
+
+  it('classifies saved .glb files in Space upload batches by magic bytes or extension', async () => {
+    const glbHead = new Uint8Array([0x67, 0x6c, 0x54, 0x46, 2, 0, 0, 0, 20, 0, 0, 0])
+    const file = new File([glbHead], 'scene-blender.glb', { type: '' })
+    const batch = await classifyUploadBatch([file])
+    assert.equal(batch.kind, 'glb')
+    assert.equal(batch.glbFile, file)
+  })
 })

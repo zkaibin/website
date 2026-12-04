@@ -7,6 +7,7 @@ interface Props {
 
 export default function UploadHero({ disabled, onFile }: Props) {
   const inputRef = useRef<HTMLInputElement>(null)
+  const glbInputRef = useRef<HTMLInputElement>(null)
   const [dragging, setDragging] = useState(false)
 
   const accept = useCallback(
@@ -37,8 +38,8 @@ export default function UploadHero({ disabled, onFile }: Props) {
         <p className="hero-kicker">On-device 3D</p>
         <h1 className="brand">Photo3D</h1>
         <p className="hero-lede">
-          Drop a photo. Generate a full 360° 3D model on-device in your browser
-          — then orbit and download as GLB.
+          Drop a photo to generate a full 360° 3D model on-device, or open a
+          saved <code>.glb</code> exported from Photo3D or Blender.
         </p>
 
         <div
@@ -59,10 +60,10 @@ export default function UploadHero({ disabled, onFile }: Props) {
             }
           }}
           onClick={() => !disabled && inputRef.current?.click()}
-          aria-label="Upload a photo"
+          aria-label="Upload a photo or .glb model"
         >
-          <span className="dropzone-title">Drop a photo here</span>
-          <span className="dropzone-sub">or click to choose · JPEG / PNG / WebP</span>
+          <span className="dropzone-title">Drop a photo or .glb here</span>
+          <span className="dropzone-sub">or click to choose · JPEG / PNG / WebP / GLB</span>
           <span className="dropzone-cta">Open photo</span>
         </div>
 
@@ -75,9 +76,29 @@ export default function UploadHero({ disabled, onFile }: Props) {
           disabled={disabled}
         />
 
+        {/* Omit `accept` intentionally so iOS/macOS Safari Files never grays out .glb files. */}
+        <input
+          ref={glbInputRef}
+          type="file"
+          hidden
+          onChange={onChange}
+          disabled={disabled}
+        />
+
+        <div className="space-sample-row">
+          <button
+            type="button"
+            className="btn ghost"
+            onClick={() => !disabled && glbInputRef.current?.click()}
+            disabled={disabled}
+          >
+            Open saved .glb
+          </button>
+        </div>
+
         <p className="privacy-note">
-          On-device depth &amp; 3D stay in your browser — your photo is never
-          uploaded.
+          On-device depth, 3D generation, and <code>.glb</code> viewing stay in
+          your browser — your files are never uploaded.
         </p>
       </div>
     </section>

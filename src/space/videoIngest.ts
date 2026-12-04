@@ -1,4 +1,5 @@
 import { releaseCanvas } from '../lib/memory'
+import { isGlbBytes, isGlbFileName } from '../lib/glbLoad'
 
 export type SplatFormatKind =
   | 'ply'
@@ -17,9 +18,10 @@ export interface HeicInspection {
 }
 
 export interface UploadedBatchSummary {
-  kind: 'splat' | 'video' | 'live-photo' | 'photos' | 'unsupported'
+  kind: 'splat' | 'glb' | 'video' | 'live-photo' | 'photos' | 'unsupported'
   splatFile?: File
   splatFormat?: SplatFormatKind
+  glbFile?: File
   videoFile?: File
   heicFile?: File
   /** High-resolution still photo paired with a video (HEIC, JPEG, PNG, WebP) */
@@ -261,9 +263,17 @@ export async function classifyUploadBatch(
     return { kind: 'unsupported', photoFiles: [], livePhotoPaired: false }
   }
 
-  // 1. Check if the user dropped an existing 3D Gaussian Splat file.
+  // 1. Check if the user dropped an existing 3D Gaussian Splat or .glb file.
   for (const file of files) {
     const head = await readHeadBytes(file, 32)
+    if (isGlbBytes(head) || isGlbFileName(file.name)) {
+      return {
+        kind: 'glb',
+        glbFile: file,
+        photoFiles: [],
+        livePhotoPaired: false,
+      }
+    }
     const splatFormat = detectSplatFileKind(head, file.name)
     if (splatFormat) {
       return {
@@ -355,7 +365,7 @@ export async function classifyUploadBatch(
     photoFiles: [],
     livePhotoPaired: false,
     notice:
-      'Unsupported file. Drop a short video (.mp4 / .mov / .webm), an Apple Live Photo pair (.heic + .mov), multiple photos, or a 3DGS file (.ply / .spz / .sog / .splat).',
+      'Unsupported file. Drop a short video (.mp4 / .mov / .webm), an Apple Live Photo pair (.heic + .mov), multiple photos, a 3DGS file (.ply / .spz / .sog / .splat), or a saved .glb model.',
   }
 }
 

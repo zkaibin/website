@@ -15,6 +15,7 @@ export type ActiveWorkerKind =
   | 'tripo-encoder'
   | 'tripo-decoder'
   | 'da3-space'
+  | 'inpaint'
 
 export interface StageHistoryEntry {
   stage: string
