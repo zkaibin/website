@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import ProcessOverlay from '../components/ProcessOverlay'
 import { downloadBlob } from '../lib/capture'
+import { buildSpaceSceneGlb, canvasToJpegBytes } from './spaceGlbExport'
 import type { DeviceProfile } from '../lib/device'
 import { releaseCanvas } from '../lib/memory'
 import SpaceUpload, { type FrameBudgetPreset } from './SpaceUpload'
@@ -83,6 +84,7 @@ export default function SpaceApp({ profile, onSwitchToPhoto }: SpaceAppProps) {
   const [autoTour, setAutoTour] = useState(false)
   const [speedScale, setSpeedScale] = useState(1)
   const [exportingSpz, setExportingSpz] = useState(false)
+  const [exportingGlb, setExportingGlb] = useState(false)
   const [savingPng, setSavingPng] = useState(false)
   const [statusToast, setStatusToast] = useState<string | null>(null)
   const [reconError, setReconError] = useState<string | null>(null)
@@ -591,6 +593,38 @@ export default function SpaceApp({ profile, onSwitchToPhoto }: SpaceAppProps) {
     setStatusToast(`Downloaded ${sceneMeta.fileName}.`)
   }
 
+  const onDownloadBlenderGlb = async () => {
+    if (sceneSource?.kind !== 'file' || !sceneSource.heroSurface || exportingGlb) {
+      return
+    }
+    setExportingGlb(true)
+    try {
+      const hero = sceneSource.heroSurface
+      const textureBytes = await canvasToJpegBytes(hero.textureCanvas, 0.92)
+      const glb = buildSpaceSceneGlb(hero, {
+        textureBytes,
+        mimeType: 'image/jpeg',
+        heroFovY: sceneSource.heroFovY,
+        cameraPath: sceneSource.cameraTrajectory,
+      })
+      const base = stripExtension(sceneMeta?.fileName || 'space')
+      await downloadBlob(
+        new Blob([glb], { type: 'model/gltf-binary' }),
+        `${base}-blender.glb`,
+      )
+      setStatusToast(
+        `Blender .glb downloaded (${(glb.byteLength / (1024 * 1024)).toFixed(1)} MB) with Hero camera & path.`,
+      )
+    } catch (err) {
+      console.error(err)
+      setStatusToast(
+        err instanceof Error ? err.message : 'Blender .glb export failed.',
+      )
+    } finally {
+      setExportingGlb(false)
+    }
+  }
+
   const onDownloadSpz = async () => {
     if (!viewerRef.current || exportingSpz) return
     setExportingSpz(true)
@@ -872,6 +906,17 @@ export default function SpaceApp({ profile, onSwitchToPhoto }: SpaceAppProps) {
                     Download PLY
                   </button>
                 )}
+              {sceneSource?.kind === 'file' && sceneSource.heroSurface && (
+                <button
+                  type="button"
+                  className="btn ghost"
+                  onClick={() => void onDownloadBlenderGlb()}
+                  disabled={exportingGlb}
+                  title="Textured Hero mesh + camera with captured path for Blender"
+                >
+                  {exportingGlb ? 'Exporting…' : 'Blender .glb'}
+                </button>
+              )}
               <button
                 type="button"
                 className="btn ghost"
