@@ -108,21 +108,23 @@ function applyLightPreset(
 ): void {
   const boost = rig.saveGpuMem ? 1.25 : 1.0
   if (preset === 'dramatic') {
-    scene.background = new THREE.Color(0x06070a)
-    rig.hemi.color.setHex(0x8aa4cc)
-    rig.hemi.groundColor.setHex(0x161214)
-    rig.hemi.intensity = 0.42 * boost
-    rig.key.color.setHex(0xffebd6)
-    rig.key.intensity = 2.15 * boost
-    rig.key.position.set(2.6, 2.8, 1.9)
-    rig.fill.color.setHex(0x6b9bff)
-    rig.fill.intensity = 0.35 * boost
-    rig.fill.position.set(-2.8, 0.9, 1.0)
-    rig.rim.color.setHex(0xffc994)
-    rig.rim.intensity = 1.45 * boost
-    rig.rim.position.set(-0.6, 2.4, -3.0)
+    scene.background = new THREE.Color(0x050609)
+    scene.environmentIntensity = 0.12
+    rig.hemi.color.setHex(0x7c96bd)
+    rig.hemi.groundColor.setHex(0x100d10)
+    rig.hemi.intensity = 0.16 * boost
+    rig.key.color.setHex(0xfff0dd)
+    rig.key.intensity = 3.1 * boost
+    rig.key.position.set(2.8, 2.5, 2.0)
+    rig.fill.color.setHex(0x4574e6)
+    rig.fill.intensity = 0.14 * boost
+    rig.fill.position.set(-2.8, 0.7, 0.8)
+    rig.rim.color.setHex(0xffb978)
+    rig.rim.intensity = 0.85 * boost
+    rig.rim.position.set(-1.1, 2.7, -3.0)
   } else if (preset === 'daylight') {
     scene.background = new THREE.Color(0x0f1620)
+    scene.environmentIntensity = 0.85
     rig.hemi.color.setHex(0xdceeff)
     rig.hemi.groundColor.setHex(0x46423c)
     rig.hemi.intensity = 1.15 * boost
@@ -138,17 +140,18 @@ function applyLightPreset(
   } else {
     // Neutral Blender-style 3-point studio
     scene.background = new THREE.Color(0x090d13)
+    scene.environmentIntensity = 0.68
     rig.hemi.color.setHex(0xf4f8ff)
     rig.hemi.groundColor.setHex(0x282d36)
-    rig.hemi.intensity = 0.78 * boost
+    rig.hemi.intensity = 0.72 * boost
     rig.key.color.setHex(0xffffff)
-    rig.key.intensity = 1.35 * boost
+    rig.key.intensity = 1.45 * boost
     rig.key.position.set(2.2, 3.2, 2.8)
     rig.fill.color.setHex(0xd2e2ff)
     rig.fill.intensity = 0.52 * boost
     rig.fill.position.set(-2.5, 1.2, 1.6)
     rig.rim.color.setHex(0xfff0dc)
-    rig.rim.intensity = 0.55 * boost
+    rig.rim.intensity = 0.6 * boost
     rig.rim.position.set(0.0, 2.2, -3.0)
   }
 }
@@ -314,7 +317,7 @@ const DepthViewer = forwardRef<DepthViewerHandle, Props>(function DepthViewer(
       renderer.toneMappingExposure = lookDevRef.current.exposure
       if (!saveGpuMem) {
         renderer.shadowMap.enabled = true
-        renderer.shadowMap.type = THREE.PCFSoftShadowMap
+        renderer.shadowMap.type = THREE.PCFShadowMap
       }
     }
     mount.appendChild(renderer.domElement)
@@ -509,12 +512,12 @@ const DepthViewer = forwardRef<DepthViewerHandle, Props>(function DepthViewer(
       }
 
       const clayMaterial = new THREE.MeshStandardMaterial({
-        color: 0xd4c6b8,
+        color: 0xc99c82,
         normalMap: normalTex,
         normalScale: new THREE.Vector2(1, 1),
         aoMap: ormTex,
         aoMapIntensity: ormTex ? 0.9 : 0,
-        roughness: 0.62,
+        roughness: 0.64,
         metalness: 0.0,
         side: THREE.FrontSide,
       })
@@ -526,10 +529,10 @@ const DepthViewer = forwardRef<DepthViewerHandle, Props>(function DepthViewer(
       })
 
       const wireMaterial = new THREE.MeshBasicMaterial({
-        color: 0x3dffc0,
+        color: 0x0b1a22,
         wireframe: true,
         transparent: true,
-        opacity: 0.24,
+        opacity: 0.42,
         depthWrite: false,
       })
 
@@ -553,9 +556,9 @@ const DepthViewer = forwardRef<DepthViewerHandle, Props>(function DepthViewer(
       }
       scene.add(solidMesh)
 
-      // Frame camera cleanly around the grounded model center
+      // Frame camera cleanly with studio headroom/footroom between top bar and footer
       defaultTarget.set(0, meshHeight * 0.48, 0)
-      defaultPos.set(0, meshHeight * 0.54 + 0.12, 2.55)
+      defaultPos.set(0, meshHeight * 0.58 + 0.14, 3.15)
       camera.position.copy(defaultPos)
       controls.target.copy(defaultTarget)
       controls.update()
