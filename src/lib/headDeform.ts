@@ -87,6 +87,7 @@ export function smoothHeadDeform(
   const vertCount = positions.length / 3
   if (vertCount < 3 || indices.length < 3) return
   const { params } = alignFrontCamera(positions, projAlpha, projSize, CAM_DIST)
+  const camDist = params.camDist
   const n = TARGET_RES
   const alphaSmall = downsampleAlphaTent(projAlpha, projSize, n)
   const target = new Uint8Array(n * n)
@@ -94,7 +95,7 @@ export function smoothHeadDeform(
   rasterizePolygonInto(target, contourUv, n)
 
   const project = (sc: number, du: number, dv: number, x: number, y: number, z: number) => {
-    const denom = Math.max(0.25, CAM_DIST - x)
+    const denom = Math.max(0.25, camDist - x)
     return [(y / denom) * sc + du, (-z / denom) * sc + dv] as const
   }
   const inside = (uu: number, vv: number): boolean => {

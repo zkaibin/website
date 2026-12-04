@@ -3,13 +3,15 @@ import UploadHero from './components/UploadHero'
 import ProcessOverlay from './components/ProcessOverlay'
 import DebugOverlay from './components/DebugOverlay'
 import DepthViewer, {
-  DEFAULT_STUDIO_LOOKDEV,
   type DepthViewerHandle,
+  type ViewerMeshData,
+} from './components/DepthViewer'
+import {
+  DEFAULT_STUDIO_LOOKDEV,
   type StudioLightPreset,
   type StudioLookDev,
   type StudioShadingMode,
-  type ViewerMeshData,
-} from './components/DepthViewer'
+} from './components/studioLookDev'
 import {
   detectDevice,
   summarizeDeviceProfile,
