@@ -5,7 +5,10 @@ import {
   buildTexturedMesh,
   calibrateTripoColors,
   computeCreviceAo,
+  computeHemisphericalAo,
   computeSmoothVertexNormals,
+  computeVertexTangents,
+  delightPhotoRgb,
   extendFrontColors,
 } from '../src/lib/meshPostProcess.ts'
 import { encodeTexturedGlb } from '../src/lib/glbEncode.ts'
@@ -205,5 +208,173 @@ describe('meshPostProcess & textured GLB export', () => {
     assert.equal(doc.images[0]!.mimeType, 'image/jpeg')
     assert.ok('TEXCOORD_0' in doc.meshes[0]!.primitives[0]!.attributes)
     assert.ok('NORMAL' in doc.meshes[0]!.primitives[0]!.attributes)
+  })
+
+  it('delights directional shading, computes hemispherical AO, and bakes full PBR GLB with QEM decimation & y=0 grounding', () => {
+    const mesh = buildNativeTestMesh()
+    const origVerts = mesh.positions.length / 3
+    const origTris = mesh.indices.length / 3
+    const tripoColors = new Float32Array(origVerts * 3)
+    for (let i = 0; i < origVerts; i++) {
+      tripoColors[i * 3] = 0.62
+      tripoColors[i * 3 + 1] = 0.44
+      tripoColors[i * 3 + 2] = 0.31
+    }
+
+    // Build synthetic photo with directional left-to-right lighting gradient + fine stripes
+    const projSize = 256
+    const projRgb = new Uint8Array(projSize * projSize * 3)
+    const projAlpha = new Uint8Array(projSize * projSize)
+    const focal = 0.5 / Math.tan((40 * Math.PI) / 360)
+    for (let i = 0; i < origVerts; i++) {
+      const x = mesh.positions[i * 3]!
+      const y = mesh.positions[i * 3 + 1]!
+      const z = mesh.positions[i * 3 + 2]!
+      const u = 0.5 + (y / (1.9 - x)) * focal
+      const v = 0.5 + (-z / (1.9 - x)) * focal
+      const px = Math.max(0, Math.min(projSize - 1, Math.round(u * (projSize - 1))))
+      const py = Math.max(0, Math.min(projSize - 1, Math.round(v * (projSize - 1))))
+      for (let dy = -2; dy <= 2; dy++) {
+        for (let dx = -2; dx <= 2; dx++) {
+          const nx = px + dx
+          const ny = py + dy
+          if (nx < 0 || ny < 0 || nx >= projSize || ny >= projSize) continue
+          const idx = ny * projSize + nx
+          const grad = 0.55 + 0.45 * (nx / (projSize - 1))
+          const stripe = (ny % 6 < 3 ? 1.0 : 0.84)
+          projAlpha[idx] = 255
+          projRgb[idx * 3] = Math.min(255, Math.round(230 * grad * stripe))
+          projRgb[idx * 3 + 1] = Math.min(255, Math.round(130 * grad * stripe))
+          projRgb[idx * 3 + 2] = Math.min(255, Math.round(70 * grad * stripe))
+        }
+      }
+    }
+
+    // 1) Delighting flattens broad directional gradient without clipping or NaN
+    const delighted = delightPhotoRgb(projRgb, projAlpha, projSize, 0.36)
+    assert.equal(delighted.length, projRgb.length)
+
+    // 2) Hemispherical AO darkens the concave waist between the two spheres
+    const rawNormals = computeSmoothVertexNormals(mesh.positions, mesh.indices)
+    const hemiAo = computeHemisphericalAo(mesh.positions, mesh.indices, rawNormals)
+    let minHemi = Infinity
+    let maxHemi = -Infinity
+    for (let i = 0; i < hemiAo.length; i++) {
+      const v = hemiAo[i]!
+      assert.ok(Number.isFinite(v) && v >= 0.24 && v <= 1.01)
+      if (v < minHemi) minHemi = v
+      if (v > maxHemi) maxHemi = v
+    }
+    assert.ok(minHemi < 0.88, `expected concave waist AO < 0.88, got ${minHemi}`)
+
+    // 3) Full PBR bake with QEM decimation
+    const targetTris = Math.floor(origTris * 0.45)
+    const baked = buildTexturedMesh({
+      positionsNative: mesh.positions,
+      indices: mesh.indices,
+      tripoColors,
+      projRgb,
+      projAlpha,
+      projSize,
+      atlasSize: 512,
+      targetTriangles: targetTris,
+    })
+
+    const outVerts = baked.positions.length / 3
+    const outTris = baked.indices.length / 3
+    assert.equal(baked.rawTriangleCount, origTris)
+    assert.ok(outTris <= targetTris + 4, `expected decimated tris <= ${targetTris + 4}, got ${outTris}`)
+    assert.equal(baked.tangents.length, outVerts * 4)
+    assert.equal(baked.normalRgba.length, 512 * 512 * 4)
+    assert.equal(baked.ormRgba.length, 512 * 512 * 4)
+
+    // Verify y = 0 grounding
+    let minY = Infinity
+    for (let i = 0; i < outVerts; i++) {
+      const y = baked.positions[i * 3 + 1]!
+      if (y < minY) minY = y
+    }
+    assert.ok(Math.abs(minY) < 1e-4, `expected mesh grounded at y=0, got minY=${minY}`)
+
+    // Verify orthonormal tangents
+    const recomputedT = computeVertexTangents(baked.positions, baked.normals, baked.uvs, baked.indices)
+    for (let i = 0; i < outVerts; i++) {
+      const tx = recomputedT[i * 4]!
+      const ty = recomputedT[i * 4 + 1]!
+      const tz = recomputedT[i * 4 + 2]!
+      const tw = recomputedT[i * 4 + 3]!
+      const nx = baked.normals[i * 3]!
+      const ny = baked.normals[i * 3 + 1]!
+      const nz = baked.normals[i * 3 + 2]!
+      assert.ok(Math.abs(Math.hypot(tx, ty, tz) - 1) < 1e-3)
+      assert.ok(Math.abs(tx * nx + ty * ny + tz * nz) < 1e-3)
+      assert.ok(tw === 1 || tw === -1)
+    }
+
+    // Verify normal map & ORM map contain non-trivial baked detail
+    let nonNeutralNormal = 0
+    let variedOrm = 0
+    for (let i = 0; i < 512 * 512; i++) {
+      const o = i * 4
+      if (
+        Math.abs(baked.normalRgba[o]! - 128) > 3 ||
+        Math.abs(baked.normalRgba[o + 1]! - 128) > 3
+      ) {
+        nonNeutralNormal++
+      }
+      if (baked.ormRgba[o]! < 245) variedOrm++
+    }
+    assert.ok(nonNeutralNormal > 50, `expected baked tangent normal variations, got ${nonNeutralNormal}`)
+    assert.ok(variedOrm > 50, `expected baked hemispherical AO in ORM R channel, got ${variedOrm}`)
+
+    // 4) Verify full PBR glTF 2.0 GLB encoding with TANGENT, normalTexture, ORM
+    const fakeJpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0xff, 0xd9])
+    const fakePng = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+    const glbBuf = encodeTexturedGlb({
+      positions: baked.positions,
+      normals: baked.normals,
+      tangents: baked.tangents,
+      uvs: baked.uvs,
+      indices: baked.indices,
+      textureBytes: fakeJpeg,
+      mimeType: 'image/jpeg',
+      normalTextureBytes: fakePng,
+      normalMimeType: 'image/png',
+      ormTextureBytes: fakePng,
+      ormMimeType: 'image/png',
+      occlusionStrength: 0.85,
+    })
+
+    const view = new DataView(glbBuf)
+    assert.equal(view.getUint32(0, true), 0x46546c67)
+    assert.equal(view.getUint32(8, true), glbBuf.byteLength)
+    const jsonLen = view.getUint32(12, true)
+    const doc = JSON.parse(new TextDecoder().decode(new Uint8Array(glbBuf, 20, jsonLen))) as {
+      materials: Array<{
+        pbrMetallicRoughness: {
+          baseColorTexture?: { index: number }
+          metallicRoughnessTexture?: { index: number }
+          metallicFactor: number
+          roughnessFactor: number
+        }
+        normalTexture?: { index: number; scale: number }
+        occlusionTexture?: { index: number; strength: number }
+      }>
+      meshes: Array<{ primitives: Array<{ attributes: Record<string, number> }> }>
+      images: Array<{ mimeType: string }>
+    }
+
+    const mat = doc.materials[0]!
+    assert.equal(mat.pbrMetallicRoughness.baseColorTexture?.index, 0)
+    assert.equal(mat.normalTexture?.index, 1)
+    assert.equal(mat.pbrMetallicRoughness.metallicRoughnessTexture?.index, 2)
+    assert.equal(mat.occlusionTexture?.index, 2)
+    assert.equal(mat.occlusionTexture?.strength, 0.85)
+    assert.equal(mat.pbrMetallicRoughness.roughnessFactor, 1.0)
+    assert.equal(mat.pbrMetallicRoughness.metallicFactor, 1.0)
+    assert.equal(doc.images.length, 3)
+    assert.equal(doc.images[1]!.mimeType, 'image/png')
+    assert.equal(doc.images[2]!.mimeType, 'image/png')
+    assert.ok('TANGENT' in doc.meshes[0]!.primitives[0]!.attributes)
   })
 })
