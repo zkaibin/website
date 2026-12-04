@@ -338,33 +338,70 @@ export function alignDa2ToDa3Depth(params: {
     }
   }
 
-  // Low-frequency residual on DA3 grid: r = invZ_da3 - (scale * disp_da2 + shift)
+  // Low-frequency residual on DA3 grid: r = invZ_da3 - (scale * disp_da2 + shift).
+  // Use confidence-weighted, discontinuity-masked normalized convolution so coarse
+  // DA3 silhouette offsets never smear a depth bulge onto foreground subjects.
   let smoothResidual: Float32Array | null = null
   if (residualWeight > 0) {
-    const rawResidual = new Float32Array(da3N)
-    const invSpan = maxInvZ - minInvZ
+    const weightedRes = new Float32Array(da3N)
+    const weightMap = new Float32Array(da3N)
+    const invSpan = Math.max(1e-6, maxInvZ - minInvZ)
+
+    const da3Inv = new Float32Array(da3N)
+    for (let i = 0; i < da3N; i++) {
+      const d = da3Depth[i]!
+      da3Inv[i] =
+        Number.isFinite(d) && d > 1e-4
+          ? Math.min(maxInvZ, Math.max(minInvZ, 1 / d))
+          : 0
+    }
+
     for (let y = 0; y < da3Height; y++) {
       const v = da3Height <= 1 ? 0.5 : y / (da3Height - 1)
       const row = y * da3Width
       for (let x = 0; x < da3Width; x++) {
-        const u = da3Width <= 1 ? 0.5 : x / (da3Width - 1)
-        const d = da3Depth[row + x]!
-        if (!Number.isFinite(d) || d <= 1e-4) {
-          rawResidual[row + x] = 0
-          continue
+        const idx = row + x
+        const invDa3 = da3Inv[idx]!
+        if (invDa3 <= 0) continue
+
+        // Suppress residual weight across depth cliffs so FG/BG never contaminate each other
+        let maxLocalJump = 0
+        if (x > 0 && da3Inv[idx - 1]! > 0) {
+          maxLocalJump = Math.max(maxLocalJump, Math.abs(da3Inv[idx - 1]! - invDa3))
         }
-        const invDa3 = Math.min(maxInvZ, Math.max(minInvZ, 1 / d))
+        if (x + 1 < da3Width && da3Inv[idx + 1]! > 0) {
+          maxLocalJump = Math.max(maxLocalJump, Math.abs(da3Inv[idx + 1]! - invDa3))
+        }
+        if (y > 0 && da3Inv[idx - da3Width]! > 0) {
+          maxLocalJump = Math.max(maxLocalJump, Math.abs(da3Inv[idx - da3Width]! - invDa3))
+        }
+        if (y + 1 < da3Height && da3Inv[idx + da3Width]! > 0) {
+          maxLocalJump = Math.max(maxLocalJump, Math.abs(da3Inv[idx + da3Width]! - invDa3))
+        }
+        if (maxLocalJump > invDa3 * 0.14) continue
+
+        const u = da3Width <= 1 ? 0.5 : x / (da3Width - 1)
         const disp = sampleGridBilinear(da2Disparity, da2Width, da2Height, u, v)
         const predInv = fit.scale * disp + fit.shift
-        // Clamp per-pixel residual so silhouette edge mismatches never pollute the smooth field
-        rawResidual[row + x] = Math.max(
-          -invSpan * 0.35,
-          Math.min(invSpan * 0.35, invDa3 - predInv),
-        )
+        const diff = invDa3 - predInv
+        // Reject large local silhouette mismatches between coarse DA3 and crisp DA2
+        if (Math.abs(diff) > invSpan * 0.28) continue
+
+        const conf = da3Confidence[idx]!
+        const w = Number.isFinite(conf) && conf > 0 ? Math.min(10, Math.max(0.1, conf)) : 0.25
+        weightedRes[idx] = diff * w
+        weightMap[idx] = w
       }
     }
+
     const smoothRadius = Math.max(4, Math.round(Math.max(da3Width, da3Height) / 22))
-    smoothResidual = separableSmooth(rawResidual, da3Width, da3Height, smoothRadius)
+    const numSmooth = separableSmooth(weightedRes, da3Width, da3Height, smoothRadius)
+    const denSmooth = separableSmooth(weightMap, da3Width, da3Height, smoothRadius)
+    smoothResidual = new Float32Array(da3N)
+    for (let i = 0; i < da3N; i++) {
+      const den = denSmooth[i]!
+      smoothResidual[i] = den > 1e-5 ? numSmooth[i]! / den : 0
+    }
   }
 
   const out = new Float32Array(da2Width * da2Height)
@@ -393,25 +430,34 @@ export function alignDa2ToDa3Depth(params: {
 }
 
 /**
- * Fast 5×5 Joint Bilateral Filter in inverse-depth space guided by the Hero
- * photo's normalized luminance `[0..1]`. Snaps depth discontinuities cleanly
- * to exact photo edges (hair, faces, furniture) while smoothing noise inside
- * uniform surfaces.
+ * Fast 5×5 Depth-Preserving (Trilateral) Joint Bilateral Filter in inverse-depth
+ * space guided by the Hero photo's RGB color (or grayscale luminance fallback)
+ * AND relative inverse-depth proximity.
+ *
+ * Adding the inverse-depth range kernel prevents blurring across foreground /
+ * background cliffs even when both sides share similar color or brightness
+ * (e.g. a white shirt in front of a white wall, or dark hair over dark wood).
  */
 export function jointBilateralRefineDepth(params: {
   depth: Float32Array
   width: number
   height: number
   /** Grayscale luminance [0..1] of Hero photo at (width, height) */
-  guideLuma: Float32Array
+  guideLuma?: Float32Array
+  /** Optional full RGBA [0..255] of Hero photo at (width, height) — preferred over luma */
+  guideRgba?: Uint8ClampedArray
   sigmaSpatial?: number
   sigmaRange?: number
+  /** Relative inverse-depth sigma to preserve sharp occlusion cliffs (default 0.14) */
+  sigmaRelInvDepth?: number
 }): Float32Array {
-  const { depth, width, height, guideLuma } = params
-  const sigmaS = params.sigmaSpatial ?? 1.6
-  const sigmaR = params.sigmaRange ?? 0.075
+  const { depth, width, height, guideLuma, guideRgba } = params
+  const sigmaS = params.sigmaSpatial ?? 1.5
+  const sigmaR = params.sigmaRange ?? 0.08
+  const sigmaRelInv = params.sigmaRelInvDepth ?? 0.14
   const inv2SigS2 = 1 / (2 * sigmaS * sigmaS)
   const inv2SigR2 = 1 / (2 * sigmaR * sigmaR)
+  const inv2SigD2 = 1 / (2 * sigmaRelInv * sigmaRelInv)
   const radius = 2
 
   const n = width * height
@@ -420,6 +466,9 @@ export function jointBilateralRefineDepth(params: {
     const d = depth[i]!
     invDepth[i] = Number.isFinite(d) && d > 1e-4 ? 1 / d : 0
   }
+
+  const useRgb = Boolean(guideRgba && guideRgba.length >= n * 4)
+  const luma = !useRgb ? (guideLuma ?? new Float32Array(n).fill(0.5)) : null
 
   // Precompute 5×5 spatial kernel weights
   const spatialKernel = new Float32Array((2 * radius + 1) * (2 * radius + 1))
@@ -435,12 +484,18 @@ export function jointBilateralRefineDepth(params: {
     const row = y * width
     for (let x = 0; x < width; x++) {
       const centerIdx = row + x
-      const centerL = guideLuma[centerIdx]!
       const centerInv = invDepth[centerIdx]!
       if (centerInv <= 0) {
         out[centerIdx] = depth[centerIdx]!
         continue
       }
+
+      const invCenterInv = 1 / centerInv
+      const cOff = centerIdx * 4
+      const cR = useRgb ? guideRgba![cOff]! / 255 : 0
+      const cG = useRgb ? guideRgba![cOff + 1]! / 255 : 0
+      const cB = useRgb ? guideRgba![cOff + 2]! / 255 : 0
+      const centerL = luma ? luma[centerIdx]! : 0
 
       let wSum = 0
       let valSum = 0
@@ -459,8 +514,25 @@ export function jointBilateralRefineDepth(params: {
           const nIdx = nRow + nx
           const nInv = invDepth[nIdx]!
           if (nInv <= 0) continue
-          const dl = guideLuma[nIdx]! - centerL
-          const w = wS * Math.exp(-(dl * dl) * inv2SigR2)
+
+          // Depth-range weight: hard-protects cliffs even on matching colors
+          const relDiff = (nInv - centerInv) * invCenterInv
+          const wD = Math.exp(-(relDiff * relDiff) * inv2SigD2)
+
+          let colorDistSq: number
+          if (useRgb) {
+            const nOff = nIdx * 4
+            const dr = guideRgba![nOff]! / 255 - cR
+            const dg = guideRgba![nOff + 1]! / 255 - cG
+            const db = guideRgba![nOff + 2]! / 255 - cB
+            // Perceptual RGB distance (normalized so white-to-black = 1.0)
+            colorDistSq = 0.3 * dr * dr + 0.59 * dg * dg + 0.11 * db * db + 0.25 * ((dr - dg) * (dr - dg) + (dg - db) * (dg - db)) * 0.25
+          } else {
+            const dl = luma![nIdx]! - centerL
+            colorDistSq = dl * dl
+          }
+
+          const w = wS * wD * Math.exp(-colorDistSq * inv2SigR2)
           wSum += w
           valSum += w * nInv
         }
@@ -472,6 +544,185 @@ export function jointBilateralRefineDepth(params: {
   }
 
   return out
+}
+
+/**
+ * Collapse soft 2–4px monocular depth transition ramps along occlusion cliffs
+ * into razor-sharp 1-pixel step edges aligned to the Hero photo's RGB pixels.
+ *
+ * Strictly checks local bimodality (`zFar / zNear > minJumpRatio` inside a 5×5
+ * window, with the center pixel sitting strictly inside the intermediate ramp
+ * band), leaving smooth receding floors, ceilings, and walls untouched while
+ * eliminating floating mid-air fringe triangles and preserving 100% of
+ * observable foreground silhouettes (hair, face, arms, shoes, pillars, signs).
+ */
+export function snapDepthTransitionPixels(params: {
+  depth: Float32Array
+  guideRgba: Uint8ClampedArray
+  width: number
+  height: number
+  /** Minimum local far/near ratio to treat a 5×5 patch as an occlusion cliff (default 1.18) */
+  minJumpRatio?: number
+  /** Number of sharpening passes (default 3) */
+  passes?: number
+}): Float32Array {
+  const { guideRgba, width, height } = params
+  const minJumpRatio = params.minJumpRatio ?? 1.18
+  const passes = Math.max(1, Math.min(5, params.passes ?? 3))
+  const n = width * height
+  let cur = Float32Array.from(params.depth)
+  if (n <= 0 || width < 5 || height < 5) return cur
+
+  const windowVals = new Float32Array(25)
+
+  for (let pass = 0; pass < passes; pass++) {
+    const next = Float32Array.from(cur)
+
+    for (let y = 2; y < height - 2; y++) {
+      const row = y * width
+      for (let x = 2; x < width - 2; x++) {
+        const idx = row + x
+        const cD = cur[idx]!
+        if (!Number.isFinite(cD) || cD <= 1e-4) continue
+
+        // Quick 3×3 gradient pre-check so smooth regions cost almost nothing
+        const dL = cur[idx - 1]!
+        const dR = cur[idx + 1]!
+        const dU = cur[idx - width]!
+        const dB = cur[idx + width]!
+        const min4 = Math.min(cD, dL, dR, dU, dB)
+        const max4 = Math.max(cD, dL, dR, dU, dB)
+        if (min4 <= 1e-4 || max4 / min4 < 1.05) continue
+
+        // Gather 5×5 depths to test true bimodal foreground/background separation
+        let wCnt = 0
+        for (let dy = -2; dy <= 2; dy++) {
+          const nRow = (y + dy) * width
+          for (let dx = -2; dx <= 2; dx++) {
+            const v = cur[nRow + x + dx]!
+            if (Number.isFinite(v) && v > 1e-4) {
+              windowVals[wCnt++] = v
+            }
+          }
+        }
+        if (wCnt < 12) continue
+
+        const slice = windowVals.subarray(0, wCnt).sort()
+        const zNear = slice[Math.floor(wCnt * 0.14)]!
+        const zFar = slice[Math.floor(wCnt * 0.86)]!
+        if (zNear <= 1e-4 || zFar / zNear < minJumpRatio) continue
+
+        const invNear = 1 / zNear
+        const invFar = 1 / zFar
+        const invSpan = invNear - invFar
+        if (invSpan <= 1e-6) continue
+
+        // Check if center pixel sits strictly in the intermediate transition ramp
+        const cInv = 1 / cD
+        const t = (cInv - invFar) / invSpan
+        if (t <= 0.06 || t >= 0.94) continue
+
+        // Guard against smooth tilted planes: require genuine near & far clusters
+        let nearCount = 0
+        let farCount = 0
+        let nearInvSum = 0
+        let farInvSum = 0
+        let bestNearDist = Infinity
+        let bestFarDist = Infinity
+        let bestNearInv = invNear
+        let bestFarInv = invFar
+
+        const cOff = idx * 4
+        const cR = guideRgba[cOff]! / 255
+        const cG = guideRgba[cOff + 1]! / 255
+        const cB = guideRgba[cOff + 2]! / 255
+
+        for (let dy = -2; dy <= 2; dy++) {
+          const nRow = (y + dy) * width
+          for (let dx = -2; dx <= 2; dx++) {
+            if (dx === 0 && dy === 0) continue
+            const nIdx = nRow + x + dx
+            const nd = cur[nIdx]!
+            if (!Number.isFinite(nd) || nd <= 1e-4) continue
+            const nInv = 1 / nd
+            const nt = (nInv - invFar) / invSpan
+
+            if (nt >= 0.85) {
+              nearCount++
+              nearInvSum += nInv
+              const nOff = nIdx * 4
+              const dr = guideRgba[nOff]! / 255 - cR
+              const dg = guideRgba[nOff + 1]! / 255 - cG
+              const db = guideRgba[nOff + 2]! / 255 - cB
+              const dist = 0.3 * dr * dr + 0.59 * dg * dg + 0.11 * db * db
+              if (dist < bestNearDist) {
+                bestNearDist = dist
+                bestNearInv = nInv
+              }
+            } else if (nt <= 0.15) {
+              farCount++
+              farInvSum += nInv
+              const nOff = nIdx * 4
+              const dr = guideRgba[nOff]! / 255 - cR
+              const dg = guideRgba[nOff + 1]! / 255 - cG
+              const db = guideRgba[nOff + 2]! / 255 - cB
+              const dist = 0.3 * dr * dr + 0.59 * dg * dg + 0.11 * db * db
+              if (dist < bestFarDist) {
+                bestFarDist = dist
+                bestFarInv = nInv
+              }
+            }
+          }
+        }
+
+        // Require true bimodal separation (more than half of the 24 neighbors
+        // clustered at the near & far modes) so smooth linear planes like
+        // receding floors and ceilings are never altered.
+        if (nearCount < 4 || farCount < 4 || nearCount + farCount < 13) continue
+
+        // Snap ramp pixel cleanly to whichever side matches its RGB color best
+        // (with a mild tie-breaker toward its existing depth proximity)
+        const nearScore = bestNearDist + (1 - t) * 0.002
+        const farScore = bestFarDist + t * 0.002
+        if (nearScore <= farScore) {
+          const snapInv = 0.5 * bestNearInv + 0.5 * (nearInvSum / nearCount)
+          next[idx] = 1 / snapInv
+        } else {
+          const snapInv = 0.5 * bestFarInv + 0.5 * (farInvSum / farCount)
+          next[idx] = 1 / snapInv
+        }
+      }
+    }
+
+    cur = next
+  }
+
+  // Final isolated-speckle pass: remove any 1-pixel floating orphan depth spikes
+  // (where at least 3 of 4 cardinal neighbors disagree with center by > 12%)
+  const cleaned = Float32Array.from(cur)
+  for (let y = 1; y < height - 1; y++) {
+    const row = y * width
+    for (let x = 1; x < width - 1; x++) {
+      const idx = row + x
+      const d = cur[idx]!
+      if (!Number.isFinite(d) || d <= 1e-4) continue
+      const n0 = cur[idx - 1]!
+      const n1 = cur[idx + 1]!
+      const n2 = cur[idx - width]!
+      const n3 = cur[idx + width]!
+      let diffCount = 0
+      if (Math.max(d, n0) / Math.min(d, n0) > 1.12) diffCount++
+      if (Math.max(d, n1) / Math.min(d, n1) > 1.12) diffCount++
+      if (Math.max(d, n2) / Math.min(d, n2) > 1.12) diffCount++
+      if (Math.max(d, n3) / Math.min(d, n3) > 1.12) diffCount++
+      if (diffCount >= 3) {
+        const sorted4 = [n0, n1, n2, n3].sort((a, b) => a - b)
+        cleaned[idx] = 0.5 * (sorted4[1]! + sorted4[2]!)
+      }
+    }
+  }
+
+  return cleaned
 }
 
 /**

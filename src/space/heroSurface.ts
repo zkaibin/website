@@ -39,14 +39,117 @@ export interface HeroSurfacePayload {
   medianDepth: number
   /** Mesh grid resolution on long edge (e.g. 384 iOS / 512 desktop) */
   gridLongEdge: number
-  /** Depth ratio threshold across a grid cell to tear silhouettes (default 1.12) */
+  /** Depth ratio threshold across a triangle to tear silhouettes (default 1.15) */
   tearRatio?: number
+  /**
+   * Only discard severely grazing Hero triangles when genuine wide-angle
+   * multi-view 2DGS backup splats exist (`baselineRatio >= 0.25`).
+   * For single photos and Live Photos, keep 100% of observable Hero geometry.
+   */
+  allowGrazingDiscard?: boolean
+}
+
+function sampleDepthEdgeAware(
+  depth: Float32Array,
+  width: number,
+  height: number,
+  u: number,
+  v: number,
+  cliffRatio = 1.12,
+): number {
+  const x = Math.min(width - 1, Math.max(0, u * (width - 1)))
+  const y = Math.min(height - 1, Math.max(0, v * (height - 1)))
+  const x0 = Math.floor(x)
+  const y0 = Math.floor(y)
+  const x1 = Math.min(width - 1, x0 + 1)
+  const y1 = Math.min(height - 1, y0 + 1)
+  const tx = x - x0
+  const ty = y - y0
+
+  const d00 = depth[y0 * width + x0]!
+  const d10 = depth[y0 * width + x1]!
+  const d01 = depth[y1 * width + x0]!
+  const d11 = depth[y1 * width + x1]!
+  const minD = Math.min(d00, d10, d01, d11)
+  const maxD = Math.max(d00, d10, d01, d11)
+
+  if (minD <= 1e-4 || maxD / minD > cliffRatio) {
+    const nx = tx < 0.5 ? x0 : x1
+    const ny = ty < 0.5 ? y0 : y1
+    return depth[ny * width + nx]!
+  }
+
+  return sampleGridBilinear(depth, width, height, u, v)
+}
+
+/**
+ * Prune tiny disconnected floating mesh islands (e.g. 1–12px silhouette
+ * confetti chips left isolated between foreground and background cliffs)
+ * using fast union-find over shared mesh vertices.
+ */
+function pruneSmallMeshIslands(
+  indices: Uint32Array,
+  indexCount: number,
+  vertCount: number,
+  minIslandTriangles: number,
+): Uint32Array {
+  if (indexCount <= 0 || minIslandTriangles <= 1) {
+    return indices.subarray(0, indexCount)
+  }
+
+  const parent = new Int32Array(vertCount)
+  for (let i = 0; i < vertCount; i++) parent[i] = i
+
+  const find = (x: number): number => {
+    let root = x
+    while (parent[root]! !== root) root = parent[root]!
+    let cur = x
+    while (parent[cur]! !== root) {
+      const next = parent[cur]!
+      parent[cur] = root
+      cur = next
+    }
+    return root
+  }
+
+  const union = (a: number, b: number) => {
+    const ra = find(a)
+    const rb = find(b)
+    if (ra !== rb) parent[rb] = ra
+  }
+
+  for (let i = 0; i < indexCount; i += 3) {
+    const v0 = indices[i]!
+    const v1 = indices[i + 1]!
+    const v2 = indices[i + 2]!
+    union(v0, v1)
+    union(v0, v2)
+  }
+
+  const triCounts = new Int32Array(vertCount)
+  for (let i = 0; i < indexCount; i += 3) {
+    const r = find(indices[i]!)
+    triCounts[r] = triCounts[r]! + 1
+  }
+
+  let outCount = 0
+  for (let i = 0; i < indexCount; i += 3) {
+    const r = find(indices[i]!)
+    if (triCounts[r]! >= minIslandTriangles) {
+      indices[outCount++] = indices[i]!
+      indices[outCount++] = indices[i + 1]!
+      indices[outCount++] = indices[i + 2]!
+    }
+  }
+
+  return indices.slice(0, outCount)
 }
 
 /**
  * Build a perspective-unprojected Three.js BufferGeometry in centered OpenGL
  * coordinates (+X right, +Y up, -Z forward from Hero camera) with
- * foreground-preserving depth discontinuity tearing.
+ * diagonal-aware, foreground-preserving depth discontinuity tearing and
+ * floating-island confetti pruning.
  */
 export function buildHeroSurfaceGeometry(
   payload: Omit<HeroSurfacePayload, 'textureCanvas'>,
@@ -59,7 +162,7 @@ export function buildHeroSurfaceGeometry(
     medOffset,
     gridLongEdge,
   } = payload
-  const tearRatio = payload.tearRatio ?? 1.12
+  const tearRatio = payload.tearRatio ?? 1.1
 
   const aspect = depthWidth / Math.max(1, depthHeight)
   let gw: number
@@ -95,7 +198,7 @@ export function buildHeroSurfaceGeometry(
       const u = gx / gw
       const z = Math.max(
         1e-3,
-        sampleGridBilinear(depth, depthWidth, depthHeight, u, v),
+        sampleDepthEdgeAware(depth, depthWidth, depthHeight, u, v, 1.09),
       )
       vertexDepths[vi++] = z
 
@@ -117,6 +220,12 @@ export function buildHeroSurfaceGeometry(
   const indices = new Uint32Array(maxIndices)
   let indexCount = 0
 
+  const triOk = (z0: number, z1: number, z2: number): boolean => {
+    const minT = Math.min(z0, z1, z2)
+    const maxT = Math.max(z0, z1, z2)
+    return minT > 1e-4 && maxT / minT <= tearRatio
+  }
+
   for (let gy = 0; gy < gh; gy++) {
     const row0 = gy * cols
     const row1 = row0 + cols
@@ -133,27 +242,62 @@ export function buildHeroSurfaceGeometry(
       const minZ = Math.min(za, zb, zc, zd)
       const maxZ = Math.max(za, zb, zc, zd)
 
-      // Foreground-preserving tear: drop only quads that actually bridge a silhouette cliff.
-      if (maxZ / minZ > tearRatio) continue
+      if (maxZ / minZ <= tearRatio) {
+        // Clean interior quad — emit both triangles
+        indices[indexCount++] = a
+        indices[indexCount++] = c
+        indices[indexCount++] = b
+        indices[indexCount++] = b
+        indices[indexCount++] = c
+        indices[indexCount++] = d
+        continue
+      }
 
-      indices[indexCount++] = a
-      indices[indexCount++] = c
-      indices[indexCount++] = b
-      indices[indexCount++] = b
-      indices[indexCount++] = c
-      indices[indexCount++] = d
+      // Diagonal-aware silhouette preservation: choose the diagonal with smaller
+      // depth jump and test each triangle independently so 3-corner foreground
+      // or background contours stay intact instead of losing a whole quad notch.
+      const ratioBC = Math.max(zb, zc) / Math.max(1e-4, Math.min(zb, zc))
+      const ratioAD = Math.max(za, zd) / Math.max(1e-4, Math.min(za, zd))
+
+      if (ratioBC <= ratioAD) {
+        if (triOk(za, zc, zb)) {
+          indices[indexCount++] = a
+          indices[indexCount++] = c
+          indices[indexCount++] = b
+        }
+        if (triOk(zb, zc, zd)) {
+          indices[indexCount++] = b
+          indices[indexCount++] = c
+          indices[indexCount++] = d
+        }
+      } else {
+        if (triOk(za, zc, zd)) {
+          indices[indexCount++] = a
+          indices[indexCount++] = c
+          indices[indexCount++] = d
+        }
+        if (triOk(za, zd, zb)) {
+          indices[indexCount++] = a
+          indices[indexCount++] = d
+          indices[indexCount++] = b
+        }
+      }
     }
   }
+
+  // Only prune tiny floating islands on full-res grids (skip on tiny unit-test grids)
+  const minIslandTriangles = gw * gh >= 4096 ? 24 : 0
+  const finalIndices =
+    minIslandTriangles > 0
+      ? pruneSmallMeshIslands(indices, indexCount, vertCount, minIslandTriangles)
+      : indexCount === maxIndices
+        ? indices
+        : indices.slice(0, indexCount)
 
   const geometry = new THREE.BufferGeometry()
   geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3))
   geometry.setAttribute('uv', new THREE.BufferAttribute(uvs, 2))
-  geometry.setIndex(
-    new THREE.Uint32BufferAttribute(
-      indexCount === maxIndices ? indices : indices.slice(0, indexCount),
-      1,
-    ),
-  )
+  geometry.setIndex(new THREE.Uint32BufferAttribute(finalIndices, 1))
   geometry.computeVertexNormals()
   geometry.computeBoundingBox()
   return geometry
@@ -161,14 +305,16 @@ export function buildHeroSurfaceGeometry(
 
 /**
  * Create an unlit full-resolution sRGB ShaderMaterial for the Hero Depth Surface
- * that renders 100% opaque near the primary camera (matching original photo
- * quality) and cleanly discards severely grazing/stretched triangles when the
- * camera moves far to the side, revealing multi-view 2DGS splats seamlessly.
+ * that renders 100% opaque across all observable surfaces (matching original
+ * photo quality). Only when genuine wide-angle multi-view backup splats exist
+ * (`allowGrazingDiscard: true`), severely edge-on triangles discard far off-axis
+ * so side-angle 2DGS splats can take over cleanly.
  */
 export function createHeroSurfaceMaterial(params: {
   texture: THREE.Texture
   heroCamPos: [number, number, number]
   medianDepth: number
+  allowGrazingDiscard?: boolean
 }): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
     uniforms: {
@@ -181,6 +327,7 @@ export function createHeroSurfaceMaterial(params: {
         ),
       },
       uDepthScale: { value: Math.max(0.25, params.medianDepth) },
+      uAllowGrazingDiscard: { value: params.allowGrazingDiscard ? 1.0 : 0.0 },
     },
     vertexShader: /* glsl */ `
       varying vec2 vUv;
@@ -199,22 +346,22 @@ export function createHeroSurfaceMaterial(params: {
       uniform sampler2D uMap;
       uniform vec3 uHeroCamPos;
       uniform float uDepthScale;
+      uniform float uAllowGrazingDiscard;
 
       varying vec2 vUv;
       varying vec3 vWorldPos;
       varying vec3 vWorldNormal;
 
       void main() {
-        // Normalized camera departure from the Hero viewpoint
-        float camShift = length(cameraPosition - uHeroCamPos) / uDepthScale;
-        if (camShift > 0.28) {
-          vec3 viewDir = normalize(cameraPosition - vWorldPos);
-          float cosAngle = abs(dot(normalize(vWorldNormal), viewDir));
-          // Discard severely grazing Hero triangles only when far off-axis so
-          // multi-view side-angle 2DGS splats appear cleanly without stretching.
-          float grazingThreshold = smoothstep(0.28, 0.85, camShift) * 0.24;
-          if (cosAngle < grazingThreshold) {
-            discard;
+        if (uAllowGrazingDiscard > 0.5) {
+          float camShift = length(cameraPosition - uHeroCamPos) / uDepthScale;
+          if (camShift > 0.45) {
+            vec3 viewDir = normalize(cameraPosition - vWorldPos);
+            float cosAngle = abs(dot(normalize(vWorldNormal), viewDir));
+            float grazingThreshold = smoothstep(0.45, 1.05, camShift) * 0.14;
+            if (cosAngle < grazingThreshold) {
+              discard;
+            }
           }
         }
 

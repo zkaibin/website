@@ -419,6 +419,7 @@ const SpaceViewer = forwardRef<SpaceViewerHandle, Props>(function SpaceViewer(
         texture: heroTexture,
         heroCamPos: [initialHeroPos.x, initialHeroPos.y, initialHeroPos.z],
         medianDepth: hs.medianDepth,
+        allowGrazingDiscard: hs.allowGrazingDiscard,
       })
       heroMesh = new THREE.Mesh(heroGeometry, heroMaterial)
       if (flipUp) {
@@ -834,11 +835,38 @@ const SpaceViewer = forwardRef<SpaceViewerHandle, Props>(function SpaceViewer(
 
       if (navModeRef.current === 'orbit') {
         if (autoTourRef.current) {
-          tourPhase += dt * 0.35
-          const offset = camera.position.clone().sub(orbit.target)
-          const radius = Math.max(0.8, Math.hypot(offset.x, offset.z))
-          camera.position.x = orbit.target.x + Math.sin(tourPhase) * radius
-          camera.position.z = orbit.target.z + Math.cos(tourPhase) * radius
+          const isNarrowHero =
+            isHybridHero && (source.kind === 'file' ? (source.baselineRatio ?? 0) < 0.25 : false)
+          if (isNarrowHero) {
+            // Cinematic Apple-Spatial-style parallax figure-8 inside observable Hero cone
+            tourPhase += dt * 0.65
+            const baseOffset = runtime.spawnPos.clone().sub(runtime.spawnTarget)
+            const dist = Math.max(0.5, baseOffset.length())
+            const yawArc = Math.sin(tourPhase) * 0.26 // ±15° horizontal parallax
+            const pitchArc = Math.sin(tourPhase * 2) * 0.07 // ±4° gentle vertical breathing
+            const cosP = Math.cos(pitchArc)
+            const sinP = Math.sin(pitchArc)
+            const cosY = Math.cos(yawArc)
+            const sinY = Math.sin(yawArc)
+            // Rotate baseOffset gently around Y then X relative to Hero forward axis
+            const bx = baseOffset.x
+            const by = baseOffset.y
+            const bz = baseOffset.z
+            const rx = bx * cosY + bz * sinY
+            const rz = -bx * sinY + bz * cosY
+            camera.position.set(
+              runtime.spawnTarget.x + rx * cosP,
+              runtime.spawnTarget.y + by + dist * sinP,
+              runtime.spawnTarget.z + rz * cosP,
+            )
+            orbit.target.copy(runtime.spawnTarget)
+          } else {
+            tourPhase += dt * 0.35
+            const offset = camera.position.clone().sub(orbit.target)
+            const radius = Math.max(0.8, Math.hypot(offset.x, offset.z))
+            camera.position.x = orbit.target.x + Math.sin(tourPhase) * radius
+            camera.position.z = orbit.target.z + Math.cos(tourPhase) * radius
+          }
         }
         orbit.update()
       } else {
