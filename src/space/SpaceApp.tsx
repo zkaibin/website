@@ -91,6 +91,7 @@ export default function SpaceApp({ profile, onSwitchToPhoto }: SpaceAppProps) {
   const [error, setError] = useState<string | null>(null)
 
   const abortRef = useRef<AbortController | null>(null)
+  const heroHeicFileRef = useRef<File | null>(null)
   const viewerRef = useRef<SpaceViewerHandle>(null)
   const keyframesRef = useRef<ExtractedKeyframe[]>([])
   const heroStillCanvasRef = useRef<HTMLCanvasElement | null>(null)
@@ -199,6 +200,7 @@ export default function SpaceApp({ profile, onSwitchToPhoto }: SpaceAppProps) {
         const batch = await classifyUploadBatch(files)
         if (ac.signal.aborted) throw new DOMException('Aborted', 'AbortError')
         setBatchInfo(batch)
+        heroHeicFileRef.current = batch.heicFile ?? null
 
         if (batch.kind === 'unsupported') {
           setError(batch.notice || 'Unsupported file type.')
@@ -463,6 +465,7 @@ export default function SpaceApp({ profile, onSwitchToPhoto }: SpaceAppProps) {
         isVideoClip: clipDurationSec !== null,
         heroCanvas: heroStillCanvasRef.current,
         refineHeroDepth: true,
+        heroHeicFile: heroHeicFileRef.current,
         signal: ac.signal,
         onProgress: (p) => {
           if (!ac.signal.aborted) setProgress(p)
