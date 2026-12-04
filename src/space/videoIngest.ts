@@ -94,20 +94,32 @@ export function detectSplatFileKind(
   bytes: Uint8Array,
   fileName: string,
 ): SplatFormatKind | null {
+  const lowerName = fileName.toLowerCase()
+  const ext = getFileExtension(fileName)
+
   if (bytes.length >= 4) {
-    // ASCII "ply\n" or "ply\r"
+    // ASCII "ply\n", "ply\r", "ply ", or "ply\t"
     if (
       bytes[0] === 0x70 &&
       bytes[1] === 0x6c &&
       bytes[2] === 0x79 &&
-      (bytes[3] === 0x0a || bytes[3] === 0x0d || bytes[3] === 0x20)
+      (bytes[3] === 0x0a ||
+        bytes[3] === 0x0d ||
+        bytes[3] === 0x20 ||
+        bytes[3] === 0x09)
     ) {
       return 'ply'
     }
-    // Gzip magic (Niantic .spz is gzip-compressed)
+    // Gzip magic (Niantic .spz is gzip-compressed; Safari/iOS may append .gz/.bin/.dat)
     if (bytes[0] === 0x1f && bytes[1] === 0x8b) {
-      const ext = getFileExtension(fileName)
-      if (ext === 'spz' || ext === '') return 'spz'
+      if (
+        ext === 'spz' ||
+        ext === '' ||
+        /\.spz(\.(gz|bin|dat))?$/.test(lowerName) ||
+        (ext === 'gz' && (lowerName.includes('spz') || lowerName.includes('3dgs')))
+      ) {
+        return 'spz'
+      }
     }
     // ZIP magic (PlayCanvas .sog / .zip bundle)
     if (
@@ -115,8 +127,9 @@ export function detectSplatFileKind(
       bytes[1] === 0x4b &&
       (bytes[2] === 0x03 || bytes[2] === 0x05)
     ) {
-      const ext = getFileExtension(fileName)
-      if (ext === 'sog' || ext === 'zip') return 'sog'
+      if (ext === 'sog' || ext === 'zip' || /\.sog(\.zip)?$/.test(lowerName)) {
+        return 'sog'
+      }
     }
     // Spark RAD chunked format ("RAD\0" or "RADS")
     if (bytes[0] === 0x52 && bytes[1] === 0x41 && bytes[2] === 0x44) {
@@ -124,8 +137,10 @@ export function detectSplatFileKind(
     }
   }
 
-  const ext = getFileExtension(fileName)
-  return SPLAT_EXT_MAP[ext] ?? null
+  // Handle browsers/OSes that append .bin/.dat/.txt when saving binary splat files
+  const stripped = lowerName.replace(/\.(bin|dat|txt|gz)$/, '')
+  const strippedExt = getFileExtension(stripped)
+  return SPLAT_EXT_MAP[ext] ?? SPLAT_EXT_MAP[strippedExt] ?? null
 }
 
 function bytesContainAscii(haystack: Uint8Array, needle: string): boolean {

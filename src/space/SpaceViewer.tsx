@@ -551,10 +551,17 @@ const SpaceViewer = forwardRef<SpaceViewerHandle, Props>(function SpaceViewer(
             }
           } else if (validBox) {
             this.spawnTarget.copy(center)
+            // Position comfortably near the front (+Z) face looking into the space
+            // so deep single-view / Live Photo .spz/.ply frustums frame cleanly
+            // without spawning far back in empty void.
+            const frontPad = Math.max(
+              0.6,
+              Math.min(radius * 0.45, Math.max(1.2, size.z * 0.14)),
+            )
             this.spawnPos.set(
               center.x,
-              center.y + size.y * 0.06,
-              center.z + Math.max(1.1, radius * 1.15),
+              center.y + size.y * 0.04,
+              worldBox.max.z + frontPad,
             )
           } else {
             this.spawnPos.set(0, 0, 2.2)

@@ -28,6 +28,7 @@ export default function SpaceUpload({
   onOpenSample,
 }: Props) {
   const inputRef = useRef<HTMLInputElement>(null)
+  const splatInputRef = useRef<HTMLInputElement>(null)
   const [dragging, setDragging] = useState(false)
 
   const acceptList = useCallback(
@@ -93,11 +94,21 @@ export default function SpaceUpload({
           <span className="dropzone-cta">Choose files</span>
         </div>
 
+        {/* Omit `accept` intentionally: iOS/macOS Safari and Android gray out
+            unregistered 3DGS extensions (.ply, .spz, .sog, .splat, .ksplat, .rad)
+            when `video/*` or `image/*` MIME types are listed in `accept`. */}
         <input
           ref={inputRef}
           type="file"
           multiple
-          accept="video/*,image/heic,image/heif,image/jpeg,image/png,image/webp,.mov,.mp4,.webm,.heic,.heif,.ply,.spz,.sog,.splat,.ksplat,.rad"
+          hidden
+          onChange={onChange}
+          disabled={disabled}
+        />
+
+        <input
+          ref={splatInputRef}
+          type="file"
           hidden
           onChange={onChange}
           disabled={disabled}
@@ -129,6 +140,14 @@ export default function SpaceUpload({
         </div>
 
         <div className="space-sample-row">
+          <button
+            type="button"
+            className="btn ghost"
+            onClick={() => !disabled && splatInputRef.current?.click()}
+            disabled={disabled}
+          >
+            Open saved .ply / .spz
+          </button>
           <button
             type="button"
             className="btn ghost"
