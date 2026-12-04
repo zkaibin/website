@@ -691,6 +691,7 @@ export async function generateLocalSplat(
       heroHeight: refinedHeight,
       maxSplats: budget.maxSplats,
       use2DGS: true,
+      heroRgba: guideRgba,
     })
 
     const maxSharp = Math.max(
