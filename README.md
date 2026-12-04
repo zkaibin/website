@@ -82,6 +82,15 @@ An isolated feature tab (**Video / Live Photo → 3D Space** / `?mode=space`, la
 3. Click **On-device 3DGS (private)** to run [`onnx-community/depth-anything-v3-small`](https://huggingface.co/onnx-community/depth-anything-v3-small) (~100 MB, Apache-2.0, cached locally) inside an isolated ephemeral Web Worker (WebGPU on desktop, WASM on iOS Safari — freed immediately when done). It jointly predicts multi-view camera poses, intrinsics, depth, and confidence, then synthesizes surface-aligned anisotropic 3D Gaussian Splats (`.ply`) with voxel fusion entirely in your browser.
 4. Explore the space in real time via [`@sparkjsdev/spark`](https://github.com/sparkjsdev/spark/) (WebGL2) with first-person **Walk / Fly** (`WASD`, `Q`/`E`, drag-to-look, double-click teleport, mobile thumbstick + gyro), **Orbit** toggle, **Auto tour**, **Flip up**, and **Download PLY / SPZ** export.
 
+### Paper Tools — Batch Worksheet Handwriting Cleaner → PDF
+
+An extensible study & paper utility tab (**Paper Tools** / `?mode=paper`, lazy-loaded via `src/paper/toolsRegistry.ts` so additional worksheet/study tools can be registered cleanly in the future):
+
+1. Drop a batch of student paper photos/scans (`.jpg` / `.png` / `.webp` or scanned `.pdf`), capture pages from a phone camera, or click **Try 2-page sample worksheet**.
+2. Runs 100% in-browser illumination flattening & paper whitening, blue/red/green pen & highlighter removal (preserving printed black text underneath highlighters), graphite pencil working-step removal, and optional connected-component black-pen working-step cleanup while preserving printed questions, answer lines, tables, and diagrams.
+3. Inspect results with **Split compare** or **Removed mask**, fine-tune with **Erase / Restore brush & box** touch-up tools (with Undo/Redo), rotate/deskew/reorder pages, and apply settings across the whole batch.
+4. Export a print-ready multi-page **PDF** (`A4` / `Letter` / `Fit`, `Auto` / `Portrait` / `Landscape`, margins, and `1 / sheet` or `2-up` layout) or open directly for printing.
+
 ### Local GLB API (optional standalone dev server in `server/`)
 
 Run TripoSR ONNX on an always-on machine (Apple Silicon uses CoreML via onnxruntime — **not** CUDA):

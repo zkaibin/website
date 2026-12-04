@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import ModeSwitch, { type AppMode } from '../components/ModeSwitch'
 import ProcessOverlay from '../components/ProcessOverlay'
 import { downloadBlob } from '../lib/capture'
 import type { DeviceProfile } from '../lib/device'
@@ -45,7 +46,7 @@ type SpacePhase =
 
 interface SpaceAppProps {
   profile: DeviceProfile | null
-  onSwitchToPhoto: () => void
+  onSwitchMode: (mode: AppMode) => void
 }
 
 interface SpaceMeta {
@@ -61,7 +62,7 @@ interface SpaceMeta {
   originalBlob?: Blob
 }
 
-export default function SpaceApp({ profile, onSwitchToPhoto }: SpaceAppProps) {
+export default function SpaceApp({ profile, onSwitchMode }: SpaceAppProps) {
   const [phase, setPhase] = useState<SpacePhase>('landing')
   const [frameBudget, setFrameBudget] = useState<FrameBudgetPreset>(16)
   const [highDetail, setHighDetail] = useState(false)
@@ -624,23 +625,7 @@ export default function SpaceApp({ profile, onSwitchToPhoto }: SpaceAppProps) {
   return (
     <div className="space-app">
       {(phase === 'landing' || phase === 'review' || phase === 'error') && (
-        <nav className="mode-switch" aria-label="Feature mode">
-          <button
-            type="button"
-            className="mode-switch-btn"
-            onClick={onSwitchToPhoto}
-          >
-            Photo → 3D Model
-          </button>
-          <button
-            type="button"
-            className="mode-switch-btn is-active"
-            aria-current="page"
-          >
-            Video / Live Photo → 3D Space
-            <span className="mode-badge">3DGS</span>
-          </button>
-        </nav>
+        <ModeSwitch activeMode="space" onSelectMode={onSwitchMode} />
       )}
       {phase === 'landing' && (
         <SpaceUpload
@@ -891,7 +876,7 @@ export default function SpaceApp({ profile, onSwitchToPhoto }: SpaceAppProps) {
               <button
                 type="button"
                 className="btn ghost"
-                onClick={onSwitchToPhoto}
+                onClick={() => onSwitchMode('photo')}
               >
                 Photo 3D
               </button>

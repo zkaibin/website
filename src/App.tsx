@@ -2,6 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import UploadHero from './components/UploadHero'
 import ProcessOverlay from './components/ProcessOverlay'
 import DebugOverlay from './components/DebugOverlay'
+import ModeSwitch, { type AppMode } from './components/ModeSwitch'
 import DepthViewer, {
   type DepthViewerHandle,
   type ViewerMeshData,
@@ -47,13 +48,14 @@ import {
 } from './lib/diagnostics'
 
 const SpaceApp = lazy(() => import('./space/SpaceApp'))
-
-type AppMode = 'photo' | 'space'
+const PaperToolsApp = lazy(() => import('./paper/PaperToolsApp'))
 
 function readInitialMode(): AppMode {
   if (typeof window === 'undefined') return 'photo'
   const m = new URLSearchParams(window.location.search).get('mode')
-  return m === 'space' ? 'space' : 'photo'
+  if (m === 'space') return 'space'
+  if (m === 'paper' || m === 'tools') return 'paper'
+  return 'photo'
 }
 
 type AppPhase =
@@ -682,8 +684,8 @@ export default function App() {
     setAppMode(next)
     try {
       const url = new URL(window.location.href)
-      if (next === 'space') url.searchParams.set('mode', 'space')
-      else url.searchParams.delete('mode')
+      if (next === 'photo') url.searchParams.delete('mode')
+      else url.searchParams.set('mode', next)
       window.history.replaceState(null, '', url.toString())
     } catch {
       /* ignore */
@@ -711,7 +713,30 @@ export default function App() {
         >
           <SpaceApp
             profile={profile}
-            onSwitchToPhoto={() => switchMode('photo')}
+            onSwitchMode={switchMode}
+          />
+        </Suspense>
+      </div>
+    )
+  }
+
+  if (appMode === 'paper') {
+    return (
+      <div className="app">
+        {showDebug && <DebugOverlay profile={profile} phase="paper" />}
+        <Suspense
+          fallback={
+            <ProcessOverlay
+              title="Loading Paper Tools"
+              label="Initializing worksheet cleaner & PDF studio…"
+              progress={45}
+              onCancel={() => switchMode('photo')}
+            />
+          }
+        >
+          <PaperToolsApp
+            profile={profile}
+            onSwitchMode={switchMode}
           />
         </Suspense>
       </div>
@@ -724,24 +749,7 @@ export default function App() {
 
       {phase === 'landing' && (
         <>
-          <nav className="mode-switch" aria-label="Feature mode">
-            <button
-              type="button"
-              className="mode-switch-btn is-active"
-              aria-current="page"
-              onClick={() => switchMode('photo')}
-            >
-              Photo → 3D Model
-            </button>
-            <button
-              type="button"
-              className="mode-switch-btn"
-              onClick={() => switchMode('space')}
-            >
-              Video / Live Photo → 3D Space
-              <span className="mode-badge">3DGS</span>
-            </button>
-          </nav>
+          <ModeSwitch activeMode="photo" onSelectMode={switchMode} />
           {crashBanner && (
             <div className="crash-banner" role="alert">
               <div className="crash-banner-text">
