@@ -45,7 +45,9 @@ export function buildSpaceSceneGlb(
     const indices = index.array as Uint32Array
 
     const fovDeg = Math.max(20, Math.min(100, options.heroFovY ?? 54))
-    const path = options.cameraPath ?? []
+    const rawPath = options.cameraPath ?? []
+    const path: Array<[number, number, number]> =
+      rawPath.length > 0 ? rawPath : [payload.heroCamPos]
     const duration = options.pathDurationSec ?? Math.max(4, path.length * 1.25)
 
     return encodeSceneGlb({

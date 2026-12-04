@@ -111,13 +111,17 @@ describe('buildSpaceSceneGlb', () => {
     assert.ok(Math.abs(uvs[last + 1]! - 1) < 1e-6)
   })
 
-  it('omits the animation when only one camera pose is available', () => {
-    const glb = buildSpaceSceneGlb(heroPayload(6, 6), {
+  it('omits the animation when only one camera pose is available while preserving the Hero camera translation', () => {
+    const payload = { ...heroPayload(6, 6), heroCamPos: [0.1, -0.05, 2.2] as [number, number, number] }
+    const glb = buildSpaceSceneGlb(payload, {
       textureBytes: new Uint8Array([1, 2, 3]),
       mimeType: 'image/jpeg',
-      cameraPath: [[0, 0, 0]],
+      cameraPath: [[0.1, -0.05, 2.2]],
     })
     const { doc } = parseGlb(glb)
     assert.equal(doc.animations, undefined)
+    const camNode = doc.nodes.find((n) => n.camera !== undefined)
+    assert.ok(camNode?.translation)
+    assert.ok(Math.abs(camNode!.translation![2]! - 2.2) < 1e-5)
   })
 })

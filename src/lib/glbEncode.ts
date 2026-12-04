@@ -720,9 +720,8 @@ export function encodeSceneGlb(scene: SceneGlbInput): ArrayBuffer {
     return bv
   })
 
-  const startPos: [number, number, number] = hasPath
-    ? [path[0]!, path[1]!, path[2]!]
-    : [0, 0, 0]
+  const startPos: [number, number, number] =
+    pathLen >= 1 ? [scene.cameraPath[0]![0], scene.cameraPath[0]![1], scene.cameraPath[0]![2]] : [0, 0, 0]
 
   const json: Record<string, unknown> = {
     asset: { version: '2.0', generator: 'Photo3D' },
