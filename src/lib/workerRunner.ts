@@ -103,7 +103,9 @@ export async function runIsolatedWorker<TRequest, TProgress, TResult>(options: {
     worker.onerror = (ev: ErrorEvent) => {
       if (settled) return
       settled = true
-      const message = ev.message || `${workerKind} worker crashed.`
+      const message =
+        ev.message ||
+        `On-device 3D module failed to load (${workerKind}). The app was likely updated while this page was open — reload the page and try again.`
       cleanup(`Worker crashed: ${message}`)
       reject(new Error(message))
     }
