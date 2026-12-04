@@ -605,14 +605,22 @@ interface EncodedSplatBuffers {
   vScore: Float32Array
 }
 
+export interface PlyCameraMeta {
+  heroPosition?: [number, number, number]
+  heroLookTarget?: [number, number, number]
+  heroFovY?: number
+  baselineRatio?: number
+}
+
 function encodePlyFromBuffers(params: {
   buffers: EncodedSplatBuffers
   medOffset: [number, number, number]
   sceneRadius: number
   maxSplats: number
   use2DGS: boolean
+  cameraMeta?: PlyCameraMeta
 }): { plyBytes: Uint8Array; splatCount: number } {
-  const { buffers, medOffset, sceneRadius, maxSplats, use2DGS } = params
+  const { buffers, medOffset, sceneRadius, maxSplats, use2DGS, cameraMeta } = params
   const { count, vPos, vCol, vNorm, vScale, vOpacity, vScore } = buffers
 
   // Importance-ranked selection with scale compensation when over budget
@@ -657,10 +665,36 @@ function encodePlyFromBuffers(params: {
   }
 
   const outCount = selectedIndices.length
+  const metaComments: string[] = []
+  if (cameraMeta?.heroPosition) {
+    const [hx, hy, hz] = cameraMeta.heroPosition
+    metaComments.push(
+      `comment photo3d_hero_pos ${hx.toFixed(5)} ${hy.toFixed(5)} ${hz.toFixed(5)}`,
+    )
+  }
+  if (cameraMeta?.heroLookTarget) {
+    const [tx, ty, tz] = cameraMeta.heroLookTarget
+    metaComments.push(
+      `comment photo3d_hero_target ${tx.toFixed(5)} ${ty.toFixed(5)} ${tz.toFixed(5)}`,
+    )
+  }
+  if (typeof cameraMeta?.heroFovY === 'number' && Number.isFinite(cameraMeta.heroFovY)) {
+    metaComments.push(`comment photo3d_hero_fov ${cameraMeta.heroFovY.toFixed(3)}`)
+  }
+  if (
+    typeof cameraMeta?.baselineRatio === 'number' &&
+    Number.isFinite(cameraMeta.baselineRatio)
+  ) {
+    metaComments.push(
+      `comment photo3d_baseline_ratio ${cameraMeta.baselineRatio.toFixed(5)}`,
+    )
+  }
+
   const headerText = [
     'ply',
     'format binary_little_endian 1.0',
     'comment coordinate_system opengl_y_up',
+    ...metaComments,
     `element vertex ${outCount}`,
     'property float x',
     'property float y',
@@ -1318,6 +1352,16 @@ export class StreamingDisocclusionAccumulator {
         }
 
         const baseRadius = (d / Math.max(30, focal)) * footprintFactor
+        const duLen = Math.hypot(dux, duy, duz)
+        const dvLen = Math.hypot(dvx, dvy, dvz)
+        const s1 =
+          duLen > 1e-6
+            ? Math.max(baseRadius * 0.72, Math.min(baseRadius * 2.4, duLen * 0.76))
+            : baseRadius
+        const s2 =
+          dvLen > 1e-6
+            ? Math.max(baseRadius * 0.72, Math.min(baseRadius * 2.4, dvLen * 0.76))
+            : baseRadius
         const rgbaOff = (rowOff + x) * 4
         const slot = count++
         vPos[slot * 3] = wx
@@ -1329,8 +1373,8 @@ export class StreamingDisocclusionAccumulator {
         vNorm[slot * 3] = nx
         vNorm[slot * 3 + 1] = ny
         vNorm[slot * 3 + 2] = nz
-        vScale[slot * 2] = baseRadius
-        vScale[slot * 2 + 1] = baseRadius
+        vScale[slot * 2] = s1
+        vScale[slot * 2 + 1] = s2
         vOpacity[slot] = 0.99
         // Give Hero surfels high priority score so they survive budget capping
         vScore[slot] = 100
@@ -1361,6 +1405,12 @@ export class StreamingDisocclusionAccumulator {
       sceneRadius: this.geometry.sceneRadius,
       maxSplats: maxExportSplats,
       use2DGS: this.use2DGS,
+      cameraMeta: {
+        heroPosition: this.geometry.heroPosition,
+        heroLookTarget: this.geometry.heroLookTarget,
+        heroFovY: this.geometry.heroFovY,
+        baselineRatio: this.geometry.baselineRatio,
+      },
     })
   }
 }
@@ -1653,6 +1703,12 @@ export function depthViewsToGaussianPly(
     sceneRadius: sceneGeo.sceneRadius,
     maxSplats,
     use2DGS,
+    cameraMeta: {
+      heroPosition: sceneGeo.heroPosition,
+      heroLookTarget: sceneGeo.heroLookTarget,
+      heroFovY: sceneGeo.heroFovY,
+      baselineRatio: sceneGeo.baselineRatio,
+    },
   })
 
   return {
@@ -1691,4 +1747,56 @@ export function isPlyOpenGlYUp(bytes: Uint8Array): boolean {
   const headerSlice = bytes.subarray(0, Math.min(bytes.length, 4096))
   const text = new TextDecoder('ascii', { fatal: false }).decode(headerSlice)
   return /comment\s+coordinate_system\s+opengl_y_up/i.test(text)
+}
+
+/**
+ * Parse optional Photo3D Space Hero camera metadata comments from a saved `.ply`
+ * header so reloading a previously exported space restores its original framing.
+ */
+export function parsePlyCameraMeta(bytes: Uint8Array): PlyCameraMeta | undefined {
+  const headerSlice = bytes.subarray(0, Math.min(bytes.length, 4096))
+  const text = new TextDecoder('ascii', { fatal: false }).decode(headerSlice)
+  if (!text.startsWith('ply')) return undefined
+
+  const parseVec3 = (tag: string): [number, number, number] | undefined => {
+    const m = text.match(
+      new RegExp(
+        `comment\\s+${tag}\\s+([-+]?\\d*\\.?\\d+(?:[eE][-+]?\\d+)?)\\s+([-+]?\\d*\\.?\\d+(?:[eE][-+]?\\d+)?)\\s+([-+]?\\d*\\.?\\d+(?:[eE][-+]?\\d+)?)`,
+      ),
+    )
+    if (!m) return undefined
+    const x = Number(m[1])
+    const y = Number(m[2])
+    const z = Number(m[3])
+    return Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)
+      ? [x, y, z]
+      : undefined
+  }
+
+  const parseNum = (tag: string): number | undefined => {
+    const m = text.match(
+      new RegExp(
+        `comment\\s+${tag}\\s+([-+]?\\d*\\.?\\d+(?:[eE][-+]?\\d+)?)`,
+      ),
+    )
+    if (!m) return undefined
+    const v = Number(m[1])
+    return Number.isFinite(v) ? v : undefined
+  }
+
+  const heroPosition = parseVec3('photo3d_hero_pos')
+  const heroLookTarget = parseVec3('photo3d_hero_target')
+  const heroFovY = parseNum('photo3d_hero_fov')
+  const baselineRatio = parseNum('photo3d_baseline_ratio')
+
+  if (
+    !heroPosition &&
+    !heroLookTarget &&
+    heroFovY === undefined &&
+    baselineRatio === undefined
+  ) {
+    return undefined
+  }
+
+  return { heroPosition, heroLookTarget, heroFovY, baselineRatio }
 }

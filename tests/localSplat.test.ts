@@ -11,6 +11,7 @@ import {
   invertAffine44,
   isPlyOpenGlYUp,
   LN_SCALE_2DGS_ZERO,
+  parsePlyCameraMeta,
   parsePlyVertexCount,
   recommendedNavModeForBaseline,
   StreamingDisocclusionAccumulator,
@@ -410,5 +411,32 @@ describe('PLY header helpers', () => {
 
     assert.equal(parsePlyVertexCount(new Uint8Array([1, 2, 3, 4])), undefined)
     assert.equal(isPlyOpenGlYUp(new Uint8Array([1, 2, 3, 4])), false)
+  })
+
+  it('round-trips Photo3D Hero camera framing comments from exported PLY headers', () => {
+    const header = new TextEncoder().encode(
+      [
+        'ply',
+        'format binary_little_endian 1.0',
+        'comment coordinate_system opengl_y_up',
+        'comment photo3d_hero_pos 0.12500 -0.05000 2.40000',
+        'comment photo3d_hero_target 0.12500 -0.05000 0.40000',
+        'comment photo3d_hero_fov 52.500',
+        'comment photo3d_baseline_ratio 0.08000',
+        'element vertex 512',
+        'end_header\n',
+      ].join('\n'),
+    )
+    const meta = parsePlyCameraMeta(header)
+    assert.ok(meta)
+    assert.deepEqual(meta.heroPosition, [0.125, -0.05, 2.4])
+    assert.deepEqual(meta.heroLookTarget, [0.125, -0.05, 0.4])
+    assert.equal(meta.heroFovY, 52.5)
+    assert.equal(meta.baselineRatio, 0.08)
+
+    const plainHeader = new TextEncoder().encode(
+      'ply\nformat binary_little_endian 1.0\nelement vertex 10\nend_header\n',
+    )
+    assert.equal(parsePlyCameraMeta(plainHeader), undefined)
   })
 })

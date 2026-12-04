@@ -37,6 +37,15 @@ describe('detectSplatFileKind', () => {
     assert.equal(detectSplatFileKind(zeros, 'studio.ksplat'), 'ksplat')
     assert.equal(detectSplatFileKind(zeros, 'clip.mov'), null)
   })
+
+  it('recognizes saved .spz and .ply files even when Safari/iOS appends .gz/.bin/.dat', () => {
+    const gzipHead = new Uint8Array([0x1f, 0x8b, 0x08, 0x00])
+    assert.equal(detectSplatFileKind(gzipHead, 'space-local-3dgs.spz.gz'), 'spz')
+    assert.equal(detectSplatFileKind(gzipHead, 'space-local-3dgs.spz.bin'), 'spz')
+    assert.equal(detectSplatFileKind(gzipHead, 'SPACE.SPZ'), 'spz')
+    assert.equal(detectSplatFileKind(asciiBytes('ply\nformat binary'), 'space.ply.dat'), 'ply')
+    assert.equal(detectSplatFileKind(new Uint8Array(16), 'saved.ply.bin'), 'ply')
+  })
 })
 
 describe('inspectHeicBytes', () => {

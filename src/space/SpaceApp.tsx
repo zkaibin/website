@@ -24,7 +24,9 @@ import {
 } from './videoIngest'
 import {
   isPlyOpenGlYUp,
+  parsePlyCameraMeta,
   parsePlyVertexCount,
+  recommendedNavModeForBaseline,
 } from './depthViewsToGaussianPly'
 import {
   generateLocalSplat,
@@ -213,12 +215,18 @@ export default function SpaceApp({ profile, onSwitchToPhoto }: SpaceAppProps) {
           const bytes = new Uint8Array(buf)
           const splatCount =
             batch.splatFormat === 'ply' ? parsePlyVertexCount(bytes) : undefined
+          const camMeta =
+            batch.splatFormat === 'ply' ? parsePlyCameraMeta(bytes) : undefined
           // Standard COLMAP / 3DGS .ply files use OpenCV (+Y down), unless the
           // PLY explicitly marks OpenGL +Y-up (such as Photo3D Space exports).
           const defaultFlip =
             batch.splatFormat === 'ply' && !isPlyOpenGlYUp(bytes)
+          const initialNavMode: NavMode =
+            camMeta && typeof camMeta.baselineRatio === 'number'
+              ? recommendedNavModeForBaseline(camMeta.baselineRatio)
+              : 'walk'
           setFlipUp(defaultFlip)
-          setNavMode('walk')
+          setNavMode(initialNavMode)
           setAutoTour(false)
           setSpeedScale(1)
           setSceneSource((prev) => {
@@ -230,6 +238,10 @@ export default function SpaceApp({ profile, onSwitchToPhoto }: SpaceAppProps) {
               fileBytes: bytes,
               format: batch.splatFormat!,
               defaultFlipUp: defaultFlip,
+              heroFovY: camMeta?.heroFovY,
+              heroPosition: camMeta?.heroPosition,
+              heroLookTarget: camMeta?.heroLookTarget,
+              baselineRatio: camMeta?.baselineRatio,
             }
           })
           setSceneMeta({
@@ -243,7 +255,9 @@ export default function SpaceApp({ profile, onSwitchToPhoto }: SpaceAppProps) {
           })
           setPhase('explore')
           setStatusToast(
-            '3DGS space loaded locally — use Flip up if the horizon is inverted.',
+            camMeta
+              ? `Saved 3DGS space loaded (${initialNavMode === 'orbit' ? 'Orbit' : 'Walk'} mode).`
+              : '3DGS space loaded locally — use Flip up if the horizon is inverted.',
           )
           return
         }

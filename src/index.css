@@ -729,6 +729,11 @@ input {
 
 .space-sample-row {
   margin-top: 1.15rem;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 0.65rem;
 }
 
 .space-capture-tip {
