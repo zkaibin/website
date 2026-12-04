@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { smoothHeadDeform } from '../src/lib/headDeform.ts'
+import { alignFrontCamera } from '../src/lib/meshPostProcess.ts'
 import { marchingCubesBox } from '../src/lib/marchingCubes.ts'
 
 function buildHeadMesh() {
@@ -49,6 +50,23 @@ describe('smoothHeadDeform', () => {
     const opaque = alphaMask(256, () => true)
     smoothHeadDeform(mesh.positions, mesh.indices, opaque, 256, CONTOUR)
     for (let i = 0; i < before.length; i++) assert.equal(mesh.positions[i], before[i])
+  })
+
+  it('reports the camera distance its projection parameters were solved for', () => {
+    const mesh = buildHeadMesh()
+    const narrow = alphaMask(256, (u, v) => Math.hypot(u - 0.5, (v - 0.5) * 1.4) < 0.22)
+    const { u, v, params } = alignFrontCamera(mesh.positions, narrow, 256, 1.9)
+    assert.ok(params.camDist > 0)
+    for (let i = 0; i < u.length; i++) {
+      const x = mesh.positions[i * 3]!
+      const y = mesh.positions[i * 3 + 1]!
+      const z = mesh.positions[i * 3 + 2]!
+      const denom = Math.max(0.25, params.camDist - x)
+      const expectU = (y / denom) * params.sc + params.du
+      const expectV = (-z / denom) * params.sc + params.dv
+      assert.ok(Math.abs(u[i]! - expectU) < 1e-5, 'u must follow the reported camera')
+      assert.ok(Math.abs(v[i]! - expectV) < 1e-5, 'v must follow the reported camera')
+    }
   })
 
   it('moves outside head vertices inward with bounded, finite displacement', () => {
