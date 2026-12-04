@@ -3,7 +3,11 @@ import UploadHero from './components/UploadHero'
 import ProcessOverlay from './components/ProcessOverlay'
 import DebugOverlay from './components/DebugOverlay'
 import DepthViewer, {
+  DEFAULT_STUDIO_LOOKDEV,
   type DepthViewerHandle,
+  type StudioLightPreset,
+  type StudioLookDev,
+  type StudioShadingMode,
   type ViewerMeshData,
 } from './components/DepthViewer'
 import {
@@ -68,6 +72,8 @@ export default function App() {
   })
   const [mesh, setMesh] = useState<ViewerMeshData | null>(null)
   const [useSolid, setUseSolid] = useState(true)
+  const [lookDev, setLookDev] = useState<StudioLookDev>(DEFAULT_STUDIO_LOOKDEV)
+  const [showStudioPanel, setShowStudioPanel] = useState(false)
   const [solidMeta, setSolidMeta] = useState<{
     modelId: string
     modelLabel: string
@@ -77,6 +83,8 @@ export default function App() {
     resolution: number
     vertexCount: number
     triangleCount: number
+    rawTriangleCount?: number
+    hasPbrMaps?: boolean
     chunkCount: number
   } | null>(null)
   const [meta, setMeta] = useState<{
@@ -115,28 +123,94 @@ export default function App() {
     return () => window.clearTimeout(t)
   }, [statusToast])
 
-  /** Dev-only: `?demoSolid=1` injects a tiny solid so Download GLB can be exercised. */
+  /** Dev-only: `?demoSolid=1` injects a baked PBR solid so Studio look-dev & Download GLB can be exercised. */
   useEffect(() => {
     if (!import.meta.env.DEV) return
     if (!new URLSearchParams(window.location.search).has('demoSolid')) return
 
-    const positions = new Float32Array([
-      0, 0.55, 0, -0.5, -0.35, 0.5, 0.5, -0.35, 0.5, 0, -0.35, -0.55,
-    ])
-    const colors = new Float32Array([
-      0.95, 0.45, 0.35, 0.35, 0.7, 0.95, 0.45, 0.9, 0.4, 0.9, 0.85, 0.35,
-    ])
-    const indices = new Uint32Array([0, 1, 2, 0, 2, 3, 0, 3, 1, 1, 3, 2])
-    const c = document.createElement('canvas')
-    c.width = 64
-    c.height = 64
-    const ctx = c.getContext('2d')
-    if (ctx) {
-      ctx.fillStyle = '#1a2230'
-      ctx.fillRect(0, 0, 64, 64)
-    }
-    const depth = new Float32Array(8 * 8).fill(0.5)
-    const id = window.setTimeout(() => {
+    let cancelled = false
+    void (async () => {
+      const [{ marchingCubesBox }, { buildTexturedMesh }] = await Promise.all([
+        import('./lib/marchingCubes'),
+        import('./lib/meshPostProcess'),
+      ])
+      if (cancelled) return
+
+      const n = 34
+      const vol = new Float32Array(n * n * n)
+      const slice = n * n
+      for (let z = 0; z < n; z++) {
+        const wz = -0.87 + (z / (n - 1)) * 1.74
+        for (let y = 0; y < n; y++) {
+          const wy = -0.87 + (y / (n - 1)) * 1.74
+          for (let x = 0; x < n; x++) {
+            const wx = -0.87 + (x / (n - 1)) * 1.74
+            const body = 80 * (0.62 - Math.hypot(wx, wy, wz + 0.14))
+            const head = 80 * (0.48 - Math.hypot(wx - 0.04, wy, wz - 0.34))
+            vol[z * slice + y * n + x] = Math.max(body, head)
+          }
+        }
+      }
+      const mc = marchingCubesBox(vol, n, n, n, 20, -0.87, -0.87, -0.87, 1.74 / (n - 1))
+      const rawVerts = mc.positions.length / 3
+      const tripoColors = new Float32Array(rawVerts * 3)
+      for (let i = 0; i < rawVerts; i++) {
+        const z = mc.positions[i * 3 + 2]!
+        const isHead = z > 0.1
+        tripoColors[i * 3] = isHead ? 0.82 : 0.34
+        tripoColors[i * 3 + 1] = isHead ? 0.62 : 0.56
+        tripoColors[i * 3 + 2] = isHead ? 0.52 : 0.78
+      }
+      const projSize = 256
+      const projRgb = new Uint8Array(projSize * projSize * 3)
+      const projAlpha = new Uint8Array(projSize * projSize)
+      const focal = 0.5 / Math.tan((40 * Math.PI) / 360)
+      for (let i = 0; i < rawVerts; i++) {
+        const x = mc.positions[i * 3]!
+        const y = mc.positions[i * 3 + 1]!
+        const z = mc.positions[i * 3 + 2]!
+        const u = 0.5 + (y / (1.9 - x)) * focal
+        const v = 0.5 + (-z / (1.9 - x)) * focal
+        const px = Math.max(0, Math.min(projSize - 1, Math.round(u * (projSize - 1))))
+        const py = Math.max(0, Math.min(projSize - 1, Math.round(v * (projSize - 1))))
+        const isHead = z > 0.1
+        for (let dy = -3; dy <= 3; dy++) {
+          for (let dx = -3; dx <= 3; dx++) {
+            const nx = px + dx
+            const ny = py + dy
+            if (nx < 0 || ny < 0 || nx >= projSize || ny >= projSize) continue
+            const idx = ny * projSize + nx
+            const weave = (nx + ny) % 4 < 2 ? 1.0 : 0.9
+            projAlpha[idx] = 255
+            projRgb[idx * 3] = Math.round((isHead ? 228 : 88) * weave)
+            projRgb[idx * 3 + 1] = Math.round((isHead ? 172 : 168) * weave)
+            projRgb[idx * 3 + 2] = Math.round((isHead ? 142 : 216) * weave)
+          }
+        }
+      }
+
+      const baked = buildTexturedMesh({
+        positionsNative: mc.positions,
+        indices: mc.indices,
+        tripoColors,
+        projRgb,
+        projAlpha,
+        projSize,
+        atlasSize: 512,
+        targetTriangles: 1400,
+      })
+      if (cancelled) return
+
+      const c = document.createElement('canvas')
+      c.width = 64
+      c.height = 64
+      const ctx = c.getContext('2d')
+      if (ctx) {
+        ctx.fillStyle = '#1a2230'
+        ctx.fillRect(0, 0, 64, 64)
+      }
+      const depth = new Float32Array(8 * 8).fill(0.5)
+
       setFileName('demo-solid.png')
       setMesh({
         depth,
@@ -145,29 +219,40 @@ export default function App() {
         textureSource: c,
         meshGrid: 32,
         solid: {
-          positions,
-          colors,
-          indices,
-          resolution: 8,
-          modelLabel: 'Demo solid (dev)',
+          positions: baked.positions,
+          normals: baked.normals,
+          tangents: baked.tangents,
+          uvs: baked.uvs,
+          colors: baked.colors,
+          indices: baked.indices,
+          atlasRgba: baked.atlasRgba,
+          normalRgba: baked.normalRgba,
+          ormRgba: baked.ormRgba,
+          atlasSize: baked.atlasSize,
+          alreadyYUp: true,
+          resolution: 34,
+          modelLabel: 'Demo PBR solid (dev)',
           modelId: 'demo/solid',
           approxMb: 0,
           device: 'cpu',
-          matteLabel: 'none',
-          vertexCount: 4,
-          triangleCount: 4,
+          matteLabel: 'synthetic',
+          vertexCount: baked.positions.length / 3,
+          triangleCount: baked.indices.length / 3,
+          rawTriangleCount: baked.rawTriangleCount,
           chunkCount: 1,
         },
       })
       setSolidMeta({
         modelId: 'demo/solid',
-        modelLabel: 'Demo solid (dev)',
+        modelLabel: 'Demo PBR solid (dev)',
         approxMb: 0,
         device: 'cpu',
-        matteLabel: 'none',
-        resolution: 8,
-        vertexCount: 4,
-        triangleCount: 4,
+        matteLabel: 'synthetic',
+        resolution: 34,
+        vertexCount: baked.positions.length / 3,
+        triangleCount: baked.indices.length / 3,
+        rawTriangleCount: baked.rawTriangleCount,
+        hasPbrMaps: true,
         chunkCount: 1,
       })
       setMeta({
@@ -180,9 +265,12 @@ export default function App() {
       })
       setUseSolid(true)
       setPhase('explore')
-      setStatusToast('Dev fixture solid loaded — try Download GLB.')
-    }, 0)
-    return () => window.clearTimeout(id)
+      setStatusToast('Dev PBR fixture loaded — try Studio look-dev & Download GLB.')
+    })()
+
+    return () => {
+      cancelled = true
+    }
   }, [])
 
   const resetToLanding = useCallback(() => {
@@ -392,10 +480,13 @@ export default function App() {
               solid: {
                 positions: solid.positions,
                 normals: solid.normals,
+                tangents: solid.tangents,
                 uvs: solid.uvs,
                 colors: solid.colors,
                 indices: solid.indices,
                 atlasRgba: solid.atlasRgba,
+                normalRgba: solid.normalRgba,
+                ormRgba: solid.ormRgba,
                 atlasSize: solid.atlasSize,
                 alreadyYUp: solid.alreadyYUp,
                 resolution: solid.resolution,
@@ -406,6 +497,7 @@ export default function App() {
                 matteLabel: solid.matteLabel,
                 vertexCount: solid.vertexCount,
                 triangleCount: solid.triangleCount,
+                rawTriangleCount: solid.rawTriangleCount,
                 chunkCount: solid.chunkCount,
               },
             }
@@ -420,6 +512,8 @@ export default function App() {
         resolution: solid.resolution,
         vertexCount: solid.vertexCount,
         triangleCount: solid.triangleCount,
+        rawTriangleCount: solid.rawTriangleCount,
+        hasPbrMaps: Boolean(solid.normalRgba && solid.ormRgba),
         chunkCount: solid.chunkCount,
       })
       setUseSolid(true)
@@ -720,14 +814,19 @@ export default function App() {
 
       {phase === 'explore' && mesh && (
         <section className="explore">
-          <DepthViewer ref={viewerRef} mesh={mesh} useSolid={showSolid} />
+          <DepthViewer
+            ref={viewerRef}
+            mesh={mesh}
+            useSolid={showSolid}
+            lookDev={lookDev}
+          />
 
           <header className="explore-bar">
             <div className="explore-brand">
               <span className="explore-logo">Photo3D</span>
               <span className="explore-hint">
                 {showSolid
-                  ? 'Drag for full 360° · scroll to dolly · generative mesh stays on-device'
+                  ? 'Drag for full 360° · scroll to dolly · PBR turntable grounded on y=0'
                   : hasDepth
                     ? 'Drag to orbit · use On-device 3D for full 360°'
                     : 'Photo ready (0 MB ML loaded) · pick On-device 3D or Depth parallax'}
@@ -741,6 +840,15 @@ export default function App() {
                   onClick={() => void runSolidMesh()}
                 >
                   On-device 3D
+                </button>
+              )}
+              {showSolid && (
+                <button
+                  type="button"
+                  className={`btn ghost ${showStudioPanel ? 'is-active' : ''}`}
+                  onClick={() => setShowStudioPanel((v) => !v)}
+                >
+                  Studio
                 </button>
               )}
               {hasSolid && (
@@ -804,6 +912,109 @@ export default function App() {
             </div>
           </header>
 
+          {showSolid && showStudioPanel && (
+            <aside className="studio-panel" aria-label="Studio look-dev controls">
+              <div className="studio-row">
+                <span className="studio-label">Shading</span>
+                <div className="studio-pills">
+                  {(
+                    [
+                      ['pbr', 'PBR'],
+                      ['clay', 'Clay'],
+                      ['normal', 'Normal'],
+                      ['wireframe', 'Wire'],
+                    ] as Array<[StudioShadingMode, string]>
+                  ).map(([id, label]) => (
+                    <button
+                      key={id}
+                      type="button"
+                      className={`btn ghost studio-pill ${lookDev.shading === id ? 'is-active' : ''}`}
+                      onClick={() =>
+                        setLookDev((prev) => ({ ...prev, shading: id }))
+                      }
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="studio-row">
+                <span className="studio-label">Lighting</span>
+                <div className="studio-pills">
+                  {(
+                    [
+                      ['studio', 'Studio'],
+                      ['dramatic', 'Dramatic'],
+                      ['daylight', 'Daylight'],
+                    ] as Array<[StudioLightPreset, string]>
+                  ).map(([id, label]) => (
+                    <button
+                      key={id}
+                      type="button"
+                      className={`btn ghost studio-pill ${lookDev.lightPreset === id ? 'is-active' : ''}`}
+                      onClick={() =>
+                        setLookDev((prev) => ({ ...prev, lightPreset: id }))
+                      }
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <label className="studio-slider">
+                <span>Light angle</span>
+                <input
+                  type="range"
+                  min={0}
+                  max={360}
+                  step={5}
+                  value={lookDev.lightAngleDeg}
+                  onChange={(e) =>
+                    setLookDev((prev) => ({
+                      ...prev,
+                      lightAngleDeg: Number(e.target.value),
+                    }))
+                  }
+                />
+                <span className="studio-val">{lookDev.lightAngleDeg}°</span>
+              </label>
+
+              <label className="studio-slider">
+                <span>Exposure</span>
+                <input
+                  type="range"
+                  min={0.7}
+                  max={1.45}
+                  step={0.05}
+                  value={lookDev.exposure}
+                  onChange={(e) =>
+                    setLookDev((prev) => ({
+                      ...prev,
+                      exposure: Number(e.target.value),
+                    }))
+                  }
+                />
+                <span className="studio-val">{lookDev.exposure.toFixed(2)}</span>
+              </label>
+
+              <label className="studio-toggle">
+                <input
+                  type="checkbox"
+                  checked={lookDev.showShadows}
+                  onChange={(e) =>
+                    setLookDev((prev) => ({
+                      ...prev,
+                      showShadows: e.target.checked,
+                    }))
+                  }
+                />
+                <span>Studio floor shadows</span>
+              </label>
+            </aside>
+          )}
+
           {statusToast && (
             <div className="status-toast" role="status">
               {statusToast}
@@ -813,7 +1024,7 @@ export default function App() {
           <footer className="explore-footer">
             <p>
               {showSolid
-                ? 'Generative 360° solid mesh (TripoSR 256³) built on-device. Download GLB for Quick Look / Blender. Not measured photogrammetry.'
+                ? 'Blender-ready PBR solid mesh (QEM topology, tangent-space normal + ORM maps, grounded y=0). Download GLB for Blender / Quick Look.'
                 : hasDepth
                   ? 'Parallax depth preview built on-device. Choose On-device 3D (private, 256³ isolated workers) for full 360° viewing.'
                   : 'Depth model is deferred on iOS to save ~400 MB WASM heap. Tap On-device 3D or Depth parallax.'}
@@ -830,10 +1041,14 @@ export default function App() {
               <p className="attribution">
                 3D: {solidMeta.modelLabel} (~{solidMeta.approxMb} MB) ·{' '}
                 {solidMeta.device} · res {solidMeta.resolution}³ ·{' '}
-                {solidMeta.chunkCount} slabs ·{' '}
                 {solidMeta.vertexCount.toLocaleString()} verts ·{' '}
-                {solidMeta.triangleCount.toLocaleString()} tris · matte{' '}
-                {solidMeta.matteLabel} · TripoSR (MIT) via ONNX Runtime Web
+                {solidMeta.triangleCount.toLocaleString()} tris
+                {solidMeta.rawTriangleCount &&
+                solidMeta.rawTriangleCount > solidMeta.triangleCount
+                  ? ` (QEM from ${Math.round(solidMeta.rawTriangleCount / 1000)}k)`
+                  : ''}
+                {solidMeta.hasPbrMaps ? ' · PBR normal+ORM' : ''} · matte{' '}
+                {solidMeta.matteLabel}
               </p>
             )}
           </footer>

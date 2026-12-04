@@ -14,15 +14,29 @@ export interface GlbTexturedMeshBuffers {
   positions: Float32Array
   /** Smooth Y-up vertex normals [vertCount * 3] */
   normals: Float32Array
+  /** Optional MikkTSpace-compatible VEC4 tangents [vertCount * 4] (tx, ty, tz, w) */
+  tangents?: Float32Array
   /** UV texture coordinates [vertCount * 2] in 0..1 */
   uvs: Float32Array
   /** Triangle indices [triCount * 3] */
   indices: Uint32Array
-  /** Encoded image bytes (image/jpeg or image/png) */
+  /** Encoded baseColor image bytes (image/jpeg or image/png) */
   textureBytes: Uint8Array
   /** MIME type of textureBytes (default 'image/jpeg') */
   mimeType?: 'image/jpeg' | 'image/png'
-  /** PBR roughness factor (default 0.58 — smooth satin figurine sheen) */
+  /** Optional encoded tangent-space normal map bytes (recommended image/png) */
+  normalTextureBytes?: Uint8Array
+  /** MIME type of normalTextureBytes (default 'image/png') */
+  normalMimeType?: 'image/jpeg' | 'image/png'
+  /** Normal map scale (default 1.0) */
+  normalScale?: number
+  /** Optional encoded ORM map bytes (R=AO, G=Roughness, B=Metallic; recommended image/png) */
+  ormTextureBytes?: Uint8Array
+  /** MIME type of ormTextureBytes (default 'image/png') */
+  ormMimeType?: 'image/jpeg' | 'image/png'
+  /** Ambient occlusion strength when ormTextureBytes is provided (default 0.85) */
+  occlusionStrength?: number
+  /** Fallback scalar PBR roughness factor when ormTextureBytes is omitted (default 0.58) */
   roughnessFactor?: number
 }
 
@@ -260,8 +274,9 @@ export function encodeGlb(solid: GlbMeshBuffers): ArrayBuffer {
 }
 
 /**
- * Encode a glTF 2.0 binary (GLB) with smooth NORMALs, TEXCOORD_0 UVs, an embedded
- * baseColorTexture image (JPEG/PNG), and satin PBR material parameters.
+ * Encode a glTF 2.0 binary (GLB) with smooth NORMALs, optional VEC4 TANGENTs,
+ * TEXCOORD_0 UVs, embedded baseColorTexture, and optional PBR normalTexture +
+ * shared ORM (occlusionTexture + metallicRoughnessTexture) maps.
  */
 export function encodeTexturedGlb(mesh: GlbTexturedMeshBuffers): ArrayBuffer {
   const vertCount = mesh.positions.length / 3
@@ -281,38 +296,76 @@ export function encodeTexturedGlb(mesh: GlbTexturedMeshBuffers): ArrayBuffer {
       ? mesh.normals
       : computeVertexNormals(mesh.positions, mesh.indices)
 
-  const posBytes = mesh.positions.byteLength
-  const normBytes = normals.byteLength
-  const uvBytes = mesh.uvs.byteLength
-  const idxBytes = mesh.indices.byteLength
-  const imgBytes = mesh.textureBytes.byteLength
+  const hasTangents = Boolean(
+    mesh.tangents && mesh.tangents.length >= vertCount * 4,
+  )
+  const hasNormalTex = Boolean(
+    mesh.normalTextureBytes && mesh.normalTextureBytes.byteLength > 0,
+  )
+  const hasOrmTex = Boolean(
+    mesh.ormTextureBytes && mesh.ormTextureBytes.byteLength > 0,
+  )
 
-  const posOffset = 0
-  const normOffset = align4(posOffset + posBytes)
-  const uvOffset = align4(normOffset + normBytes)
-  const idxOffset = align4(uvOffset + uvBytes)
-  const imgOffset = align4(idxOffset + idxBytes)
-  const binLength = align4(imgOffset + imgBytes)
+  type BinChunk = { bytes: Uint8Array; target?: number }
+  const chunks: BinChunk[] = []
+  const pushChunk = (bytes: Uint8Array, target?: number): number => {
+    const idx = chunks.length
+    chunks.push({ bytes, target })
+    return idx
+  }
 
+  const posBv = pushChunk(
+    new Uint8Array(
+      mesh.positions.buffer,
+      mesh.positions.byteOffset,
+      mesh.positions.byteLength,
+    ),
+    34962,
+  )
+  const normBv = pushChunk(
+    new Uint8Array(normals.buffer, normals.byteOffset, normals.byteLength),
+    34962,
+  )
+  const uvBv = pushChunk(
+    new Uint8Array(mesh.uvs.buffer, mesh.uvs.byteOffset, mesh.uvs.byteLength),
+    34962,
+  )
+  const tanBv = hasTangents
+    ? pushChunk(
+        new Uint8Array(
+          mesh.tangents!.buffer,
+          mesh.tangents!.byteOffset,
+          vertCount * 4 * 4,
+        ),
+        34962,
+      )
+    : -1
+  const idxBv = pushChunk(
+    new Uint8Array(
+      mesh.indices.buffer,
+      mesh.indices.byteOffset,
+      mesh.indices.byteLength,
+    ),
+    34963,
+  )
+
+  const baseImgBv = pushChunk(mesh.textureBytes)
+  const normalImgBv = hasNormalTex ? pushChunk(mesh.normalTextureBytes!) : -1
+  const ormImgBv = hasOrmTex ? pushChunk(mesh.ormTextureBytes!) : -1
+
+  // Compute 4-byte aligned offsets and pack BIN buffer
+  const offsets: number[] = []
+  let cursor = 0
+  for (const ch of chunks) {
+    offsets.push(cursor)
+    cursor = align4(cursor + ch.bytes.byteLength)
+  }
+  const binLength = cursor
   const bin = new ArrayBuffer(binLength)
   const binU8 = new Uint8Array(bin)
-  binU8.set(
-    new Uint8Array(mesh.positions.buffer, mesh.positions.byteOffset, posBytes),
-    posOffset,
-  )
-  binU8.set(
-    new Uint8Array(normals.buffer, normals.byteOffset, normBytes),
-    normOffset,
-  )
-  binU8.set(
-    new Uint8Array(mesh.uvs.buffer, mesh.uvs.byteOffset, uvBytes),
-    uvOffset,
-  )
-  binU8.set(
-    new Uint8Array(mesh.indices.buffer, mesh.indices.byteOffset, idxBytes),
-    idxOffset,
-  )
-  binU8.set(mesh.textureBytes, imgOffset)
+  for (let i = 0; i < chunks.length; i++) {
+    binU8.set(chunks[i]!.bytes, offsets[i]!)
+  }
 
   let minX = Infinity
   let minY = Infinity
@@ -332,6 +385,117 @@ export function encodeTexturedGlb(mesh: GlbTexturedMeshBuffers): ArrayBuffer {
     if (z > maxZ) maxZ = z
   }
 
+  const bufferViews = chunks.map((ch, i) => {
+    const bv: Record<string, number> = {
+      buffer: 0,
+      byteOffset: offsets[i]!,
+      byteLength: ch.bytes.byteLength,
+    }
+    if (ch.target !== undefined) bv.target = ch.target
+    return bv
+  })
+
+  const accessors: Array<Record<string, unknown>> = [
+    {
+      bufferView: posBv,
+      componentType: 5126,
+      count: vertCount,
+      type: 'VEC3',
+      max: [maxX, maxY, maxZ],
+      min: [minX, minY, minZ],
+    },
+    {
+      bufferView: normBv,
+      componentType: 5126,
+      count: vertCount,
+      type: 'VEC3',
+    },
+    {
+      bufferView: uvBv,
+      componentType: 5126,
+      count: vertCount,
+      type: 'VEC2',
+    },
+  ]
+
+  const attributes: Record<string, number> = {
+    POSITION: 0,
+    NORMAL: 1,
+    TEXCOORD_0: 2,
+  }
+  if (hasTangents) {
+    attributes.TANGENT = accessors.length
+    accessors.push({
+      bufferView: tanBv,
+      componentType: 5126,
+      count: vertCount,
+      type: 'VEC4',
+    })
+  }
+  const indicesAccessorIdx = accessors.length
+  accessors.push({
+    bufferView: idxBv,
+    componentType: 5125,
+    count: indexCount,
+    type: 'SCALAR',
+  })
+
+  const images: Array<{ bufferView: number; mimeType: string }> = [
+    { bufferView: baseImgBv, mimeType: mesh.mimeType ?? 'image/jpeg' },
+  ]
+  const textures: Array<{ sampler: number; source: number }> = [
+    { sampler: 0, source: 0 },
+  ]
+
+  let normalTexIdx = -1
+  if (hasNormalTex) {
+    normalTexIdx = textures.length
+    const imgIdx = images.length
+    images.push({
+      bufferView: normalImgBv,
+      mimeType: mesh.normalMimeType ?? 'image/png',
+    })
+    textures.push({ sampler: 0, source: imgIdx })
+  }
+
+  let ormTexIdx = -1
+  if (hasOrmTex) {
+    ormTexIdx = textures.length
+    const imgIdx = images.length
+    images.push({
+      bufferView: ormImgBv,
+      mimeType: mesh.ormMimeType ?? 'image/png',
+    })
+    textures.push({ sampler: 0, source: imgIdx })
+  }
+
+  const pbrMetallicRoughness: Record<string, unknown> = {
+    baseColorTexture: { index: 0 },
+    baseColorFactor: [1, 1, 1, 1],
+    metallicFactor: hasOrmTex ? 1.0 : 0.0,
+    roughnessFactor: hasOrmTex ? 1.0 : (mesh.roughnessFactor ?? 0.58),
+  }
+  if (hasOrmTex) {
+    pbrMetallicRoughness.metallicRoughnessTexture = { index: ormTexIdx }
+  }
+
+  const material: Record<string, unknown> = {
+    name: hasNormalTex || hasOrmTex ? 'Photo3DPBR' : 'TripoSRTextured',
+    pbrMetallicRoughness,
+  }
+  if (hasNormalTex) {
+    material.normalTexture = {
+      index: normalTexIdx,
+      scale: mesh.normalScale ?? 1.0,
+    }
+  }
+  if (hasOrmTex) {
+    material.occlusionTexture = {
+      index: ormTexIdx,
+      strength: mesh.occlusionStrength ?? 0.85,
+    }
+  }
+
   const json = {
     asset: { version: '2.0', generator: 'Photo3D' },
     scenes: [{ nodes: [0] }],
@@ -345,71 +509,23 @@ export function encodeTexturedGlb(mesh: GlbTexturedMeshBuffers): ArrayBuffer {
         wrapT: 33071,
       },
     ],
-    images: [
-      {
-        bufferView: 4,
-        mimeType: mesh.mimeType ?? 'image/jpeg',
-      },
-    ],
-    textures: [{ sampler: 0, source: 0 }],
-    materials: [
-      {
-        name: 'TripoSRTextured',
-        pbrMetallicRoughness: {
-          baseColorTexture: { index: 0 },
-          baseColorFactor: [1, 1, 1, 1],
-          metallicFactor: 0,
-          roughnessFactor: mesh.roughnessFactor ?? 0.58,
-        },
-      },
-    ],
+    images,
+    textures,
+    materials: [material],
     meshes: [
       {
         primitives: [
           {
-            attributes: { POSITION: 0, NORMAL: 1, TEXCOORD_0: 2 },
-            indices: 3,
+            attributes,
+            indices: indicesAccessorIdx,
             material: 0,
             mode: 4,
           },
         ],
       },
     ],
-    accessors: [
-      {
-        bufferView: 0,
-        componentType: 5126,
-        count: vertCount,
-        type: 'VEC3',
-        max: [maxX, maxY, maxZ],
-        min: [minX, minY, minZ],
-      },
-      {
-        bufferView: 1,
-        componentType: 5126,
-        count: vertCount,
-        type: 'VEC3',
-      },
-      {
-        bufferView: 2,
-        componentType: 5126,
-        count: vertCount,
-        type: 'VEC2',
-      },
-      {
-        bufferView: 3,
-        componentType: 5125,
-        count: indexCount,
-        type: 'SCALAR',
-      },
-    ],
-    bufferViews: [
-      { buffer: 0, byteOffset: posOffset, byteLength: posBytes, target: 34962 },
-      { buffer: 0, byteOffset: normOffset, byteLength: normBytes, target: 34962 },
-      { buffer: 0, byteOffset: uvOffset, byteLength: uvBytes, target: 34962 },
-      { buffer: 0, byteOffset: idxOffset, byteLength: idxBytes, target: 34963 },
-      { buffer: 0, byteOffset: imgOffset, byteLength: imgBytes },
-    ],
+    accessors,
+    bufferViews,
     buffers: [{ byteLength: binLength }],
   }
 

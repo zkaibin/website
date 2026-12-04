@@ -982,3 +982,81 @@ input {
     left: 0.85rem;
   }
 }
+
+/* ——— Blender-style Studio Look-Dev Panel ——— */
+
+.studio-panel {
+  position: absolute;
+  top: 4.5rem;
+  right: clamp(0.85rem, 2.5vw, 1.4rem);
+  z-index: 4;
+  width: min(19.5rem, calc(100vw - 1.7rem));
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+  padding: 0.8rem 0.9rem;
+  border-radius: 6px;
+  background: rgba(8, 14, 21, 0.88);
+  border: 1px solid var(--line);
+  backdrop-filter: blur(12px);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.5);
+  animation: rise 0.25s ease both;
+}
+
+.studio-row {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.studio-label {
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.studio-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.studio-pill {
+  padding: 0.28rem 0.58rem;
+  font-size: 0.76rem;
+}
+
+.studio-slider {
+  display: grid;
+  grid-template-columns: 4.6rem 1fr 2.6rem;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 0.76rem;
+  color: var(--muted);
+}
+
+.studio-slider input[type='range'] {
+  width: 100%;
+  accent-color: var(--mint);
+}
+
+.studio-val {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+}
+
+.studio-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 0.78rem;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.studio-toggle input {
+  accent-color: var(--mint);
+}

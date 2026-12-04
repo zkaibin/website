@@ -76,10 +76,13 @@ export type TripoProgress = {
 export interface SolidMeshData {
   positions: Float32Array
   normals?: Float32Array
+  tangents?: Float32Array
   uvs?: Float32Array
   colors: Float32Array
   indices: Uint32Array
   atlasRgba?: Uint8Array
+  normalRgba?: Uint8Array
+  ormRgba?: Uint8Array
   atlasSize?: number
   alreadyYUp?: boolean
   resolution: number
@@ -92,6 +95,7 @@ export interface SolidMeshData {
   matteId: string
   vertexCount: number
   triangleCount: number
+  rawTriangleCount?: number
   chunkCount: number
 }
 
@@ -194,6 +198,11 @@ export function tripoTextureSizesFor(profile: DeviceProfile): {
 } {
   const size = profile.preferFallback ? 1024 : MAX_PROJ_SIZE_DESKTOP
   return { projSize: size, atlasSize: size }
+}
+
+/** Clean QEM target triangle count (preserves 256³ curvature in tangent normal map). */
+export function tripoTargetTrianglesFor(profile: DeviceProfile): number {
+  return profile.preferFallback ? 28_000 : 42_000
 }
 
 export function tripoBatchSizeFor(profile: DeviceProfile): number {
@@ -470,15 +479,16 @@ export async function generateTripoMesh(
 
   if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
 
-  // Stage 5b: High-res UV texture atlas + color harmonization + crevice AO (0 MB WASM!)
+  // Stage 5b: QEM topology cleanup + full PBR UV texture baking (albedo, normal, ORM)
+  const targetTris = tripoTargetTrianglesFor(profile)
   updateStageBreadcrumb(
     'tripo:texture-bake',
-    `Baking 1024² UV texture atlas (${(positions.length / 3).toLocaleString()} verts)`,
+    `QEM decimate & bake ${texSizes.atlasSize}² PBR maps (${(positions.length / 3).toLocaleString()} raw verts)`,
   )
   onProgress?.({
     stage: 'color',
     progress: 97,
-    label: 'Stage 5/5: Baking crisp 1024² texture & crevice shading…',
+    label: `Stage 5/5: Cleaning topology & baking ${texSizes.atlasSize}² PBR maps…`,
   })
   await yieldToBrowser(8)
 
@@ -491,6 +501,7 @@ export async function generateTripoMesh(
     projSize,
     atlasSize: texSizes.atlasSize,
     earZones,
+    targetTriangles: targetTris,
   })
 
   await settleMemory(constrained, profile.isIOS ? 96 : 8)
@@ -505,10 +516,13 @@ export async function generateTripoMesh(
   return {
     positions: baked.positions,
     normals: baked.normals,
+    tangents: baked.tangents,
     uvs: baked.uvs,
     colors: baked.colors,
     indices: baked.indices,
     atlasRgba: baked.atlasRgba,
+    normalRgba: baked.normalRgba,
+    ormRgba: baked.ormRgba,
     atlasSize: baked.atlasSize,
     alreadyYUp: true,
     resolution,
@@ -521,6 +535,7 @@ export async function generateTripoMesh(
     matteId,
     vertexCount: vertCount,
     triangleCount: baked.indices.length / 3,
+    rawTriangleCount: baked.rawTriangleCount,
     chunkCount,
   }
 }

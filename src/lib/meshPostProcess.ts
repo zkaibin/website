@@ -1,33 +1,51 @@
 /**
- * High-resolution mesh post-processing for TripoSR solid meshes:
- *   1) Silhouette-IoU front camera alignment (aspect-preserving, robust to clipped tips)
- *   2) Exact scanline front triangle Z-buffer for airtight occlusion gating
- *   3) Front-to-back color calibration (5th-95th percentile + chroma matching)
- *   4) Multi-scale geometric crevice ambient occlusion (sculpted 3D depth)
- *   5) 10-chart depth-peeled 1024² UV texture atlas baking (Front-Hero sampled directly
- *      from the crisp 1024² photo + 2-layer side/top/bottom charts + gutter dilation)
+ * Blender-grade mesh post-processing & PBR baking for TripoSR solid meshes:
+ *   1) Optional Garland–Heckbert QEM decimation (256³ MC soup → clean ~32k–44k mesh)
+ *      with high-to-low geometric normal transfer via O(1) spatial voxel hash
+ *   2) Multi-FOV 160² Silhouette-IoU front camera alignment
+ *   3) Edge-aware photo delighting (intrinsic illumination flattening + specular clamp)
+ *   4) Exact scanline front triangle Z-buffer for airtight occlusion gating
+ *   5) Front-to-back color calibration + harmonic chroma extension
+ *   6) True 3D hemispherical voxel-raycast + multi-scale cavity ambient occlusion
+ *   7) Dynamic area-weighted multi-layer UV chart unwrapping (up to 14 charts,
+ *      3-layer side depth peeling, aspect-preserving skyline packing)
+ *   8) Full glTF 2.0 PBR map baking:
+ *        - baseColorTexture (delighted sRGB albedo)
+ *        - normalTexture (tangent-space high-to-low + photo micro-relief) + VEC4 TANGENT
+ *        - ORM texture (R=Hemispherical AO, G=Spatially varying roughness, B=Metallic)
+ *   9) Y-up grounding at y = 0 (bottom on Blender's floor plane, max extent 1.6)
  *
  * Pure typed-array math (no DOM dependency) so it is unit-testable in Node and
  * runs at ~0 MB WASM resident after TripoSR workers terminate.
  */
 
+import { decimateMeshQem } from './meshDecimate'
+
 export interface BakedTexturedMesh {
-  /** Y-up centered & normalized positions (max extent 1.6, +Z front, +Y up) */
+  /** Y-up grounded & normalized positions (max extent 1.6, +Z front, +Y up, minY = 0) */
   positions: Float32Array
   /** Smooth pre-seam-split vertex normals in Y-up coordinates */
   normals: Float32Array
+  /** MikkTSpace-compatible glTF 2.0 vertex tangents [vertCount * 4] (tx, ty, tz, handedness ±1) */
+  tangents: Float32Array
   /** Per-vertex UV coordinates [0..1] into the baked atlas */
   uvs: Float32Array
-  /** Linear-or-sRGB fallback vertex colors (sRGB 0..1) aligned with positions */
+  /** sRGB fallback vertex colors (0..1) aligned with positions */
   colors: Float32Array
   /** Triangle indices referencing the seam-split vertex arrays */
   indices: Uint32Array
-  /** Baked sRGB RGBA texture atlas [atlasSize * atlasSize * 4] */
+  /** Baked delighted sRGB RGBA baseColor texture atlas [atlasSize * atlasSize * 4] */
   atlasRgba: Uint8Array
+  /** Baked linear tangent-space normal map RGBA [atlasSize * atlasSize * 4] */
+  normalRgba: Uint8Array
+  /** Baked linear ORM texture RGBA (R=AO, G=Roughness, B=Metallic, A=255) [atlasSize * atlasSize * 4] */
+  ormRgba: Uint8Array
   /** Atlas side in pixels (default 1024) */
   atlasSize: number
   /** Silhouette IoU achieved by front camera alignment */
   alignmentIoU: number
+  /** Pre-decimation triangle count (equals indices.length / 3 if decimation was skipped) */
+  rawTriangleCount: number
 }
 
 function smoothstep(e0: number, e1: number, x: number): number {
@@ -83,15 +101,132 @@ export function computeSmoothVertexNormals(
   return normals
 }
 
+/**
+ * Compute glTF 2.0 / MikkTSpace-compatible orthonormal vertex tangents (VEC4: tx, ty, tz, w)
+ * such that bitangent = cross(normal, tangent.xyz) * tangent.w points along +V.
+ */
+export function computeVertexTangents(
+  positions: Float32Array,
+  normals: Float32Array,
+  uvs: Float32Array,
+  indices: Uint32Array,
+): Float32Array {
+  const vertCount = Math.floor(positions.length / 3)
+  const tan1 = new Float32Array(vertCount * 3)
+  const tan2 = new Float32Array(vertCount * 3)
+
+  for (let f = 0; f + 2 < indices.length; f += 3) {
+    const ia = indices[f]!
+    const ib = indices[f + 1]!
+    const ic = indices[f + 2]!
+    const a3 = ia * 3
+    const b3 = ib * 3
+    const c3 = ic * 3
+    const x1 = positions[b3]! - positions[a3]!
+    const y1 = positions[b3 + 1]! - positions[a3 + 1]!
+    const z1 = positions[b3 + 2]! - positions[a3 + 2]!
+    const x2 = positions[c3]! - positions[a3]!
+    const y2 = positions[c3 + 1]! - positions[a3 + 1]!
+    const z2 = positions[c3 + 2]! - positions[a3 + 2]!
+
+    const s1 = uvs[ib * 2]! - uvs[ia * 2]!
+    const t1 = uvs[ib * 2 + 1]! - uvs[ia * 2 + 1]!
+    const s2 = uvs[ic * 2]! - uvs[ia * 2]!
+    const t2 = uvs[ic * 2 + 1]! - uvs[ia * 2 + 1]!
+
+    const denom = s1 * t2 - s2 * t1
+    if (Math.abs(denom) < 1e-10) continue
+    const r = 1 / denom
+
+    const sx = (t2 * x1 - t1 * x2) * r
+    const sy = (t2 * y1 - t1 * y2) * r
+    const sz = (t2 * z1 - t1 * z2) * r
+    const bx = (s1 * x2 - s2 * x1) * r
+    const by = (s1 * y2 - s2 * y1) * r
+    const bz = (s1 * z2 - s2 * z1) * r
+
+    tan1[a3]! += sx
+    tan1[a3 + 1]! += sy
+    tan1[a3 + 2]! += sz
+    tan1[b3]! += sx
+    tan1[b3 + 1]! += sy
+    tan1[b3 + 2]! += sz
+    tan1[c3]! += sx
+    tan1[c3 + 1]! += sy
+    tan1[c3 + 2]! += sz
+
+    tan2[a3]! += bx
+    tan2[a3 + 1]! += by
+    tan2[a3 + 2]! += bz
+    tan2[b3]! += bx
+    tan2[b3 + 1]! += by
+    tan2[b3 + 2]! += bz
+    tan2[c3]! += bx
+    tan2[c3 + 1]! += by
+    tan2[c3 + 2]! += bz
+  }
+
+  const out = new Float32Array(vertCount * 4)
+  for (let i = 0; i < vertCount; i++) {
+    const o3 = i * 3
+    const o4 = i * 4
+    const nx = normals[o3]!
+    const ny = normals[o3 + 1]!
+    const nz = normals[o3 + 2]!
+
+    let tx = tan1[o3]!
+    let ty = tan1[o3 + 1]!
+    let tz = tan1[o3 + 2]!
+
+    // Gram-Schmidt orthogonalize T against N
+    const ndt = nx * tx + ny * ty + nz * tz
+    tx -= nx * ndt
+    ty -= ny * ndt
+    tz -= nz * ndt
+    let len = Math.hypot(tx, ty, tz)
+
+    if (len < 1e-6) {
+      // Fallback orthogonal axis when UVs are degenerate
+      const ax = Math.abs(ny) < 0.9 ? 0 : 1
+      const ay = Math.abs(ny) < 0.9 ? 1 : 0
+      tx = ay * nz
+      ty = -ax * nz
+      tz = ax * ny - ay * nx
+      len = Math.hypot(tx, ty, tz) || 1
+      out[o4] = tx / len
+      out[o4 + 1] = ty / len
+      out[o4 + 2] = tz / len
+      out[o4 + 3] = 1
+      continue
+    }
+
+    tx /= len
+    ty /= len
+    tz /= len
+
+    const cx = ny * tz - nz * ty
+    const cy = nz * tx - nx * tz
+    const cz = nx * ty - ny * tx
+    const w = cx * tan2[o3]! + cy * tan2[o3 + 1]! + cz * tan2[o3 + 2]! < 0 ? -1 : 1
+
+    out[o4] = tx
+    out[o4 + 1] = ty
+    out[o4 + 2] = tz
+    out[o4 + 3] = w
+  }
+  return out
+}
+
 export interface FrontCameraParams {
   sc: number
   du: number
   dv: number
+  camDist: number
 }
 
 /**
- * Find the optimal aspect-preserving front camera projection (uniform scale + du, dv)
- * maximizing 2D silhouette IoU against the subject matte on a 128² grid.
+ * Find the optimal aspect-preserving front camera projection (focal distance + uniform
+ * scale + du, dv) maximizing 2D silhouette IoU against the subject matte on a 160² grid.
  * Operates in TripoSR native coords (+X front, +Y right, +Z up).
  */
 export function alignFrontCamera(
@@ -101,29 +236,7 @@ export function alignFrontCamera(
   camDist = 1.9,
 ): { u: Float32Array; v: Float32Array; iou: number; params: FrontCameraParams } {
   const vertCount = positionsNative.length / 3
-  const uRaw = new Float32Array(vertCount)
-  const vRaw = new Float32Array(vertCount)
-  let mU0 = Infinity
-  let mU1 = -Infinity
-  let mV0 = Infinity
-  let mV1 = -Infinity
-
-  for (let i = 0; i < vertCount; i++) {
-    const x = positionsNative[i * 3]!
-    const y = positionsNative[i * 3 + 1]!
-    const z = positionsNative[i * 3 + 2]!
-    const denom = Math.max(0.25, camDist - x)
-    const ur = y / denom
-    const vr = -z / denom
-    uRaw[i] = ur
-    vRaw[i] = vr
-    if (ur < mU0) mU0 = ur
-    if (ur > mU1) mU1 = ur
-    if (vr < mV0) mV0 = vr
-    if (vr > mV1) mV1 = vr
-  }
-
-  const G = 128
+  const G = 160
   const targetMask = new Uint8Array(G * G)
   let aMinX = G
   let aMaxX = -1
@@ -150,23 +263,30 @@ export function alignFrontCamera(
     const u = new Float32Array(vertCount)
     const v = new Float32Array(vertCount)
     for (let i = 0; i < vertCount; i++) {
-      u[i] = uRaw[i]! * focal0 + 0.5
-      v[i] = vRaw[i]! * focal0 + 0.5
+      const denom = Math.max(0.25, camDist - positionsNative[i * 3]!)
+      u[i] = (positionsNative[i * 3 + 1]! / denom) * focal0 + 0.5
+      v[i] = (-positionsNative[i * 3 + 2]! / denom) * focal0 + 0.5
     }
-    return { u, v, iou: 0, params: { sc: focal0, du: 0.5, dv: 0.5 } }
+    return { u, v, iou: 0, params: { sc: focal0, du: 0.5, dv: 0.5, camDist } }
   }
 
-  // Subsample vertices for ultra-fast IoU scoring (~12k points saturate a 128² mask).
   const stride = Math.max(1, Math.floor(vertCount / 14000))
+  const subCount = Math.ceil(vertCount / stride)
+  const uSub = new Float32Array(subCount)
+  const vSub = new Float32Array(subCount)
   const meshMask = new Uint8Array(G * G)
   const dilMask = new Uint8Array(G * G)
+
+  const aCx = ((aMinX + aMaxX) * 0.5) / (G - 1)
+  const aCy = ((aMinY + aMaxY) * 0.5) / (G - 1)
+  const aSpan = Math.max(aMaxX - aMinX, aMaxY - aMinY) / (G - 1)
 
   const evalIoU = (sc: number, du: number, dv: number): number => {
     meshMask.fill(0)
     const gScale = G - 1
-    for (let i = 0; i < vertCount; i += stride) {
-      const pu = Math.round((uRaw[i]! * sc + du) * gScale)
-      const pv = Math.round((vRaw[i]! * sc + dv) * gScale)
+    for (let i = 0; i < subCount; i++) {
+      const pu = Math.round((uSub[i]! * sc + du) * gScale)
+      const pv = Math.round((vSub[i]! * sc + dv) * gScale)
       if (pu >= 0 && pu < G && pv >= 0 && pv < G) {
         meshMask[pv * G + pu] = 1
       }
@@ -193,34 +313,92 @@ export function alignFrontCamera(
     return union > 0 ? inter / union : 0
   }
 
+  // Probe multiple camera distances (wide phone lens → standard → telephoto portrait)
+  const distCandidates =
+    Math.abs(camDist - 1.9) < 1e-4 ? [1.55, 1.9, 2.4, 3.1] : [camDist]
+
   let bestSc = focal0
   let bestDu = 0.5
   let bestDv = 0.5
-  let bestIou = evalIoU(bestSc, bestDu, bestDv)
+  let bestDist = camDist
+  let bestIou = -1
 
-  const aCx = ((aMinX + aMaxX) * 0.5) / (G - 1)
-  const aCy = ((aMinY + aMaxY) * 0.5) / (G - 1)
-  const aSpan = Math.max(aMaxX - aMinX, aMaxY - aMinY) / (G - 1)
-  const mCx = (mU0 + mU1) * 0.5
-  const mCy = (mV0 + mV1) * 0.5
-  const mSpan = Math.max(mU1 - mU0, mV1 - mV0, 1e-6)
-  const s0 = aSpan / mSpan
-  const du0 = aCx - mCx * s0
-  const dv0 = aCy - mCy * s0
-  const iou0 = evalIoU(s0, du0, dv0)
-  if (iou0 > bestIou) {
-    bestIou = iou0
-    bestSc = s0
-    bestDu = du0
-    bestDv = dv0
+  for (const distCand of distCandidates) {
+    let mU0 = Infinity
+    let mU1 = -Infinity
+    let mV0 = Infinity
+    let mV1 = -Infinity
+    for (let si = 0, i = 0; i < vertCount; i += stride, si++) {
+      const denom = Math.max(0.25, distCand - positionsNative[i * 3]!)
+      const ur = positionsNative[i * 3 + 1]! / denom
+      const vr = -positionsNative[i * 3 + 2]! / denom
+      uSub[si] = ur
+      vSub[si] = vr
+      if (ur < mU0) mU0 = ur
+      if (ur > mU1) mU1 = ur
+      if (vr < mV0) mV0 = vr
+      if (vr > mV1) mV1 = vr
+    }
+
+    const mCx = (mU0 + mU1) * 0.5
+    const mCy = (mV0 + mV1) * 0.5
+    const mSpan = Math.max(mU1 - mU0, mV1 - mV0, 1e-6)
+    const s0 = aSpan / mSpan
+    const du0 = aCx - mCx * s0
+    const dv0 = aCy - mCy * s0
+
+    let candSc = s0
+    let candDu = du0
+    let candDv = dv0
+    let candIou = evalIoU(s0, du0, dv0)
+
+    const defIou = evalIoU(focal0, 0.5, 0.5)
+    if (defIou > candIou) {
+      candIou = defIou
+      candSc = focal0
+      candDu = 0.5
+      candDv = 0.5
+    }
+
+    // Coarse search per candidate focal distance
+    for (let ds = -2; ds <= 2; ds++) {
+      const sc = candSc * (1 + ds * 0.035)
+      for (let ddu = -1; ddu <= 1; ddu++) {
+        const du = candDu + ddu * 0.014
+        for (let ddv = -1; ddv <= 1; ddv++) {
+          const dv = candDv + ddv * 0.014
+          const iou = evalIoU(sc, du, dv)
+          if (iou > candIou) {
+            candIou = iou
+            candSc = sc
+            candDu = du
+            candDv = dv
+          }
+        }
+      }
+    }
+
+    if (candIou > bestIou) {
+      bestIou = candIou
+      bestSc = candSc
+      bestDu = candDu
+      bestDv = candDv
+      bestDist = distCand
+    }
   }
 
-  const levels: Array<[number, number]> = [
-    [0.04, 0.015],
+  // Fine refinement on winning focal distance
+  for (let si = 0, i = 0; i < vertCount; i += stride, si++) {
+    const denom = Math.max(0.25, bestDist - positionsNative[i * 3]!)
+    uSub[si] = positionsNative[i * 3 + 1]! / denom
+    vSub[si] = -positionsNative[i * 3 + 2]! / denom
+  }
+
+  const fineLevels: Array<[number, number]> = [
     [0.015, 0.006],
     [0.005, 0.002],
   ]
-  for (const [stepS, stepD] of levels) {
+  for (const [stepS, stepD] of fineLevels) {
     const baseSc = bestSc
     const baseDu = bestDu
     const baseDv = bestDv
@@ -245,10 +423,251 @@ export function alignFrontCamera(
   const u = new Float32Array(vertCount)
   const v = new Float32Array(vertCount)
   for (let i = 0; i < vertCount; i++) {
-    u[i] = uRaw[i]! * bestSc + bestDu
-    v[i] = vRaw[i]! * bestSc + bestDv
+    const denom = Math.max(0.25, bestDist - positionsNative[i * 3]!)
+    u[i] = (positionsNative[i * 3 + 1]! / denom) * bestSc + bestDu
+    v[i] = (-positionsNative[i * 3 + 2]! / denom) * bestSc + bestDv
   }
-  return { u, v, iou: bestIou, params: { sc: bestSc, du: bestDu, dv: bestDv } }
+  return {
+    u,
+    v,
+    iou: bestIou,
+    params: { sc: bestSc, du: bestDu, dv: bestDv, camDist: bestDist },
+  }
+}
+
+/**
+ * Gentle intrinsic delighting on the edge-decontaminated projection photo so baked
+ * directional cast shadows and blown specular highlights don't double-shade when
+ * relit in Blender Cycles/EEVEE or the Three.js studio turntable.
+ */
+export function delightPhotoRgb(
+  projRgb: Uint8Array,
+  projAlpha: Uint8Array,
+  projSize: number,
+  strength = 0.36,
+): Uint8Array {
+  const n = projSize * projSize
+  const out = new Uint8Array(projRgb)
+  if (n < 16 || strength <= 1e-4) return out
+
+  // Compute low-res (128²) foreground-masked illumination envelope via separable box blur
+  const g = Math.min(128, projSize)
+  const lumGrid = new Float32Array(g * g)
+  const wGrid = new Float32Array(g * g)
+  const lumHist = new Uint32Array(256)
+  let fgCount = 0
+
+  for (let gy = 0; gy < g; gy++) {
+    const sy = Math.min(projSize - 1, Math.floor(((gy + 0.5) * projSize) / g))
+    const sRow = sy * projSize
+    for (let gx = 0; gx < g; gx++) {
+      const sx = Math.min(projSize - 1, Math.floor(((gx + 0.5) * projSize) / g))
+      const idx = sRow + sx
+      if (projAlpha[idx]! < 128) continue
+      const o = idx * 3
+      const l =
+        (0.299 * projRgb[o]! + 0.587 * projRgb[o + 1]! + 0.114 * projRgb[o + 2]!) / 255
+      lumGrid[gy * g + gx] = l
+      wGrid[gy * g + gx] = 1
+      lumHist[Math.min(255, Math.round(l * 255))]!++
+      fgCount++
+    }
+  }
+  if (fgCount < 32) return out
+
+  const medLum = Math.max(0.18, Math.min(0.82, percentileFromHistogram(lumHist, fgCount, 0.55)))
+
+  // 2-pass separable normalized blur (radius ~6% of grid) for smooth lighting field
+  const rad = Math.max(3, Math.round(g * 0.065))
+  const tmpL = new Float32Array(g * g)
+  const tmpW = new Float32Array(g * g)
+
+  const blurPass = (srcL: Float32Array, srcW: Float32Array, dstL: Float32Array, dstW: Float32Array) => {
+    // Horizontal
+    for (let y = 0; y < g; y++) {
+      const row = y * g
+      for (let x = 0; x < g; x++) {
+        let sL = 0
+        let sW = 0
+        const x0 = Math.max(0, x - rad)
+        const x1 = Math.min(g - 1, x + rad)
+        for (let k = x0; k <= x1; k++) {
+          sL += srcL[row + k]!
+          sW += srcW[row + k]!
+        }
+        tmpL[row + x] = sL
+        tmpW[row + x] = sW
+      }
+    }
+    // Vertical
+    for (let y = 0; y < g; y++) {
+      const y0 = Math.max(0, y - rad)
+      const y1 = Math.min(g - 1, y + rad)
+      for (let x = 0; x < g; x++) {
+        let sL = 0
+        let sW = 0
+        for (let k = y0; k <= y1; k++) {
+          const i = k * g + x
+          sL += tmpL[i]!
+          sW += tmpW[i]!
+        }
+        dstL[y * g + x] = sW > 1e-6 ? sL / sW : medLum
+        dstW[y * g + x] = sW > 1e-6 ? 1 : 0
+      }
+    }
+  }
+
+  const envL = new Float32Array(g * g)
+  const envW = new Float32Array(g * g)
+  blurPass(lumGrid, wGrid, envL, envW)
+  blurPass(envL, envW, lumGrid, wGrid)
+
+  const scaleToGrid = (g - 1) / Math.max(1, projSize - 1)
+  for (let y = 0; y < projSize; y++) {
+    const gyF = y * scaleToGrid
+    const gy0 = Math.floor(gyF)
+    const gy1 = Math.min(g - 1, gy0 + 1)
+    const ty = gyF - gy0
+    const row = y * projSize
+    for (let x = 0; x < projSize; x++) {
+      const idx = row + x
+      const gxF = x * scaleToGrid
+      const gx0 = Math.floor(gxF)
+      const gx1 = Math.min(g - 1, gx0 + 1)
+      const tx = gxF - gx0
+
+      const l00 = lumGrid[gy0 * g + gx0]!
+      const l10 = lumGrid[gy0 * g + gx1]!
+      const l01 = lumGrid[gy1 * g + gx0]!
+      const l11 = lumGrid[gy1 * g + gx1]!
+      const localEnv =
+        (l00 * (1 - tx) + l10 * tx) * (1 - ty) + (l01 * (1 - tx) + l11 * tx) * ty
+
+      const o = idx * 3
+      const r = projRgb[o]! / 255
+      const gg = projRgb[o + 1]! / 255
+      const b = projRgb[o + 2]! / 255
+      const lum = 0.299 * r + 0.587 * gg + 0.114 * b
+
+      // Edge-preserving damping: avoid over-lifting genuinely dark materials (black hair/clothes)
+      const materialProtect = smoothstep(0.08, 0.28, lum)
+      const ratio = medLum / Math.max(0.12, localEnv)
+      const gain = Math.max(0.8, Math.min(1.26, Math.pow(ratio, strength * materialProtect)))
+
+      let nr = r * gain
+      let ng = gg * gain
+      let nb = b * gain
+
+      // Soft highlight rolloff to pull blown specular hotspots toward albedo
+      const maxC = Math.max(nr, ng, nb)
+      if (maxC > 0.91) {
+        const excess = maxC - 0.91
+        const compressed = 0.91 + excess / (1 + excess * 3.5)
+        const s = compressed / maxC
+        nr *= s
+        ng *= s
+        nb *= s
+      }
+
+      out[o] = Math.round(clamp01(nr) * 255)
+      out[o + 1] = Math.round(clamp01(ng) * 255)
+      out[o + 2] = Math.round(clamp01(nb) * 255)
+    }
+  }
+
+  return out
+}
+
+/**
+ * Precompute multi-scale luminance gradient (gx, gy) and local texture roughness cue
+ * on the front projection photo for tangent-space micro-normal & PBR roughness baking.
+ */
+function buildPhotoDetailMaps(
+  projRgb: Uint8Array,
+  projAlpha: Uint8Array,
+  size: number,
+): { gradX: Float32Array; gradY: Float32Array; roughnessCue: Float32Array; metallicCue: Float32Array } {
+  const n = size * size
+  const luma = new Float32Array(n)
+  for (let i = 0; i < n; i++) {
+    const o = i * 3
+    luma[i] = (0.299 * projRgb[o]! + 0.587 * projRgb[o + 1]! + 0.114 * projRgb[o + 2]!) / 255
+  }
+
+  const gradX = new Float32Array(n)
+  const gradY = new Float32Array(n)
+  const roughnessCue = new Float32Array(n)
+  const metallicCue = new Float32Array(n)
+  roughnessCue.fill(0.58)
+
+  const clampIdx = (v: number) => (v < 0 ? 0 : v >= size ? size - 1 : v)
+
+  for (let y = 0; y < size; y++) {
+    const ym1 = clampIdx(y - 1) * size
+    const y0 = y * size
+    const yp1 = clampIdx(y + 1) * size
+    const ym2 = clampIdx(y - 2) * size
+    const yp2 = clampIdx(y + 2) * size
+    for (let x = 0; x < size; x++) {
+      const idx = y0 + x
+      if (projAlpha[idx]! < 64) continue
+      const xm1 = clampIdx(x - 1)
+      const xp1 = clampIdx(x + 1)
+      const xm2 = clampIdx(x - 2)
+      const xp2 = clampIdx(x + 2)
+
+      // Fine Scharr derivative (3x3) + medium 5px central difference
+      const gxFine =
+        (3 * (luma[ym1 + xp1]! - luma[ym1 + xm1]!) +
+          10 * (luma[y0 + xp1]! - luma[y0 + xm1]!) +
+          3 * (luma[yp1 + xp1]! - luma[yp1 + xm1]!)) /
+        32
+      const gyFine =
+        (3 * (luma[yp1 + xm1]! - luma[ym1 + xm1]!) +
+          10 * (luma[yp1 + x]! - luma[ym1 + x]!) +
+          3 * (luma[yp1 + xp1]! - luma[ym1 + xp1]!)) /
+        32
+
+      const gxMed = (luma[y0 + xp2]! - luma[y0 + xm2]!) * 0.25
+      const gyMed = (luma[yp2 + x]! - luma[ym2 + x]!) * 0.25
+
+      // Soft-clamp gradients via tanh so crisp albedo paint borders don't create noisy normal spikes
+      const gx = Math.tanh((0.65 * gxFine + 0.35 * gxMed) * 3.8)
+      const gy = Math.tanh((0.65 * gyFine + 0.35 * gyMed) * 3.8)
+      gradX[idx] = gx
+      gradY[idx] = gy
+
+      // Estimate spatially varying roughness from micro-variation, saturation, and specular brightness
+      const o = idx * 3
+      const r = projRgb[o]! / 255
+      const g = projRgb[o + 1]! / 255
+      const b = projRgb[o + 2]! / 255
+      const maxC = Math.max(r, g, b)
+      const minC = Math.min(r, g, b)
+      const sat = maxC > 1e-4 ? (maxC - minC) / maxC : 0
+      const l = luma[idx]!
+      const gradMag = Math.hypot(gxFine, gyFine)
+
+      // High fine texture gradient (knitwear, fur, hair, denim) → rougher (0.68..0.85)
+      // Smooth mid-dark or specular highlights → glossier (0.30..0.52)
+      // Warm mid-tone skin-like hues → natural satin (0.48..0.58)
+      const isWarmSkin = r > g * 1.04 && g > b * 1.02 && l > 0.24 && l < 0.85 && sat > 0.1 && sat < 0.58
+      let rough = 0.56 + Math.min(0.28, gradMag * 2.2) - smoothstep(0.74, 0.96, l) * (1 - sat * 0.6) * 0.26
+      if (isWarmSkin) {
+        rough = rough * 0.55 + 0.52 * 0.45
+      }
+      roughnessCue[idx] = Math.max(0.28, Math.min(0.88, rough))
+
+      // Conservative metallic hint: only bright, low-saturation specular glints on non-skin surfaces
+      const specMetal =
+        !isWarmSkin && sat < 0.14 && l > 0.72 && gradMag > 0.04
+          ? smoothstep(0.72, 0.94, l) * (1 - sat / 0.14) * 0.32
+          : 0
+      metallicCue[idx] = specMetal
+    }
+  }
+
+  return { gradX, gradY, roughnessCue, metallicCue }
 }
 
 /** Exact scanline triangle depth rasterizer (keeps maximum depth per pixel). */
@@ -306,6 +725,31 @@ function rasterizeMaxZBuffer(
     }
   }
   return zbuf
+}
+
+function sampleScalarBilinear(
+  buf: Float32Array,
+  size: number,
+  u: number,
+  v: number,
+): number {
+  const maxIdx = size - 1
+  const fx = Math.max(0, Math.min(maxIdx, u * maxIdx))
+  const fy = Math.max(0, Math.min(maxIdx, v * maxIdx))
+  const x0 = Math.floor(fx)
+  const y0 = Math.floor(fy)
+  const x1 = x0 < maxIdx ? x0 + 1 : maxIdx
+  const y1 = y0 < maxIdx ? y0 + 1 : maxIdx
+  const tx = fx - x0
+  const ty = fy - y0
+  const i00 = y0 * size + x0
+  const i10 = y0 * size + x1
+  const i01 = y1 * size + x0
+  const i11 = y1 * size + x1
+  return (
+    (buf[i00]! * (1 - tx) + buf[i10]! * tx) * (1 - ty) +
+    (buf[i01]! * (1 - tx) + buf[i11]! * tx) * ty
+  )
 }
 
 function samplePhotoBilinear(
@@ -488,6 +932,50 @@ export function extendFrontColors(
   return out
 }
 
+/** Harmonic relaxation of a scalar per-vertex property (e.g. roughness) from front to sides/back. */
+function extendFrontScalar(
+  frontVal: Float32Array,
+  knownW: Float32Array,
+  indices: Uint32Array,
+  vertCount: number,
+  defaultVal: number,
+  iters = 90,
+): Float32Array {
+  let knownCount = 0
+  for (let i = 0; i < vertCount; i++) if (knownW[i]! > 0.5) knownCount++
+  if (knownCount === 0) return new Float32Array(vertCount).fill(defaultVal)
+
+  const known = new Uint8Array(vertCount)
+  let cur = new Float32Array(vertCount)
+  for (let i = 0; i < vertCount; i++) {
+    known[i] = knownW[i]! > 0.5 ? 1 : 0
+    cur[i] = known[i] ? frontVal[i]! : defaultVal
+  }
+  let next = new Float32Array(vertCount)
+  const deg = new Float32Array(vertCount)
+  for (let i = 0; i < indices.length; i++) deg[indices[i]!]! += 2
+
+  for (let it = 0; it < iters; it++) {
+    next.fill(0)
+    for (let f = 0; f + 2 < indices.length; f += 3) {
+      const a = indices[f]!
+      const b = indices[f + 1]!
+      const c = indices[f + 2]!
+      next[a]! += cur[b]! + cur[c]!
+      next[b]! += cur[a]! + cur[c]!
+      next[c]! += cur[a]! + cur[b]!
+    }
+    for (let v = 0; v < vertCount; v++) {
+      if (known[v]) next[v] = frontVal[v]!
+      else next[v] = next[v]! / Math.max(1, deg[v]!)
+    }
+    const swap = cur
+    cur = next
+    next = swap
+  }
+  return cur
+}
+
 function percentileFromHistogram(hist: Uint32Array, total: number, p: number): number {
   const target = Math.max(0, Math.min(total - 1, Math.floor(total * p)))
   let acc = 0
@@ -600,7 +1088,6 @@ export function computeCreviceAo(
   ao.fill(1)
   if (vertCount < 3 || indices.length < 3) return ao
 
-  // Mean edge length for scale-invariant cavity measurement.
   let edgeSum = 0
   let edgeCnt = 0
   for (let i = 0; i + 2 < indices.length; i += 3) {
@@ -689,6 +1176,243 @@ export function computeCreviceAo(
   return ao
 }
 
+/**
+ * True 3D hemispherical voxel-raycast ambient occlusion combined with local
+ * crevice cavity (Blender Cycles AO bake style, ~15–25 ms, ~262 KB RAM).
+ * Returns occlusion in [0.25..1.0] for glTF `occlusionTexture`.
+ */
+export function computeHemisphericalAo(
+  positions: Float32Array,
+  indices: Uint32Array,
+  normals: Float32Array,
+): Float32Array {
+  const vertCount = Math.floor(positions.length / 3)
+  const crevice = computeCreviceAo(positions, indices, normals)
+  if (vertCount < 4 || indices.length < 3) {
+    const out = new Float32Array(vertCount)
+    for (let i = 0; i < vertCount; i++) out[i] = clamp01(crevice[i]!)
+    return out
+  }
+
+  let minX = Infinity
+  let minY = Infinity
+  let minZ = Infinity
+  let maxX = -Infinity
+  let maxY = -Infinity
+  let maxZ = -Infinity
+  for (let i = 0; i < vertCount; i++) {
+    const o = i * 3
+    const x = positions[o]!
+    const y = positions[o + 1]!
+    const z = positions[o + 2]!
+    if (x < minX) minX = x
+    if (x > maxX) maxX = x
+    if (y < minY) minY = y
+    if (y > maxY) maxY = y
+    if (z < minZ) minZ = z
+    if (z > maxZ) maxZ = z
+  }
+
+  const G = 64
+  const pad = 0.05 * Math.max(maxX - minX, maxY - minY, maxZ - minZ, 1e-4)
+  minX -= pad
+  minY -= pad
+  minZ -= pad
+  maxX += pad
+  maxY += pad
+  maxZ += pad
+  const span = Math.max(maxX - minX, maxY - minY, maxZ - minZ, 1e-4)
+  const invVoxel = (G - 1) / span
+  const voxelSize = span / (G - 1)
+  const G2 = G * G
+  const grid = new Uint8Array(G * G * G)
+
+  const markPoint = (x: number, y: number, z: number) => {
+    const ix = Math.max(0, Math.min(G - 1, Math.round((x - minX) * invVoxel)))
+    const iy = Math.max(0, Math.min(G - 1, Math.round((y - minY) * invVoxel)))
+    const iz = Math.max(0, Math.min(G - 1, Math.round((z - minZ) * invVoxel)))
+    grid[iz * G2 + iy * G + ix] = 1
+  }
+
+  // Voxelize triangles (vertices + edge midpoints + centroid)
+  for (let f = 0; f + 2 < indices.length; f += 3) {
+    const a = indices[f]! * 3
+    const b = indices[f + 1]! * 3
+    const c = indices[f + 2]! * 3
+    const ax = positions[a]!
+    const ay = positions[a + 1]!
+    const az = positions[a + 2]!
+    const bx = positions[b]!
+    const by = positions[b + 1]!
+    const bz = positions[b + 2]!
+    const cx = positions[c]!
+    const cy = positions[c + 1]!
+    const cz = positions[c + 2]!
+    markPoint(ax, ay, az)
+    markPoint(bx, by, bz)
+    markPoint(cx, cy, cz)
+    markPoint(0.5 * (ax + bx), 0.5 * (ay + by), 0.5 * (az + bz))
+    markPoint(0.5 * (bx + cx), 0.5 * (by + cy), 0.5 * (bz + cz))
+    markPoint(0.5 * (cx + ax), 0.5 * (cy + ay), 0.5 * (cz + az))
+    markPoint((ax + bx + cx) / 3, (ay + by + cy) / 3, (az + bz + cz) / 3)
+  }
+
+  // 12 cosine-weighted Fibonacci hemisphere directions in local tangent space (+Z = normal)
+  const RAY_COUNT = 12
+  const rayDirs = new Float32Array(RAY_COUNT * 3)
+  const golden = Math.PI * (3 - Math.sqrt(5))
+  for (let k = 0; k < RAY_COUNT; k++) {
+    const u = (k + 0.5) / RAY_COUNT
+    const r = Math.sqrt(u)
+    const theta = k * golden
+    rayDirs[k * 3] = r * Math.cos(theta)
+    rayDirs[k * 3 + 1] = r * Math.sin(theta)
+    rayDirs[k * 3 + 2] = Math.sqrt(Math.max(0.04, 1 - u))
+  }
+
+  const out = new Float32Array(vertCount)
+  const steps = [2.2, 3.4, 4.8, 6.5, 8.6, 11.2, 14.5]
+
+  for (let v = 0; v < vertCount; v++) {
+    const o = v * 3
+    const px = positions[o]!
+    const py = positions[o + 1]!
+    const pz = positions[o + 2]!
+    const nx = normals[o]!
+    const ny = normals[o + 1]!
+    const nz = normals[o + 2]!
+
+    // Orthonormal basis (t1, t2, n)
+    const rx = Math.abs(ny) < 0.9 ? 0 : 1
+    const ry = Math.abs(ny) < 0.9 ? 1 : 0
+    let t1x = ry * nz
+    let t1y = -rx * nz
+    let t1z = rx * ny - ry * nx
+    const t1Len = Math.hypot(t1x, t1y, t1z) || 1
+    t1x /= t1Len
+    t1y /= t1Len
+    t1z /= t1Len
+    const t2x = ny * t1z - nz * t1y
+    const t2y = nz * t1x - nx * t1z
+    const t2z = nx * t1y - ny * t1x
+
+    let occSum = 0
+    for (let k = 0; k < RAY_COUNT; k++) {
+      const lx = rayDirs[k * 3]!
+      const ly = rayDirs[k * 3 + 1]!
+      const lz = rayDirs[k * 3 + 2]!
+      const dx = t1x * lx + t2x * ly + nx * lz
+      const dy = t1y * lx + t2y * ly + ny * lz
+      const dz = t1z * lx + t2z * ly + nz * lz
+
+      for (let s = 0; s < steps.length; s++) {
+        const dist = steps[s]! * voxelSize
+        const gx = Math.round((px + dx * dist - minX) * invVoxel)
+        const gy = Math.round((py + dy * dist - minY) * invVoxel)
+        const gz = Math.round((pz + dz * dist - minZ) * invVoxel)
+        if (gx < 0 || gx >= G || gy < 0 || gy >= G || gz < 0 || gz >= G) break
+        if (grid[gz * G2 + gy * G + gx]) {
+          // Nearer occluders darken more strongly than distant ones
+          occSum += 1 - s / (steps.length + 2)
+          break
+        }
+      }
+    }
+
+    const hemiAo = Math.max(0.28, 1 - (occSum / RAY_COUNT) * 0.85)
+    const fineAo = clamp01(crevice[v]!)
+    out[v] = Math.max(0.25, Math.min(1, hemiAo * 0.65 + fineAo * 0.35))
+  }
+
+  // Smooth 1-ring once so voxel ray quantization never looks blocky
+  const smooth = new Float32Array(vertCount)
+  const deg = new Float32Array(vertCount)
+  for (let f = 0; f + 2 < indices.length; f += 3) {
+    const a = indices[f]!
+    const b = indices[f + 1]!
+    const c = indices[f + 2]!
+    smooth[a]! += out[b]! + out[c]!
+    smooth[b]! += out[a]! + out[c]!
+    smooth[c]! += out[a]! + out[b]!
+    deg[a]! += 2
+    deg[b]! += 2
+    deg[c]! += 2
+  }
+  for (let v = 0; v < vertCount; v++) {
+    const d = deg[v]!
+    if (d > 0) out[v] = 0.5 * out[v]! + 0.5 * (smooth[v]! / d)
+  }
+  return out
+}
+
+/** Spatial hash holding pre-decimation 256³ high-res normals for O(1) high-to-low normal baking. */
+interface HighResNormalHash {
+  minX: number
+  minY: number
+  minZ: number
+  invCell: number
+  gridRes: number
+  avgNormals: Float32Array
+  counts: Uint16Array
+}
+
+function buildHighResNormalHash(
+  positionsYup: Float32Array,
+  normalsYup: Float32Array,
+  gridRes = 72,
+): HighResNormalHash {
+  const vertCount = Math.floor(positionsYup.length / 3)
+  let minX = Infinity
+  let minY = Infinity
+  let minZ = Infinity
+  let maxX = -Infinity
+  let maxY = -Infinity
+  let maxZ = -Infinity
+  for (let i = 0; i < vertCount; i++) {
+    const o = i * 3
+    const x = positionsYup[o]!
+    const y = positionsYup[o + 1]!
+    const z = positionsYup[o + 2]!
+    if (x < minX) minX = x
+    if (x > maxX) maxX = x
+    if (y < minY) minY = y
+    if (y > maxY) maxY = y
+    if (z < minZ) minZ = z
+    if (z > maxZ) maxZ = z
+  }
+  const span = Math.max(maxX - minX, maxY - minY, maxZ - minZ, 1e-4)
+  const invCell = (gridRes - 1) / span
+  const g2 = gridRes * gridRes
+  const total = gridRes * g2
+  const avgNormals = new Float32Array(total * 3)
+  const counts = new Uint16Array(total)
+
+  for (let i = 0; i < vertCount; i++) {
+    const o = i * 3
+    const ix = Math.max(0, Math.min(gridRes - 1, Math.round((positionsYup[o]! - minX) * invCell)))
+    const iy = Math.max(0, Math.min(gridRes - 1, Math.round((positionsYup[o + 1]! - minY) * invCell)))
+    const iz = Math.max(0, Math.min(gridRes - 1, Math.round((positionsYup[o + 2]! - minZ) * invCell)))
+    const cell = iz * g2 + iy * gridRes + ix
+    avgNormals[cell * 3]! += normalsYup[o]!
+    avgNormals[cell * 3 + 1]! += normalsYup[o + 1]!
+    avgNormals[cell * 3 + 2]! += normalsYup[o + 2]!
+    if (counts[cell]! < 65535) counts[cell]!++
+  }
+
+  for (let c = 0; c < total; c++) {
+    if (counts[c]! === 0) continue
+    const o = c * 3
+    const len = Math.hypot(avgNormals[o]!, avgNormals[o + 1]!, avgNormals[o + 2]!)
+    if (len > 1e-6) {
+      avgNormals[o] = avgNormals[o]! / len
+      avgNormals[o + 1] = avgNormals[o + 1]! / len
+      avgNormals[o + 2] = avgNormals[o + 2]! / len
+    }
+  }
+
+  return { minX, minY, minZ, invCell, gridRes, avgNormals, counts }
+}
+
 function projectDirection(
   dirId: number,
   x: number,
@@ -710,11 +1434,174 @@ function projectDirection(
 }
 
 /**
- * Full post-processing + 10-chart depth-peeled 1024² UV texture atlas bake.
- * Takes TripoSR native-coordinate mesh (+X front, +Y right, +Z up), raw inferred
- * vertex colors, and edge-decontaminated high-res projection photo, returning a
- * Y-up centered & normalized textured mesh ready for Three.js viewing and GLB export.
+ * Dynamic shelf packer that packs active UV charts by their true 3D surface area
+ * and bounding aspect ratio (giving Front-Hero priority texel density) with zero
+ * wasted slots for empty charts.
  */
+function packChartRects(
+  charts: Array<{ id: number; du: number; dv: number; area3D: number; isHero: boolean }>,
+  atlasSize: number,
+  margin: number,
+): Map<number, [number, number, number, number]> {
+  const result = new Map<number, [number, number, number, number]>()
+  if (charts.length === 0) return result
+
+  // Compute desired pixel dimensions at unit scale proportional to sqrt(area3D),
+  // boosting Front-Hero so the primary camera view receives crisp photo resolution.
+  const desired = charts.map((c) => {
+    const aspect = Math.max(0.25, Math.min(4.0, c.du / Math.max(1e-5, c.dv)))
+    const weight = c.isHero ? Math.sqrt(Math.max(1e-6, c.area3D)) * 1.95 : Math.sqrt(Math.max(1e-6, c.area3D))
+    const h = Math.max(0.05, weight / Math.sqrt(aspect))
+    const w = h * aspect
+    return { id: c.id, w, h, isHero: c.isHero }
+  })
+
+  // Sort hero first, then tallest first for tight shelf packing
+  desired.sort((a, b) => {
+    if (a.isHero !== b.isHero) return a.isHero ? -1 : 1
+    return b.h - a.h
+  })
+
+  const pad = margin * 2
+
+  const tryPack = (scale: number): Map<number, [number, number, number, number]> | null => {
+    const placed = new Map<number, [number, number, number, number]>()
+    let curX = 0
+    let curY = 0
+    let shelfH = 0
+
+    for (const item of desired) {
+      const rw = Math.max(pad + 6, Math.ceil(item.w * scale) + pad)
+      const rh = Math.max(pad + 6, Math.ceil(item.h * scale) + pad)
+      if (rw > atlasSize || rh > atlasSize) return null
+      if (curX + rw > atlasSize) {
+        curX = 0
+        curY += shelfH
+        shelfH = 0
+      }
+      if (curY + rh > atlasSize) return null
+      placed.set(item.id, [curX, curY, rw, rh])
+      curX += rw
+      if (rh > shelfH) shelfH = rh
+    }
+    return placed
+  }
+
+  // Binary search maximum uniform scale that packs every chart cleanly inside atlasSize²
+  let lo = 1
+  let hi = atlasSize * 4
+  let best: Map<number, [number, number, number, number]> | null = null
+  for (let it = 0; it < 18; it++) {
+    const mid = 0.5 * (lo + hi)
+    const packed = tryPack(mid)
+    if (packed) {
+      best = packed
+      lo = mid
+    } else {
+      hi = mid
+    }
+  }
+
+  if (best) return best
+
+  // Ultra-defensive grid fallback (never triggered in practice)
+  const cols = Math.ceil(Math.sqrt(charts.length))
+  const rows = Math.ceil(charts.length / cols)
+  const cw = Math.floor(atlasSize / cols)
+  const ch = Math.floor(atlasSize / rows)
+  for (let i = 0; i < charts.length; i++) {
+    const r = Math.floor(i / cols)
+    const col = i % cols
+    result.set(charts[i]!.id, [col * cw, r * ch, cw, ch])
+  }
+  return result
+}
+
+/** Dilate painted RGB texels `passes` pixels outward into gutters; optionally re-normalize normal maps. */
+function dilateAtlasBuffer(
+  buf: Uint8Array,
+  mask: Uint8Array,
+  atlasSize: number,
+  passes: number,
+  renormalizeNormal = false,
+): Uint8Array {
+  let cur: Uint8Array = buf
+  let next: Uint8Array = new Uint8Array(buf.length)
+  let curMask: Uint8Array = Uint8Array.from(mask)
+  let nextMask: Uint8Array = new Uint8Array(mask.length)
+
+  for (let pass = 0; pass < passes; pass++) {
+    next.set(cur)
+    nextMask.set(curMask)
+    let changed = false
+    for (let y = 0; y < atlasSize; y++) {
+      const row = y * atlasSize
+      for (let x = 0; x < atlasSize; x++) {
+        const idx = row + x
+        if (curMask[idx]) continue
+        let r = 0
+        let g = 0
+        let b = 0
+        let cnt = 0
+        if (x > 0 && curMask[idx - 1]) {
+          const o = (idx - 1) * 3
+          r += cur[o]!
+          g += cur[o + 1]!
+          b += cur[o + 2]!
+          cnt++
+        }
+        if (x + 1 < atlasSize && curMask[idx + 1]) {
+          const o = (idx + 1) * 3
+          r += cur[o]!
+          g += cur[o + 1]!
+          b += cur[o + 2]!
+          cnt++
+        }
+        if (y > 0 && curMask[idx - atlasSize]) {
+          const o = (idx - atlasSize) * 3
+          r += cur[o]!
+          g += cur[o + 1]!
+          b += cur[o + 2]!
+          cnt++
+        }
+        if (y + 1 < atlasSize && curMask[idx + atlasSize]) {
+          const o = (idx + atlasSize) * 3
+          r += cur[o]!
+          g += cur[o + 1]!
+          b += cur[o + 2]!
+          cnt++
+        }
+        if (cnt > 0) {
+          const o = idx * 3
+          if (renormalizeNormal) {
+            const nx = (r / cnt) / 127.5 - 1
+            const ny = (g / cnt) / 127.5 - 1
+            const nz = (b / cnt) / 127.5 - 1
+            const len = Math.hypot(nx, ny, nz) || 1
+            next[o] = Math.round(((nx / len) * 0.5 + 0.5) * 255)
+            next[o + 1] = Math.round(((ny / len) * 0.5 + 0.5) * 255)
+            next[o + 2] = Math.round(((nz / len) * 0.5 + 0.5) * 255)
+          } else {
+            next[o] = Math.round(r / cnt)
+            next[o + 1] = Math.round(g / cnt)
+            next[o + 2] = Math.round(b / cnt)
+          }
+          nextMask[idx] = 1
+          changed = true
+        }
+      }
+    }
+    const sB = cur
+    cur = next
+    next = sB
+    const sM = curMask
+    curMask = nextMask
+    nextMask = sM
+    if (!changed) break
+  }
+  return cur
+}
+
 export const EAR_CHROMA_KEEP = 0.3
 
 export type EarZone = [cx: number, cy: number, rx: number, ry: number]
@@ -766,6 +1653,12 @@ export function earWeight(u: number, v: number, zones: EarZone[]): number {
   return w
 }
 
+/**
+ * Full Blender-grade post-processing + PBR texture baking:
+ * optional QEM decimation, multi-FOV alignment, photo delighting, 3D hemispherical AO,
+ * dynamic multi-layer UV atlas packing, tangent-space normal map + VEC4 TANGENTs,
+ * spatially varying ORM map, and y = 0 grounding.
+ */
 export function buildTexturedMesh(params: {
   positionsNative: Float32Array
   indices: Uint32Array
@@ -776,24 +1669,91 @@ export function buildTexturedMesh(params: {
   atlasSize?: number
   camDist?: number
   earZones?: EarZone[]
+  /** Optional target triangle budget for QEM decimation (omit to preserve raw face count) */
+  targetTriangles?: number
+  /** Delight front photo before baking baseColor (default true) */
+  delightPhoto?: boolean
 }): BakedTexturedMesh {
   const {
-    positionsNative,
-    indices,
-    tripoColors,
-    projRgb,
+    projRgb: rawProjRgb,
     projAlpha,
     projSize,
     atlasSize = 1024,
     camDist = 1.9,
     earZones = [],
+    targetTriangles,
+    delightPhoto = true,
   } = params
 
-  const vertCount = positionsNative.length / 3
+  const rawFaceCount = Math.floor(params.indices.length / 3)
+
+  // Compute Y-up transform bounds from the original high-res mesh so high-to-low normal
+  // lookup shares the exact same normalized coordinate frame as the decimated mesh.
+  const rawPos = params.positionsNative
+  const rawIdx = params.indices
+  const rawTripoColors = params.tripoColors
+
+  let hiResNormalHash: HighResNormalHash | null = null
+  let positionsNative = rawPos
+  let indices = rawIdx
+  let tripoColors = rawTripoColors
+
+  if (targetTriangles && targetTriangles > 0 && rawFaceCount > targetTriangles) {
+    const hiNormNative = computeSmoothVertexNormals(rawPos, rawIdx)
+    const hiVertCount = Math.floor(rawPos.length / 3)
+    const hiPosYup = new Float32Array(rawPos.length)
+    const hiNormYup = new Float32Array(hiNormNative.length)
+    let rMinX = Infinity
+    let rMinY = Infinity
+    let rMinZ = Infinity
+    let rMaxX = -Infinity
+    let rMaxY = -Infinity
+    let rMaxZ = -Infinity
+    for (let i = 0; i < hiVertCount; i++) {
+      const o = i * 3
+      const x = rawPos[o + 1]!
+      const y = rawPos[o + 2]!
+      const z = rawPos[o]!
+      hiPosYup[o] = x
+      hiPosYup[o + 1] = y
+      hiPosYup[o + 2] = z
+      hiNormYup[o] = hiNormNative[o + 1]!
+      hiNormYup[o + 1] = hiNormNative[o + 2]!
+      hiNormYup[o + 2] = hiNormNative[o]!
+      if (x < rMinX) rMinX = x
+      if (x > rMaxX) rMaxX = x
+      if (y < rMinY) rMinY = y
+      if (y > rMaxY) rMaxY = y
+      if (z < rMinZ) rMinZ = z
+      if (z > rMaxZ) rMaxZ = z
+    }
+    const rCx = (rMinX + rMaxX) * 0.5
+    const rCz = (rMinZ + rMaxZ) * 0.5
+    const rScale = 1.6 / Math.max(rMaxX - rMinX, rMaxY - rMinY, rMaxZ - rMinZ, 1e-6)
+    for (let i = 0; i < hiVertCount; i++) {
+      const o = i * 3
+      hiPosYup[o] = (hiPosYup[o]! - rCx) * rScale
+      hiPosYup[o + 1] = (hiPosYup[o + 1]! - rMinY) * rScale
+      hiPosYup[o + 2] = (hiPosYup[o + 2]! - rCz) * rScale
+    }
+    hiResNormalHash = buildHighResNormalHash(hiPosYup, hiNormYup, 72)
+
+    const dec = decimateMeshQem({
+      positions: rawPos,
+      indices: rawIdx,
+      colors: rawTripoColors,
+      targetTriangles,
+    })
+    positionsNative = dec.positions
+    indices = dec.indices
+    tripoColors = dec.colors ?? rawTripoColors
+  }
+
+  const vertCount = Math.floor(positionsNative.length / 3)
   const faceCount = Math.floor(indices.length / 3)
   const normalsNative = computeSmoothVertexNormals(positionsNative, indices)
 
-  // 1) Silhouette-IoU front camera alignment
+  // 1) Multi-FOV Silhouette-IoU front camera alignment
   const { u: uFront, v: vFront, iou: alignmentIoU } = alignFrontCamera(
     positionsNative,
     projAlpha,
@@ -801,7 +1761,13 @@ export function buildTexturedMesh(params: {
     camDist,
   )
 
-  // 2) Exact 512² front depth buffer for occlusion gating
+  // 2) Delight front photo for cleaner albedo & build micro-detail + roughness/metallic cues
+  const projRgb = delightPhoto
+    ? delightPhotoRgb(rawProjRgb, projAlpha, projSize, 0.36)
+    : rawProjRgb
+  const detailMaps = buildPhotoDetailMaps(rawProjRgb, projAlpha, projSize)
+
+  // 3) Exact 512² front depth buffer for occlusion gating
   const zRes = 512
   const xDepth = new Float32Array(vertCount)
   for (let i = 0; i < vertCount; i++) xDepth[i] = positionsNative[i * 3]!
@@ -809,6 +1775,8 @@ export function buildTexturedMesh(params: {
 
   const frontVis = new Float32Array(vertCount)
   const photoVerts = new Float32Array(vertCount * 3)
+  const roughVerts = new Float32Array(vertCount)
+  const metalVerts = new Float32Array(vertCount)
   const calWeights = new Float32Array(vertCount)
   const eps = 0.035
 
@@ -830,12 +1798,14 @@ export function buildTexturedMesh(params: {
       photoVerts,
       i * 3,
     )
+    roughVerts[i] = sampleScalarBilinear(detailMaps.roughnessCue, projSize, uFront[i]!, vFront[i]!)
+    metalVerts[i] = sampleScalarBilinear(detailMaps.metallicCue, projSize, uFront[i]!, vFront[i]!)
     const nw = smoothstep(0.15, 0.5, normalsNative[i * 3]!)
     const aw = smoothstep(0.45, 0.85, aSample)
     calWeights[i] = nw * vis * aw
   }
 
-  // 3) Front-to-back color calibration + multi-scale crevice AO
+  // 4) Front-to-back color calibration + harmonic extension + true 3D hemispherical AO
   const calibrated = calibrateTripoColors(tripoColors, photoVerts, calWeights)
   const sideRgb = extendFrontColors(calibrated, photoVerts, calWeights, indices, vertCount)
   const calTripo = new Float32Array(vertCount * 3)
@@ -859,28 +1829,23 @@ export function buildTexturedMesh(params: {
       }
     }
   }
-  const aoVert = computeCreviceAo(positionsNative, indices, normalsNative)
-  const calTripoAo = new Float32Array(vertCount * 3)
+
+  const aoVert = computeHemisphericalAo(positionsNative, indices, normalsNative)
+  const sideRough = extendFrontScalar(roughVerts, calWeights, indices, vertCount, 0.62)
   const fallbackVertColors = new Float32Array(vertCount * 3)
 
   for (let i = 0; i < vertCount; i++) {
     const o = i * 3
     const ao = aoVert[i]!
-    const sideAo = 1 - 0.85 * (1 - ao)
-    const frontAo = 1 - 0.5 * (1 - ao)
-    const tr = clamp01(calTripo[o]! * sideAo)
-    const tg = clamp01(calTripo[o + 1]! * sideAo)
-    const tb = clamp01(calTripo[o + 2]! * sideAo)
-    calTripoAo[o] = tr
-    calTripoAo[o + 1] = tg
-    calTripoAo[o + 2] = tb
+    const vcAo = 0.72 + 0.28 * ao
     const w = calWeights[i]!
-    fallbackVertColors[o] = tr * (1 - w) + clamp01(photoVerts[o]! * frontAo) * w
-    fallbackVertColors[o + 1] = tg * (1 - w) + clamp01(photoVerts[o + 1]! * frontAo) * w
-    fallbackVertColors[o + 2] = tb * (1 - w) + clamp01(photoVerts[o + 2]! * frontAo) * w
+    fallbackVertColors[o] = clamp01((calTripo[o]! * (1 - w) + photoVerts[o]! * w) * vcAo)
+    fallbackVertColors[o + 1] = clamp01((calTripo[o + 1]! * (1 - w) + photoVerts[o + 1]! * w) * vcAo)
+    fallbackVertColors[o + 2] = clamp01((calTripo[o + 2]! * (1 - w) + photoVerts[o + 2]! * w) * vcAo)
   }
 
-  // 4) Rotate to glTF Y-up (+X right, +Y up, +Z front), center, and normalize max extent to 1.6
+  // 5) Rotate to glTF Y-up (+X right, +Y up, +Z front), normalize max extent to 1.6,
+  //    center X/Z at 0, and ground bottom cleanly at y = 0 for Blender's floor plane.
   const posYup = new Float32Array(positionsNative.length)
   const normYup = new Float32Array(normalsNative.length)
   let minX = Infinity
@@ -908,17 +1873,23 @@ export function buildTexturedMesh(params: {
     if (z > maxZ) maxZ = z
   }
   const cx = (minX + maxX) * 0.5
-  const cy = (minY + maxY) * 0.5
   const cz = (minZ + maxZ) * 0.5
   const normScale = 1.6 / Math.max(maxX - minX, maxY - minY, maxZ - minZ, 1e-6)
   for (let i = 0; i < vertCount; i++) {
     const o = i * 3
     posYup[o] = (posYup[o]! - cx) * normScale
-    posYup[o + 1] = (posYup[o + 1]! - cy) * normScale
+    posYup[o + 1] = (posYup[o + 1]! - minY) * normScale
     posYup[o + 2] = (posYup[o + 2]! - cz) * normScale
   }
 
-  // 5) Classify triangles into 10 charts (Front-Hero, -Z Back, and 2-layer depth-peeled ±X, ±Y)
+  // 6) Classify triangles into up to 14 charts:
+  //    0: Front-Hero
+  //    1..2: -Z Back (2-layer peel)
+  //    3..5: +X Right (3-layer peel)
+  //    6..8: -X Left (3-layer peel)
+  //    9..11: +Y Top (3-layer peel)
+  //    12..13: -Y Bottom (2-layer peel)
+  const MAX_CHARTS = 14
   const baseDir = new Uint8Array(faceCount)
   const dirCounts = new Int32Array(6)
 
@@ -966,34 +1937,35 @@ export function buildTexturedMesh(params: {
   }
 
   const chartOfFace = new Uint8Array(faceCount)
-  for (let f = 0; f < faceCount; f++) {
-    const d = baseDir[f]!
-    if (d === 0) chartOfFace[f] = 0
-    else if (d === 1) chartOfFace[f] = 1
-  }
+  const chartToDir = [0, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 5]
+  const dirConfig: Array<{ dir: number; baseChart: number; layers: number }> = [
+    { dir: 1, baseChart: 1, layers: 2 },
+    { dir: 2, baseChart: 3, layers: 3 },
+    { dir: 3, baseChart: 6, layers: 3 },
+    { dir: 4, baseChart: 9, layers: 3 },
+    { dir: 5, baseChart: 12, layers: 2 },
+  ]
 
-  // Depth-peel side/top/bottom charts (dirs 2..5) into Outer + Inner (occluded) sub-charts
-  const dirToOuter = [0, 1, 2, 4, 6, 8]
   const tmpU = new Float32Array(vertCount)
   const tmpV = new Float32Array(vertCount)
   const tmpD = new Float32Array(vertCount)
 
-  for (let d = 2; d <= 5; d++) {
-    const fCnt = dirCounts[d]!
+  for (const cfg of dirConfig) {
+    const fCnt = dirCounts[cfg.dir]!
     if (fCnt === 0) continue
-    const fList = new Int32Array(fCnt)
+    let remaining = new Int32Array(fCnt)
     let fw = 0
     let u0 = Infinity
     let u1 = -Infinity
     let v0 = Infinity
     let v1 = -Infinity
     for (let f = 0; f < faceCount; f++) {
-      if (baseDir[f] !== d) continue
-      fList[fw++] = f
+      if (baseDir[f] !== cfg.dir) continue
+      remaining[fw++] = f
       for (let k = 0; k < 3; k++) {
         const vi = indices[f * 3 + k]!
         const o = vi * 3
-        const [pu, pv, pd] = projectDirection(d, posYup[o]!, posYup[o + 1]!, posYup[o + 2]!)
+        const [pu, pv, pd] = projectDirection(cfg.dir, posYup[o]!, posYup[o + 1]!, posYup[o + 2]!)
         tmpU[vi] = pu
         tmpV[vi] = pv
         tmpD[vi] = pd
@@ -1006,58 +1978,75 @@ export function buildTexturedMesh(params: {
     const invU = 1 / Math.max(1e-6, u1 - u0)
     const invV = 1 / Math.max(1e-6, v1 - v0)
     for (let k = 0; k < fCnt; k++) {
-      const f = fList[k]!
+      const f = remaining[k]!
       for (let j = 0; j < 3; j++) {
         const vi = indices[f * 3 + j]!
         const o = vi * 3
-        const [pu, pv, pd] = projectDirection(d, posYup[o]!, posYup[o + 1]!, posYup[o + 2]!)
+        const [pu, pv, pd] = projectDirection(cfg.dir, posYup[o]!, posYup[o + 1]!, posYup[o + 2]!)
         tmpU[vi] = (pu - u0) * invU
         tmpV[vi] = (pv - v0) * invV
         tmpD[vi] = pd
       }
     }
-    const zb = rasterizeMaxZBuffer(tmpU, tmpV, tmpD, indices, fList, 128)
-    const outerId = dirToOuter[d]!
-    for (let k = 0; k < fCnt; k++) {
-      const f = fList[k]!
-      const ia = indices[f * 3]!
-      const ib = indices[f * 3 + 1]!
-      const ic = indices[f * 3 + 2]!
-      const cu = Math.max(0, Math.min(127, Math.round(((tmpU[ia]! + tmpU[ib]! + tmpU[ic]!) / 3) * 127)))
-      const cv = Math.max(0, Math.min(127, Math.round(((tmpV[ia]! + tmpV[ib]! + tmpV[ic]!) / 3) * 127)))
-      const cd = (tmpD[ia]! + tmpD[ib]! + tmpD[ic]!) / 3
-      chartOfFace[f] = zb[cv * 128 + cu]! - cd > 0.05 ? outerId + 1 : outerId
+
+    for (let layer = 0; layer < cfg.layers && remaining.length > 0; layer++) {
+      const cId = cfg.baseChart + layer
+      if (layer === cfg.layers - 1) {
+        for (let k = 0; k < remaining.length; k++) chartOfFace[remaining[k]!] = cId
+        break
+      }
+      const zb = rasterizeMaxZBuffer(tmpU, tmpV, tmpD, indices, remaining, 128)
+      const nextRem: number[] = []
+      for (let k = 0; k < remaining.length; k++) {
+        const f = remaining[k]!
+        const ia = indices[f * 3]!
+        const ib = indices[f * 3 + 1]!
+        const ic = indices[f * 3 + 2]!
+        const cu = Math.max(0, Math.min(127, Math.round(((tmpU[ia]! + tmpU[ib]! + tmpU[ic]!) / 3) * 127)))
+        const cv = Math.max(0, Math.min(127, Math.round(((tmpV[ia]! + tmpV[ib]! + tmpV[ic]!) / 3) * 127)))
+        const cd = (tmpD[ia]! + tmpD[ib]! + tmpD[ic]!) / 3
+        if (zb[cv * 128 + cu]! - cd > 0.045) {
+          nextRem.push(f)
+        } else {
+          chartOfFace[f] = cId
+        }
+      }
+      remaining = Int32Array.from(nextRem)
     }
   }
 
-  // Scale atlas rects proportionally to atlasSize (designed for 1024²)
-  const s = atlasSize / 1024
-  const rects: Array<[number, number, number, number]> = [
-    [0, 0, Math.round(640 * s), Math.round(640 * s)], // 0: Front-Hero
-    [Math.round(640 * s), 0, atlasSize - Math.round(640 * s), Math.round(384 * s)], // 1: -Z Back
-    [Math.round(640 * s), Math.round(384 * s), Math.round(192 * s), Math.round(320 * s)], // 2: +X Outer
-    [Math.round(832 * s), Math.round(384 * s), atlasSize - Math.round(832 * s), Math.round(320 * s)], // 3: +X Inner
-    [Math.round(640 * s), Math.round(704 * s), Math.round(192 * s), atlasSize - Math.round(704 * s)], // 4: -X Outer
-    [Math.round(832 * s), Math.round(704 * s), atlasSize - Math.round(832 * s), atlasSize - Math.round(704 * s)], // 5: -X Inner
-    [0, Math.round(640 * s), Math.round(320 * s), Math.round(192 * s)], // 6: +Y Outer
-    [0, Math.round(832 * s), Math.round(320 * s), atlasSize - Math.round(832 * s)], // 7: +Y Inner
-    [Math.round(320 * s), Math.round(640 * s), Math.round(320 * s), Math.round(192 * s)], // 8: -Y Outer
-    [Math.round(320 * s), Math.round(832 * s), Math.round(320 * s), atlasSize - Math.round(832 * s)], // 9: -Y Inner
-  ]
-  const chartToDir = [0, 1, 2, 2, 3, 3, 4, 4, 5, 5]
-  const margin = Math.max(3, Math.round(6 * s))
-
-  // Count faces per chart and split vertices per chart
-  const chartFaceCounts = new Int32Array(10)
-  for (let f = 0; f < faceCount; f++) chartFaceCounts[chartOfFace[f]!]!++
+  // 7) Compute per-chart vertex sets, 3D surface areas, UV extents, and pack dynamically
+  const chartFaceCounts = new Int32Array(MAX_CHARTS)
+  const chartAreas = new Float64Array(MAX_CHARTS)
+  for (let f = 0; f < faceCount; f++) {
+    const cId = chartOfFace[f]!
+    chartFaceCounts[cId]!++
+    const a = indices[f * 3]! * 3
+    const b = indices[f * 3 + 1]! * 3
+    const c = indices[f * 3 + 2]! * 3
+    const abx = posYup[b]! - posYup[a]!
+    const aby = posYup[b + 1]! - posYup[a + 1]!
+    const abz = posYup[b + 2]! - posYup[a + 2]!
+    const acx = posYup[c]! - posYup[a]!
+    const acy = posYup[c + 1]! - posYup[a + 1]!
+    const acz = posYup[c + 2]! - posYup[a + 2]!
+    chartAreas[cId]! += 0.5 * Math.hypot(
+      aby * acz - abz * acy,
+      abz * acx - abx * acz,
+      abx * acy - aby * acx,
+    )
+  }
 
   const localMap = new Int32Array(vertCount)
   const chartVertLists: Int32Array[] = []
+  const chartBounds: Array<{ u0: number; u1: number; v0: number; v1: number } | null> = []
+  const activeChartsForPack: Array<{ id: number; du: number; dv: number; area3D: number; isHero: boolean }> = []
   let totalOutVerts = 0
 
-  for (let cId = 0; cId < 10; cId++) {
+  for (let cId = 0; cId < MAX_CHARTS; cId++) {
     if (chartFaceCounts[cId]! === 0) {
       chartVertLists.push(new Int32Array(0))
+      chartBounds.push(null)
       continue
     }
     localMap.fill(-1)
@@ -1070,42 +2059,89 @@ export function buildTexturedMesh(params: {
       }
     }
     const used = new Int32Array(uCnt)
+    const dId = chartToDir[cId]!
+    let u0 = Infinity
+    let u1 = -Infinity
+    let v0 = Infinity
+    let v1 = -Infinity
     for (let vi = 0; vi < vertCount; vi++) {
       const li = localMap[vi]!
-      if (li >= 0) used[li] = vi
+      if (li < 0) continue
+      used[li] = vi
+      let pu: number
+      let pv: number
+      if (dId === 0) {
+        pu = uFront[vi]!
+        pv = vFront[vi]!
+      } else {
+        const o = vi * 3
+        ;[pu, pv] = projectDirection(dId, posYup[o]!, posYup[o + 1]!, posYup[o + 2]!)
+      }
+      if (pu < u0) u0 = pu
+      if (pu > u1) u1 = pu
+      if (pv < v0) v0 = pv
+      if (pv > v1) v1 = pv
     }
     chartVertLists.push(used)
+    chartBounds.push({ u0, u1, v0, v1 })
+    activeChartsForPack.push({
+      id: cId,
+      du: Math.max(1e-4, u1 - u0),
+      dv: Math.max(1e-4, v1 - v0),
+      area3D: chartAreas[cId]!,
+      isHero: cId === 0,
+    })
     totalOutVerts += uCnt
   }
 
+  const s = atlasSize / 1024
+  const margin = Math.max(4, Math.round(7 * s))
+  const packedRects = packChartRects(activeChartsForPack, atlasSize, margin)
+
+  // 8) Build seam-split geometry buffers & UVs FIRST so we can compute exact MikkTSpace tangents
+  //    before rasterizing the tangent-space normal map!
   const outPos = new Float32Array(totalOutVerts * 3)
   const outNorm = new Float32Array(totalOutVerts * 3)
   const outUv = new Float32Array(totalOutVerts * 2)
   const outCol = new Float32Array(totalOutVerts * 3)
   const outIndices = new Uint32Array(indices.length)
 
-  const atlasRgb = new Uint8Array(atlasSize * atlasSize * 3)
-  const atlasMask = new Uint8Array(atlasSize * atlasSize)
-  const atlasZ = new Float32Array(atlasSize * atlasSize)
-  atlasZ.fill(-1e9)
-  const photoSampleTmp = new Float32Array(3)
+  const chartVOffsets = new Int32Array(MAX_CHARTS)
+  const chartPxU: Float32Array[] = new Array(MAX_CHARTS)
+  const chartPxV: Float32Array[] = new Array(MAX_CHARTS)
+  const chartUc: Float32Array[] = new Array(MAX_CHARTS)
+  const chartVc: Float32Array[] = new Array(MAX_CHARTS)
+  const chartDc: Float32Array[] = new Array(MAX_CHARTS)
 
+  const invAtlas = 1 / atlasSize
   let vOffset = 0
-  for (let cId = 0; cId < 10; cId++) {
+
+  for (let cId = 0; cId < MAX_CHARTS; cId++) {
     const used = chartVertLists[cId]!
     const uCnt = used.length
+    chartVOffsets[cId] = vOffset
     if (uCnt === 0) continue
+
+    const rect = packedRects.get(cId)!
+    const bounds = chartBounds[cId]!
+    const [rx, ry, rw, rh] = rect
+    const dId = chartToDir[cId]!
 
     localMap.fill(-1)
     const uc = new Float32Array(uCnt)
     const vc = new Float32Array(uCnt)
     const dc = new Float32Array(uCnt)
-    const dId = chartToDir[cId]!
+    const pxU = new Float32Array(uCnt)
+    const pxV = new Float32Array(uCnt)
 
-    let u0 = Infinity
-    let u1 = -Infinity
-    let v0 = Infinity
-    let v1 = -Infinity
+    const uwAvail = Math.max(1, rw - 2 * margin)
+    const uhAvail = Math.max(1, rh - 2 * margin)
+    const sc = Math.min(
+      uwAvail / Math.max(1e-6, bounds.u1 - bounds.u0),
+      uhAvail / Math.max(1e-6, bounds.v1 - bounds.v0),
+    )
+    const ox = rx + margin + (uwAvail - (bounds.u1 - bounds.u0) * sc) * 0.5
+    const oy = ry + margin + (uhAvail - (bounds.v1 - bounds.v0) * sc) * 0.5
 
     for (let li = 0; li < uCnt; li++) {
       const vi = used[li]!
@@ -1135,25 +2171,8 @@ export function buildTexturedMesh(params: {
       uc[li] = pu
       vc[li] = pv
       dc[li] = pd
-      if (pu < u0) u0 = pu
-      if (pu > u1) u1 = pu
-      if (pv < v0) v0 = pv
-      if (pv > v1) v1 = pv
-    }
-
-    const [rx, ry, rw, rh] = rects[cId]!
-    const uwAvail = Math.max(1, rw - 2 * margin)
-    const uhAvail = Math.max(1, rh - 2 * margin)
-    const sc = Math.min(uwAvail / Math.max(1e-6, u1 - u0), uhAvail / Math.max(1e-6, v1 - v0))
-    const ox = rx + margin + (uwAvail - (u1 - u0) * sc) * 0.5
-    const oy = ry + margin + (uhAvail - (v1 - v0) * sc) * 0.5
-
-    const pxU = new Float32Array(uCnt)
-    const pxV = new Float32Array(uCnt)
-    const invAtlas = 1 / atlasSize
-    for (let li = 0; li < uCnt; li++) {
-      const x = ox + (uc[li]! - u0) * sc
-      const y = oy + (vc[li]! - v0) * sc
+      const x = ox + (pu - bounds.u0) * sc
+      const y = oy + (pv - bounds.v0) * sc
       pxU[li] = x
       pxV[li] = y
       const uo = (vOffset + li) * 2
@@ -1161,20 +2180,74 @@ export function buildTexturedMesh(params: {
       outUv[uo + 1] = y * invAtlas
     }
 
-    // Rasterize all triangles of this chart into the atlas
+    for (let f = 0; f < faceCount; f++) {
+      if (chartOfFace[f] !== cId) continue
+      outIndices[f * 3] = vOffset + localMap[indices[f * 3]!]!
+      outIndices[f * 3 + 1] = vOffset + localMap[indices[f * 3 + 1]!]!
+      outIndices[f * 3 + 2] = vOffset + localMap[indices[f * 3 + 2]!]!
+    }
+
+    chartPxU[cId] = pxU
+    chartPxV[cId] = pxV
+    chartUc[cId] = uc
+    chartVc[cId] = vc
+    chartDc[cId] = dc
+    vOffset += uCnt
+  }
+
+  // Exact glTF 2.0 vertex tangents for normal-map encoding and export
+  const outTangents = computeVertexTangents(outPos, outNorm, outUv, outIndices)
+
+  // 9) Rasterize all 3 PBR maps simultaneously:
+  //    - atlasRgb: delighted baseColor (no destructive AO baked in!)
+  //    - normalRgb: tangent-space normal map (high-to-low geo + photo micro-detail)
+  //    - ormRgb: R = Hemispherical AO, G = Roughness, B = Metallic
+  const pixelCount = atlasSize * atlasSize
+  const atlasRgb = new Uint8Array(pixelCount * 3)
+  const normalRgb = new Uint8Array(pixelCount * 3)
+  const ormRgb = new Uint8Array(pixelCount * 3)
+  // Initialize neutral tangent-space normal (128, 128, 255) & neutral ORM (255, 148, 0)
+  for (let i = 0; i < pixelCount; i++) {
+    const o = i * 3
+    normalRgb[o] = 128
+    normalRgb[o + 1] = 128
+    normalRgb[o + 2] = 255
+    ormRgb[o] = 255
+    ormRgb[o + 1] = 148
+    ormRgb[o + 2] = 0
+  }
+
+  const atlasMask = new Uint8Array(pixelCount)
+  const atlasZ = new Float32Array(pixelCount)
+  atlasZ.fill(-1e9)
+  const photoSampleTmp = new Float32Array(3)
+  const PHOTO_RELIEF_STRENGTH = 0.24
+
+  for (let cId = 0; cId < MAX_CHARTS; cId++) {
+    const used = chartVertLists[cId]!
+    if (used.length === 0) continue
+
+    const [rx, ry, rw, rh] = packedRects.get(cId)!
     const maxRx = rx + rw - 1
     const maxRy = ry + rh - 1
+    const pxU = chartPxU[cId]!
+    const pxV = chartPxV[cId]!
+    const uc = chartUc[cId]!
+    const vc = chartVc[cId]!
+    const dc = chartDc[cId]!
+    const baseOff = chartVOffsets[cId]!
+
     for (let f = 0; f < faceCount; f++) {
       if (chartOfFace[f] !== cId) continue
       const ga = indices[f * 3]!
       const gb = indices[f * 3 + 1]!
       const gc = indices[f * 3 + 2]!
-      const la = localMap[ga]!
-      const lb = localMap[gb]!
-      const lc = localMap[gc]!
-      outIndices[f * 3] = vOffset + la
-      outIndices[f * 3 + 1] = vOffset + lb
-      outIndices[f * 3 + 2] = vOffset + lc
+      const oa = outIndices[f * 3]!
+      const ob = outIndices[f * 3 + 1]!
+      const oc = outIndices[f * 3 + 2]!
+      const la = oa - baseOff
+      const lb = ob - baseOff
+      const lc = oc - baseOff
 
       const x0 = pxU[la]!
       const y0 = pxV[la]!
@@ -1195,25 +2268,62 @@ export function buildTexturedMesh(params: {
       const minY = Math.max(ry, Math.floor(Math.min(y0, y1, y2)))
       const maxY = Math.min(maxRy, Math.ceil(Math.max(y0, y1, y2)))
 
-      const tr0 = calTripoAo[ga * 3]!
-      const tg0 = calTripoAo[ga * 3 + 1]!
-      const tb0 = calTripoAo[ga * 3 + 2]!
-      const tr1 = calTripoAo[gb * 3]!
-      const tg1 = calTripoAo[gb * 3 + 1]!
-      const tb1 = calTripoAo[gb * 3 + 2]!
-      const tr2 = calTripoAo[gc * 3]!
-      const tg2 = calTripoAo[gc * 3 + 1]!
-      const tb2 = calTripoAo[gc * 3 + 2]!
+      const tr0 = calTripo[ga * 3]!
+      const tg0 = calTripo[ga * 3 + 1]!
+      const tb0 = calTripo[ga * 3 + 2]!
+      const tr1 = calTripo[gb * 3]!
+      const tg1 = calTripo[gb * 3 + 1]!
+      const tb1 = calTripo[gb * 3 + 2]!
+      const tr2 = calTripo[gc * 3]!
+      const tg2 = calTripo[gc * 3 + 1]!
+      const tb2 = calTripo[gc * 3 + 2]!
 
+      const px0 = posYup[ga * 3]!
+      const py0 = posYup[ga * 3 + 1]!
+      const pz0 = posYup[ga * 3 + 2]!
+      const px1 = posYup[gb * 3]!
+      const py1 = posYup[gb * 3 + 1]!
+      const pz1 = posYup[gb * 3 + 2]!
+      const px2 = posYup[gc * 3]!
+      const py2 = posYup[gc * 3 + 1]!
+      const pz2 = posYup[gc * 3 + 2]!
+
+      const nx0 = normYup[ga * 3]!
+      const ny0 = normYup[ga * 3 + 1]!
       const nz0 = normYup[ga * 3 + 2]!
+      const nx1 = normYup[gb * 3]!
+      const ny1 = normYup[gb * 3 + 1]!
       const nz1 = normYup[gb * 3 + 2]!
+      const nx2 = normYup[gc * 3]!
+      const ny2 = normYup[gc * 3 + 1]!
       const nz2 = normYup[gc * 3 + 2]!
+
+      const tx0 = outTangents[oa * 4]!
+      const ty0 = outTangents[oa * 4 + 1]!
+      const tz0 = outTangents[oa * 4 + 2]!
+      const tw0 = outTangents[oa * 4 + 3]!
+      const tx1 = outTangents[ob * 4]!
+      const ty1 = outTangents[ob * 4 + 1]!
+      const tz1 = outTangents[ob * 4 + 2]!
+      const tw1 = outTangents[ob * 4 + 3]!
+      const tx2 = outTangents[oc * 4]!
+      const ty2 = outTangents[oc * 4 + 1]!
+      const tz2 = outTangents[oc * 4 + 2]!
+      const tw2 = outTangents[oc * 4 + 3]!
+
       const vis0 = frontVis[ga]!
       const vis1 = frontVis[gb]!
       const vis2 = frontVis[gc]!
       const ao0 = aoVert[ga]!
       const ao1 = aoVert[gb]!
       const ao2 = aoVert[gc]!
+      const sr0 = sideRough[ga]!
+      const sr1 = sideRough[gb]!
+      const sr2 = sideRough[gc]!
+      const mt0 = metalVerts[ga]!
+      const mt1 = metalVerts[gb]!
+      const mt2 = metalVerts[gc]!
+
       const uf0 = uc[la]!
       const vf0 = vc[la]!
       const uf1 = uc[lb]!
@@ -1252,6 +2362,69 @@ export function buildTexturedMesh(params: {
           let g = w0 * tg0 + w1 * tg1 + w2 * tg2
           let b = w0 * tb0 + w1 * tb1 + w2 * tb2
 
+          const aoP = clamp01(w0 * ao0 + w1 * ao1 + w2 * ao2)
+          let roughP = Math.max(0.28, Math.min(0.88, w0 * sr0 + w1 * sr1 + w2 * sr2 + (1 - aoP) * 0.14))
+          let metalP = clamp01(w0 * mt0 + w1 * mt1 + w2 * mt2) * 0.2
+
+          // Interpolated low-poly normal & tangent frame
+          let nLowX = w0 * nx0 + w1 * nx1 + w2 * nx2
+          let nLowY = w0 * ny0 + w1 * ny1 + w2 * ny2
+          let nLowZ = w0 * nz0 + w1 * nz1 + w2 * nz2
+          const nLowLen = Math.hypot(nLowX, nLowY, nLowZ) || 1
+          nLowX /= nLowLen
+          nLowY /= nLowLen
+          nLowZ /= nLowLen
+
+          let tX = w0 * tx0 + w1 * tx1 + w2 * tx2
+          let tY = w0 * ty0 + w1 * ty1 + w2 * ty2
+          let tZ = w0 * tz0 + w1 * tz1 + w2 * tz2
+          const ndt = nLowX * tX + nLowY * tY + nLowZ * tZ
+          tX -= nLowX * ndt
+          tY -= nLowY * ndt
+          tZ -= nLowZ * ndt
+          const tLen = Math.hypot(tX, tY, tZ)
+          if (tLen > 1e-6) {
+            tX /= tLen
+            tY /= tLen
+            tZ /= tLen
+          } else {
+            tX = 1
+            tY = 0
+            tZ = 0
+          }
+          const tW = w0 * tw0 + w1 * tw1 + w2 * tw2 < 0 ? -1 : 1
+          const bX = (nLowY * tZ - nLowZ * tY) * tW
+          const bY = (nLowZ * tX - nLowX * tZ) * tW
+          const bZ = (nLowX * tY - nLowY * tX) * tW
+
+          // Start target world normal from low-poly normal, then blend pre-decimation 256³ normal
+          let nwX = nLowX
+          let nwY = nLowY
+          let nwZ = nLowZ
+
+          if (hiResNormalHash) {
+            const wx = w0 * px0 + w1 * px1 + w2 * px2
+            const wy = w0 * py0 + w1 * py1 + w2 * py2
+            const wz = w0 * pz0 + w1 * pz1 + w2 * pz2
+            const hRes = hiResNormalHash.gridRes
+            const ix = Math.max(0, Math.min(hRes - 1, Math.round((wx - hiResNormalHash.minX) * hiResNormalHash.invCell)))
+            const iy = Math.max(0, Math.min(hRes - 1, Math.round((wy - hiResNormalHash.minY) * hiResNormalHash.invCell)))
+            const iz = Math.max(0, Math.min(hRes - 1, Math.round((wz - hiResNormalHash.minZ) * hiResNormalHash.invCell)))
+            const cell = iz * hRes * hRes + iy * hRes + ix
+            if (hiResNormalHash.counts[cell]! > 0) {
+              const hnX = hiResNormalHash.avgNormals[cell * 3]!
+              const hnY = hiResNormalHash.avgNormals[cell * 3 + 1]!
+              const hnZ = hiResNormalHash.avgNormals[cell * 3 + 2]!
+              const agree = hnX * nLowX + hnY * nLowY + hnZ * nLowZ
+              if (agree > 0.55) {
+                const hiMix = 0.65 * smoothstep(0.55, 0.85, agree)
+                nwX = nwX * (1 - hiMix) + hnX * hiMix
+                nwY = nwY * (1 - hiMix) + hnY * hiMix
+                nwZ = nwZ * (1 - hiMix) + hnZ * hiMix
+              }
+            }
+          }
+
           if (cId === 0) {
             const puF = w0 * uf0 + w1 * uf1 + w2 * uf2
             const pvF = w0 * vf0 + w1 * vf1 + w2 * vf2
@@ -1264,18 +2437,44 @@ export function buildTexturedMesh(params: {
               photoSampleTmp,
               0,
             )
-            const nzP = w0 * nz0 + w1 * nz1 + w2 * nz2
             const visP = w0 * vis0 + w1 * vis1 + w2 * vis2
-            const aoP = w0 * ao0 + w1 * ao1 + w2 * ao2
-            const frontAo = 1 - 0.5 * (1 - aoP)
-            const blend = smoothstep(0.15, 0.45, nzP) * visP * smoothstep(0.4, 0.8, aP)
-            const pr = clamp01(photoSampleTmp[0]! * frontAo)
-            const pg = clamp01(photoSampleTmp[1]! * frontAo)
-            const pb = clamp01(photoSampleTmp[2]! * frontAo)
-            r = r * (1 - blend) + pr * blend
-            g = g * (1 - blend) + pg * blend
-            b = b * (1 - blend) + pb * blend
+            const blend = smoothstep(0.15, 0.45, nLowZ) * visP * smoothstep(0.4, 0.8, aP)
+
+            // Clean delighted albedo (no baked shadow/AO double-darkening!)
+            r = r * (1 - blend) + photoSampleTmp[0]! * blend
+            g = g * (1 - blend) + photoSampleTmp[1]! * blend
+            b = b * (1 - blend) + photoSampleTmp[2]! * blend
+
+            // Spatially varying front PBR roughness & metallic
+            const photoRough = sampleScalarBilinear(detailMaps.roughnessCue, projSize, puF, pvF)
+            const photoMetal = sampleScalarBilinear(detailMaps.metallicCue, projSize, puF, pvF)
+            roughP = roughP * (1 - blend) + Math.max(0.26, Math.min(0.88, photoRough + (1 - aoP) * 0.1)) * blend
+            metalP = metalP * (1 - blend) + photoMetal * blend
+
+            // Photo micro-relief normal perturbation in front camera plane (+X right, -Y down)
+            if (blend > 0.05) {
+              const pgx = sampleScalarBilinear(detailMaps.gradX, projSize, puF, pvF)
+              const pgy = sampleScalarBilinear(detailMaps.gradY, projSize, puF, pvF)
+              const pStrength = PHOTO_RELIEF_STRENGTH * blend * smoothstep(0.25, 0.6, nLowZ)
+              nwX -= pgx * pStrength
+              nwY += pgy * pStrength
+            }
           }
+
+          const nwLen = Math.hypot(nwX, nwY, nwZ) || 1
+          nwX /= nwLen
+          nwY /= nwLen
+          nwZ /= nwLen
+
+          // Encode world target normal into MikkTSpace tangent space (T, B, N)
+          let tsX = nwX * tX + nwY * tY + nwZ * tZ
+          let tsY = nwX * bX + nwY * bY + nwZ * bZ
+          let tsZ = nwX * nLowX + nwY * nLowY + nwZ * nLowZ
+          if (tsZ < 0.15) tsZ = 0.15
+          const tsLen = Math.hypot(tsX, tsY, tsZ) || 1
+          tsX /= tsLen
+          tsY /= tsLen
+          tsZ /= tsLen
 
           atlasZ[pIdx] = dv
           atlasMask[pIdx] = 1
@@ -1283,95 +2482,48 @@ export function buildTexturedMesh(params: {
           atlasRgb[po] = Math.round(clamp01(r) * 255)
           atlasRgb[po + 1] = Math.round(clamp01(g) * 255)
           atlasRgb[po + 2] = Math.round(clamp01(b) * 255)
+
+          normalRgb[po] = Math.round((tsX * 0.5 + 0.5) * 255)
+          normalRgb[po + 1] = Math.round((tsY * 0.5 + 0.5) * 255)
+          normalRgb[po + 2] = Math.round((tsZ * 0.5 + 0.5) * 255)
+
+          ormRgb[po] = Math.round(clamp01(aoP) * 255)
+          ormRgb[po + 1] = Math.round(clamp01(roughP) * 255)
+          ormRgb[po + 2] = Math.round(clamp01(metalP) * 255)
         }
       }
     }
-
-    vOffset += uCnt
   }
 
-  // 6) Dilate painted pixels 6px outward into unpainted gutters (zero mipmap/seam bleed!)
-  let curRgb = atlasRgb
-  let nextRgb = new Uint8Array(atlasRgb.length)
-  let curMask = atlasMask
-  let nextMask = new Uint8Array(atlasMask.length)
-  for (let pass = 0; pass < 6; pass++) {
-    nextRgb.set(curRgb)
-    nextMask.set(curMask)
-    let changed = false
-    for (let y = 0; y < atlasSize; y++) {
-      const row = y * atlasSize
-      for (let x = 0; x < atlasSize; x++) {
-        const idx = row + x
-        if (curMask[idx]) continue
-        let r = 0
-        let g = 0
-        let b = 0
-        let cnt = 0
-        if (x > 0 && curMask[idx - 1]) {
-          const o = (idx - 1) * 3
-          r += curRgb[o]!
-          g += curRgb[o + 1]!
-          b += curRgb[o + 2]!
-          cnt++
-        }
-        if (x + 1 < atlasSize && curMask[idx + 1]) {
-          const o = (idx + 1) * 3
-          r += curRgb[o]!
-          g += curRgb[o + 1]!
-          b += curRgb[o + 2]!
-          cnt++
-        }
-        if (y > 0 && curMask[idx - atlasSize]) {
-          const o = (idx - atlasSize) * 3
-          r += curRgb[o]!
-          g += curRgb[o + 1]!
-          b += curRgb[o + 2]!
-          cnt++
-        }
-        if (y + 1 < atlasSize && curMask[idx + atlasSize]) {
-          const o = (idx + atlasSize) * 3
-          r += curRgb[o]!
-          g += curRgb[o + 1]!
-          b += curRgb[o + 2]!
-          cnt++
-        }
-        if (cnt > 0) {
-          const o = idx * 3
-          nextRgb[o] = Math.round(r / cnt)
-          nextRgb[o + 1] = Math.round(g / cnt)
-          nextRgb[o + 2] = Math.round(b / cnt)
-          nextMask[idx] = 1
-          changed = true
-        }
-      }
+  // 10) Dilate all 3 PBR maps 8px outward into gutters so mipmaps never bleed seams
+  const gutterPasses = Math.max(6, Math.round(8 * s))
+  const finalAlbedo = dilateAtlasBuffer(atlasRgb, atlasMask, atlasSize, gutterPasses, false)
+  const finalNormal = dilateAtlasBuffer(normalRgb, atlasMask, atlasSize, gutterPasses, true)
+  const finalOrm = dilateAtlasBuffer(ormRgb, atlasMask, atlasSize, gutterPasses, false)
+
+  const packRgba = (rgb: Uint8Array): Uint8Array => {
+    const rgba = new Uint8Array(pixelCount * 4)
+    for (let i = 0; i < pixelCount; i++) {
+      rgba[i * 4] = rgb[i * 3]!
+      rgba[i * 4 + 1] = rgb[i * 3 + 1]!
+      rgba[i * 4 + 2] = rgb[i * 3 + 2]!
+      rgba[i * 4 + 3] = 255
     }
-    const sr = curRgb
-    curRgb = nextRgb
-    nextRgb = sr
-    const sm = curMask
-    curMask = nextMask
-    nextMask = sm
-    if (!changed) break
-  }
-
-  // Pack RGBA buffer for Three.js DataTexture & HTMLCanvasElement JPEG encoding
-  const atlasRgba = new Uint8Array(atlasSize * atlasSize * 4)
-  for (let i = 0; i < atlasSize * atlasSize; i++) {
-    atlasRgba[i * 4] = curRgb[i * 3]!
-    atlasRgba[i * 4 + 1] = curRgb[i * 3 + 1]!
-    atlasRgba[i * 4 + 2] = curRgb[i * 3 + 2]!
-    atlasRgba[i * 4 + 3] = 255
+    return rgba
   }
 
   return {
     positions: outPos,
     normals: outNorm,
+    tangents: outTangents,
     uvs: outUv,
     colors: outCol,
     indices: outIndices,
-    atlasRgba,
+    atlasRgba: packRgba(finalAlbedo),
+    normalRgba: packRgba(finalNormal),
+    ormRgba: packRgba(finalOrm),
     atlasSize,
     alignmentIoU,
+    rawTriangleCount: rawFaceCount,
   }
 }
