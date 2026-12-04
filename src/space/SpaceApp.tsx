@@ -23,6 +23,7 @@ import {
   type UploadedBatchSummary,
 } from './videoIngest'
 import {
+  type DetectedHeroCamera,
   isPlyOpenGlYUp,
   parsePlyCameraMeta,
   parsePlyVertexCount,
@@ -242,6 +243,8 @@ export default function SpaceApp({ profile, onSwitchToPhoto }: SpaceAppProps) {
               heroPosition: camMeta?.heroPosition,
               heroLookTarget: camMeta?.heroLookTarget,
               baselineRatio: camMeta?.baselineRatio,
+              heroAspect: camMeta?.heroAspect,
+              crispSplats: Boolean(camMeta),
             }
           })
           setSceneMeta({
@@ -548,6 +551,11 @@ export default function SpaceApp({ profile, onSwitchToPhoto }: SpaceAppProps) {
     )
   }, [])
 
+  const handleCameraDetected = useCallback((camera: DetectedHeroCamera) => {
+    setNavMode(recommendedNavModeForBaseline(camera.baselineRatio))
+    setStatusToast('Saved 3DGS space loaded with its original Hero viewpoint.')
+  }, [])
+
   const handleViewerError = useCallback((message: string) => {
     setError(message)
     setPhase('error')
@@ -809,6 +817,7 @@ export default function SpaceApp({ profile, onSwitchToPhoto }: SpaceAppProps) {
             onError={handleViewerError}
             onAutoTourStop={() => setAutoTour(false)}
             onTeleportNotice={(m) => setStatusToast(m)}
+            onCameraDetected={handleCameraDetected}
           />
 
           <header className="explore-bar">

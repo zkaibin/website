@@ -3,6 +3,9 @@ import assert from 'node:assert/strict'
 import { synthesizeHeroBackgroundLayer } from '../src/space/heroDisocclusionFill'
 import {
   buildAlignedSceneGeometry,
+  cameraAnchorsFromMeta,
+  parsePlyCameraMeta,
+  parsePlyVertexCount,
   StreamingDisocclusionAccumulator,
 } from '../src/space/depthViewsToGaussianPly'
 import { buildHeroTearMask } from '../src/space/heroDepthRefine'
@@ -129,5 +132,60 @@ describe('Hero background disocclusion synthesis', () => {
     assert.ok(acc.stats.synthesizedBackground > 50, 'Expected synthesized background surfels to populate single-view accumulator')
     const hybrid = acc.finalizeHybridPly()
     assert.ok(hybrid.splatCount > 50, 'Expected single-view hybrid PLY to contain background disocclusion splats instead of 1 sentinel')
+  })
+
+  it('exports Hero surfels plus three invisible camera anchors that round-trip the Hero framing', () => {
+    const w = 16
+    const h = 16
+    const hw = w * h
+    const depths = new Float32Array(hw).fill(2.5)
+    const heroRgba = new Uint8ClampedArray(hw * 4).fill(180)
+    const confidences = new Float32Array(hw).fill(4.0)
+    const extrinsics = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0])
+    const intrinsics = new Float32Array([16, 0, 8, 0, 16, 8, 0, 0, 1])
+    const geo = buildAlignedSceneGeometry({
+      numViews: 1,
+      da3Width: w,
+      da3Height: h,
+      depths,
+      confidences,
+      extrinsics,
+      intrinsics,
+      heroDepth: depths,
+      heroDepthWidth: w,
+      heroDepthHeight: h,
+    })
+    const acc = new StreamingDisocclusionAccumulator({
+      geometry: geo,
+      heroDepth: depths,
+      heroTearMask: buildHeroTearMask(depths, w, h, 1.12),
+      heroWidth: w,
+      heroHeight: h,
+      maxSplats: 10_000,
+      use2DGS: true,
+    })
+    const exported = acc.buildPure2DgsExportPly({
+      heroRgba,
+      heroRgbWidth: w,
+      heroRgbHeight: h,
+      maxExportSplats: 10_000,
+    })
+    assert.equal(parsePlyVertexCount(exported.plyBytes), exported.splatCount + 3)
+
+    const meta = parsePlyCameraMeta(exported.plyBytes)
+    assert.ok(meta?.heroPosition)
+    assert.ok(meta?.heroLookTarget)
+    assert.equal(meta?.heroAspect, 1)
+
+    const anchors = cameraAnchorsFromMeta({
+      heroPosition: geo.heroPosition,
+      heroLookTarget: geo.heroLookTarget,
+      heroFovY: geo.heroFovY,
+      heroAspect: 1,
+      baselineRatio: geo.baselineRatio,
+    })
+    assert.deepEqual(anchors.map((a) => a.role), [0, 1, 2])
+    assert.deepEqual(anchors[0]!.position, geo.heroPosition)
+    assert.deepEqual(anchors[1]!.position, geo.heroLookTarget)
   })
 })

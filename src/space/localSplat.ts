@@ -800,8 +800,8 @@ export async function generateLocalSplat(
       allowGrazingDiscard: accumulator.stats.wideAngleBackup > 500,
     }
 
-    const exportMaxEdge = profile.isIOS ? 512 : 768
-    const exportMaxSplats = profile.isIOS ? 220_000 : 420_000
+    const exportMaxEdge = profile.isIOS ? 640 : 1024
+    const exportMaxSplats = profile.isIOS ? 320_000 : 1_200_000
     const buildExportPly = () => {
       const { rgba, width, height } = extractCanvasRgba(
         heroCanvasForSurface,
