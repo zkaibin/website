@@ -177,15 +177,18 @@ ctx.onmessage = async (ev: MessageEvent<DepthWorkerRequest>) => {
   const { rgba, width, height, profile, preferredTier } = ev.data
   const tiers: QualityTier[] =
     preferredTier === 'quality' ? ['quality', 'fallback'] : ['fallback']
+  const preferredDevice = pickDevice(profile)
+  const devicesToTry: Array<'webgpu' | 'wasm'> =
+    preferredDevice === 'webgpu' ? ['webgpu', 'wasm'] : ['wasm']
 
   let lastError: unknown
   for (const tier of tiers) {
     const cfg = MODELS[tier]
-    const device = pickDevice(profile)
-    let pipe: DepthEstimationPipeline | null = null
+    for (const device of devicesToTry) {
+      let pipe: DepthEstimationPipeline | null = null
 
-    try {
-      postStage('depth:load', `${cfg.label} (~${cfg.approxMb} MB)`, device)
+      try {
+        postStage('depth:load', `${cfg.label} (~${cfg.approxMb} MB)`, device)
       postProgress({
         stage: 'download',
         progress: 2,
@@ -388,15 +391,16 @@ ctx.onmessage = async (ev: MessageEvent<DepthWorkerRequest>) => {
       }
       ctx.postMessage({ type: 'result', result }, [outDepth.buffer])
       return
-    } catch (err) {
-      lastError = err
-      try {
-        await pipe?.dispose?.()
-      } catch {
-        /* ignore */
+      } catch (err) {
+        lastError = err
+        try {
+          await pipe?.dispose?.()
+        } catch {
+          /* ignore */
+        }
+        pipe = null
+        await settleMemory(profile.isIOS || profile.isMobile, profile.isIOS ? 80 : 16)
       }
-      pipe = null
-      await settleMemory(profile.isIOS || profile.isMobile, profile.isIOS ? 80 : 16)
     }
   }
 

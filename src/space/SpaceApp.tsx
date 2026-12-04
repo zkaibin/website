@@ -82,6 +82,7 @@ export default function SpaceApp({ profile, onSwitchToPhoto }: SpaceAppProps) {
   const [exportingSpz, setExportingSpz] = useState(false)
   const [savingPng, setSavingPng] = useState(false)
   const [statusToast, setStatusToast] = useState<string | null>(null)
+  const [reconError, setReconError] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
 
   const abortRef = useRef<AbortController | null>(null)
@@ -141,6 +142,7 @@ export default function SpaceApp({ profile, onSwitchToPhoto }: SpaceAppProps) {
     })
     setSceneMeta(null)
     setAutoTour(false)
+    setReconError(null)
     setError(null)
     setPhase('landing')
   }, [clearKeyframes, releaseSceneSourceCanvas])
@@ -179,6 +181,7 @@ export default function SpaceApp({ profile, onSwitchToPhoto }: SpaceAppProps) {
 
       clearKeyframes()
       setError(null)
+      setReconError(null)
       setStatusToast(null)
       setPhase('extracting')
       setProgress({
@@ -397,6 +400,7 @@ export default function SpaceApp({ profile, onSwitchToPhoto }: SpaceAppProps) {
       label: `Preparing Hero-anchored on-device 3D Space (~${localSpaceModelApproxMb()} MB first visit)…`,
     })
     setStatusToast(null)
+    setReconError(null)
 
     try {
       const result = await generateLocalSplat(keyframes, profile, {
@@ -471,7 +475,7 @@ export default function SpaceApp({ profile, onSwitchToPhoto }: SpaceAppProps) {
           ? err.message
           : 'On-device 3DGS reconstruction failed.'
       setPhase('review')
-      setStatusToast(msg)
+      setReconError(msg)
     } finally {
       if (abortRef.current === ac) abortRef.current = null
     }
@@ -653,6 +657,20 @@ export default function SpaceApp({ profile, onSwitchToPhoto }: SpaceAppProps) {
 
             {batchInfo?.notice && (
               <div className="space-notice">{batchInfo.notice}</div>
+            )}
+
+            {reconError && (
+              <div className="space-notice is-warn" role="alert">
+                <strong>On-device 3D Space error:</strong> {reconError}{' '}
+                <button
+                  type="button"
+                  className="space-thumb-remove"
+                  onClick={() => setReconError(null)}
+                  aria-label="Dismiss error"
+                >
+                  ×
+                </button>
+              </div>
             )}
 
             {statusToast && (

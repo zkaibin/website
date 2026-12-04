@@ -5,8 +5,13 @@
  *
  * Predicts pose-consistent multi-view depth, geometric confidence, camera
  * extrinsics (w2c), and camera intrinsics (K) in a single forward pass with
- * zero uploads and zero cloud quota limits. Terminated immediately afterward
- * by `runIsolatedWorker` so iOS Safari / WebKit reclaims 100% of WASM memory
+ * zero uploads and zero cloud quota limits.
+ *
+ * Runs full end-to-end (create + run + GPU readback + output validation)
+ * fallback from WebGPU to WASM so desktop browsers whose WebGPU driver rejects
+ * DA3's Resize/Einsum/ScatterND shaders or buffer sizes automatically recover
+ * on local WASM without failing. Terminated immediately afterward by
+ * `runIsolatedWorker` so iOS Safari / WebKit reclaims 100% of WASM memory
  * before Spark initializes WebGL2.
  */
 
@@ -16,6 +21,13 @@ import {
   computeSafeAttentionChunks,
   rewriteAttentionQChunks,
 } from '../lib/onnxAttentionChunker'
+import {
+  buildDa3ExecutionAttempts,
+  readOrtFloat32Tensor,
+  validateDa3Outputs,
+  type Da3RawOutputs,
+  type OrtTensorLike,
+} from '../space/da3Execution'
 
 export interface Da3SpaceProgress {
   stage: 'download' | 'load' | 'infer' | 'hero-depth' | 'synthesize' | 'done'
@@ -141,19 +153,19 @@ ctx.onmessage = async (ev: MessageEvent<Da3SpaceWorkerRequest>) => {
     )
 
     // Rewrite unfused ViT MatMul->Softmax->MatMul attention blocks into Q-chunks
-    // so higher-resolution multi-view inference fits safely inside iPhone Safari RAM.
-    let onnxBytes: Uint8Array | null = rawOnnxBytes
+    // so multi-view attention fits inside both iPhone Safari RAM and WebGPU buffer caps.
+    let chunkedOnnxBytes: Uint8Array | null = null
     let rewrittenBlocks = 0
     let activeChunks = 1
     try {
       const rewritten = rewriteAttentionQChunks(rawOnnxBytes, targetChunks)
       if (rewritten.rewrittenBlocks > 0) {
-        onnxBytes = rewritten.bytes
+        chunkedOnnxBytes = rewritten.bytes
         rewrittenBlocks = rewritten.rewrittenBlocks
         activeChunks = rewritten.numChunks
       }
     } catch {
-      onnxBytes = rawOnnxBytes
+      chunkedOnnxBytes = null
       rewrittenBlocks = 0
       activeChunks = 1
     }
@@ -178,18 +190,6 @@ ctx.onmessage = async (ev: MessageEvent<Da3SpaceWorkerRequest>) => {
       },
     )
 
-    postStage(
-      'da3-space:create-session',
-      `Creating ORT session (${useGpu ? 'webgpu|wasm' : 'wasm'}, Q-chunks=${activeChunks})`,
-      useGpu ? 'webgpu|wasm' : 'wasm',
-    )
-    postProgress({
-      stage: 'load',
-      progress: 44,
-      label: `Preparing ${useGpu ? 'WebGPU' : 'WASM'} multi-view 3D session…`,
-    })
-    await settleMemory(constrained, constrained ? 90 : 8)
-
     const ort = await import('onnxruntime-web/webgpu')
     try {
       ort.env.wasm.numThreads = 1
@@ -198,139 +198,204 @@ ctx.onmessage = async (ev: MessageEvent<Da3SpaceWorkerRequest>) => {
       /* ignore */
     }
 
-    const externalDataEntries: Array<{ path: string; data: Uint8Array }> = [
-      { path: DATA_EXT_PATH, data: dataBytes },
-    ]
-    dataBytes = null
+    const attempts = buildDa3ExecutionAttempts({
+      useGpu,
+      hasChunkedGraph: Boolean(chunkedOnnxBytes && rewrittenBlocks > 0),
+    })
 
-    const makeOptions = (providers: string[]): Record<string, unknown> => {
+    let finalOutputs: Da3RawOutputs | null = null
+    let finalDevice = 'wasm'
+    let finalChunks = 1
+    let finalRewrittenBlocks = 0
+    let lastError: unknown = null
+
+    for (let aIdx = 0; aIdx < attempts.length; aIdx++) {
+      const attempt = attempts[aIdx]!
+      const isLastAttempt = aIdx === attempts.length - 1
+      const graphBytes = attempt.useChunkedGraph
+        ? (chunkedOnnxBytes ?? rawOnnxBytes)
+        : rawOnnxBytes
+      if (!graphBytes) continue
+
+      // On constrained devices (iOS/mobile, where useGpu is false), release outer
+      // weight references before session.run() to minimize peak RAM. On desktop,
+      // keep bytes resident across WebGPU -> WASM fallback; reload from Cache API
+      // if previously released or detached by a failed provider.
+      if (!dataBytes || dataBytes.byteLength === 0) {
+        dataBytes = await fetchCachedBinary(hfUrl(DATA_FILE), () => {})
+      }
+      if (graphBytes.byteLength === 0) {
+        rawOnnxBytes = await fetchCachedBinary(hfUrl(ONNX_FILE), () => {})
+      }
+      const activeGraphBytes = attempt.useChunkedGraph
+        ? (chunkedOnnxBytes && chunkedOnnxBytes.byteLength > 0
+            ? chunkedOnnxBytes
+            : rawOnnxBytes)
+        : rawOnnxBytes
+      if (!activeGraphBytes || activeGraphBytes.byteLength === 0) continue
+
+      const externalDataEntries: Array<{ path: string; data: Uint8Array }> = [
+        { path: DATA_EXT_PATH, data: dataBytes },
+      ]
+      if (constrained && isLastAttempt) {
+        dataBytes = null
+      }
+
+      const attemptChunks = attempt.useChunkedGraph ? activeChunks : 1
+      const attemptRewritten = attempt.useChunkedGraph ? rewrittenBlocks : 0
+
+      postStage(
+        'da3-space:create-session',
+        `Creating ORT session (${attempt.label}, Q-chunks=${attemptChunks})`,
+        attempt.ep,
+      )
+      postProgress({
+        stage: 'load',
+        progress: aIdx === 0 ? 44 : 47,
+        label:
+          aIdx === 0
+            ? `Preparing ${attempt.ep === 'webgpu' ? 'WebGPU' : 'WASM'} multi-view 3D session…`
+            : `WebGPU unavailable for this model — retrying on local WASM…`,
+      })
+      await settleMemory(constrained, constrained ? 90 : 8)
+
       const opts: Record<string, unknown> = {
-        executionProviders: providers,
+        executionProviders: attempt.providers,
         executionMode: 'sequential',
         externalData: externalDataEntries,
         enableMemPattern: true,
         graphOptimizationLevel: 'all',
+        preferredOutputLocation: 'cpu',
       }
       if (constrained) {
         opts.enableCpuMemArena = false
       }
-      return opts
-    }
 
-    const createWithFallback = async (graphBytes: Uint8Array) => {
+      let feed: import('onnxruntime-web').Tensor | null = null
       try {
-        const s = await ort.InferenceSession.create(
-          graphBytes,
-          makeOptions(useGpu ? ['webgpu', 'wasm'] : ['wasm']),
+        session = await ort.InferenceSession.create(activeGraphBytes, opts)
+        externalDataEntries.length = 0
+
+        if (constrained) {
+          // Drop JS copies of weights before WASM activations allocate on iPhone Safari.
+          dataBytes = null
+          if (isLastAttempt) {
+            chunkedOnnxBytes = null
+            rawOnnxBytes = null
+          }
+          await settleMemory(true, profile.isIOS ? 140 : 80)
+        }
+
+        postStage(
+          'da3-space:infer',
+          `Running ${numViews}-view depth + pose inference (${width}×${height}, ${attempt.label})`,
+          attempt.ep,
         )
-        return { session: s, device: useGpu ? 'webgpu' : 'wasm' }
-      } catch (err) {
-        if (useGpu) {
-          const s = await ort.InferenceSession.create(
-            graphBytes,
-            makeOptions(['wasm']),
-          )
-          return { session: s, device: 'wasm' }
+        postProgress({
+          stage: 'infer',
+          progress: 50,
+          label: `Estimating ${numViews}-view camera poses & depth (${width}×${height}, ${attempt.ep})…`,
+        })
+
+        const inputName = session.inputNames[0] ?? 'pixel_values'
+        feed = new ort.Tensor('float32', pixelValues, [
+          1,
+          numViews,
+          3,
+          height,
+          width,
+        ])
+
+        const outputs = await session.run({ [inputName]: feed })
+        const depthTensor =
+          outputs['predicted_depth'] ?? outputs[session.outputNames[0]!]
+        const confTensor =
+          outputs['confidence'] ?? outputs[session.outputNames[1]!]
+        const extTensor =
+          outputs['extrinsics'] ?? outputs[session.outputNames[2]!]
+        const intTensor =
+          outputs['intrinsics'] ?? outputs[session.outputNames[3]!]
+
+        if (!depthTensor || !confTensor || !extTensor || !intTensor) {
+          for (const t of Object.values(outputs)) {
+            ;(t as unknown as { dispose?: () => void }).dispose?.()
+          }
+          throw new Error('On-device DA3 model returned incomplete outputs.')
         }
-        throw err
+
+        const depths = await readOrtFloat32Tensor(
+          depthTensor as unknown as OrtTensorLike,
+        )
+        const confidences = await readOrtFloat32Tensor(
+          confTensor as unknown as OrtTensorLike,
+        )
+        const extrinsics = await readOrtFloat32Tensor(
+          extTensor as unknown as OrtTensorLike,
+        )
+        const intrinsics = await readOrtFloat32Tensor(
+          intTensor as unknown as OrtTensorLike,
+        )
+
+        for (const t of Object.values(outputs)) {
+          ;(t as unknown as { dispose?: () => void }).dispose?.()
+        }
+
+        const candidate: Da3RawOutputs = {
+          depths,
+          confidences,
+          extrinsics,
+          intrinsics,
+        }
+        validateDa3Outputs(candidate, numViews, width, height)
+
+        finalOutputs = candidate
+        finalDevice = attempt.ep
+        finalChunks = attemptChunks
+        finalRewrittenBlocks = attemptRewritten
+        break
+      } catch (err) {
+        lastError = err
+        externalDataEntries.length = 0
+        console.warn(`[da3Space] Attempt ${attempt.label} failed:`, err)
+      } finally {
+        ;(feed as unknown as { dispose?: () => void } | null)?.dispose?.()
+        feed = null
+        if (session) {
+          try {
+            await session.release()
+          } catch {
+            /* ignore */
+          }
+          session = null
+        }
       }
     }
 
-    let device: string
-    try {
-      try {
-        const created = await createWithFallback(onnxBytes)
-        session = created.session
-        device = created.device
-      } catch (err) {
-        // Defensive fallback to unrewritten graph if ORT rejects rewritten Split
-        if (rewrittenBlocks > 0 && rawOnnxBytes) {
-          rewrittenBlocks = 0
-          activeChunks = 1
-          const created = await createWithFallback(rawOnnxBytes)
-          session = created.session
-          device = created.device
-        } else {
-          throw err
-        }
-      }
-    } finally {
-      onnxBytes = null
-      rawOnnxBytes = null
-      externalDataEntries.length = 0
-    }
+    chunkedOnnxBytes = null
+    rawOnnxBytes = null
+    dataBytes = null
 
-    await settleMemory(constrained, profile.isIOS ? 140 : constrained ? 80 : 8)
-
-    postStage(
-      'da3-space:infer',
-      `Running ${numViews}-view depth + pose inference (${width}×${height}, Q-chunks=${activeChunks})`,
-      device,
-    )
-    postProgress({
-      stage: 'infer',
-      progress: 50,
-      label: `Estimating ${numViews}-view camera poses & depth (${width}×${height}, ${device})…`,
-    })
-
-    const inputName = session.inputNames[0] ?? 'pixel_values'
-    const feed = new ort.Tensor('float32', pixelValues, [
-      1,
-      numViews,
-      3,
-      height,
-      width,
-    ])
-
-    let depths: Float32Array
-    let confidences: Float32Array
-    let extrinsics: Float32Array
-    let intrinsics: Float32Array
-
-    try {
-      const outputs = await session.run({ [inputName]: feed })
-      const depthTensor = outputs['predicted_depth'] ?? outputs[session.outputNames[0]!]
-      const confTensor = outputs['confidence'] ?? outputs[session.outputNames[1]!]
-      const extTensor = outputs['extrinsics'] ?? outputs[session.outputNames[2]!]
-      const intTensor = outputs['intrinsics'] ?? outputs[session.outputNames[3]!]
-
-      if (!depthTensor || !confTensor || !extTensor || !intTensor) {
-        throw new Error('On-device DA3 model returned incomplete outputs.')
-      }
-
-      depths = Float32Array.from(depthTensor.data as Float32Array)
-      confidences = Float32Array.from(confTensor.data as Float32Array)
-      extrinsics = Float32Array.from(extTensor.data as Float32Array)
-      intrinsics = Float32Array.from(intTensor.data as Float32Array)
-
-      for (const t of Object.values(outputs)) {
-        ;(t as unknown as { dispose?: () => void }).dispose?.()
-      }
-    } finally {
-      ;(feed as unknown as { dispose?: () => void }).dispose?.()
-      try {
-        await session.release()
-      } catch {
-        /* ignore */
-      }
-      session = null
+    if (!finalOutputs) {
+      throw lastError instanceof Error
+        ? lastError
+        : new Error('On-device 3DGS model inference failed.')
     }
 
     const result: Da3SpaceWorkerResult = {
-      depths,
-      confidences,
-      extrinsics,
-      intrinsics,
-      device,
+      depths: finalOutputs.depths,
+      confidences: finalOutputs.confidences,
+      extrinsics: finalOutputs.extrinsics,
+      intrinsics: finalOutputs.intrinsics,
+      device: finalDevice,
       modelId: MODEL_ID,
-      attentionChunks: activeChunks,
-      rewrittenBlocks,
+      attentionChunks: finalChunks,
+      rewrittenBlocks: finalRewrittenBlocks,
     }
     ctx.postMessage({ type: 'result', result }, [
-      depths.buffer,
-      confidences.buffer,
-      extrinsics.buffer,
-      intrinsics.buffer,
+      finalOutputs.depths.buffer,
+      finalOutputs.confidences.buffer,
+      finalOutputs.extrinsics.buffer,
+      finalOutputs.intrinsics.buffer,
     ])
   } catch (err) {
     try {
