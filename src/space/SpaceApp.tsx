@@ -47,6 +47,7 @@ type SpacePhase =
 interface SpaceAppProps {
   profile: DeviceProfile | null
   onSwitchToPhoto: () => void
+  onOpenGlb: (file: File) => void
 }
 
 interface SpaceMeta {
@@ -62,7 +63,11 @@ interface SpaceMeta {
   originalBlob?: Blob
 }
 
-export default function SpaceApp({ profile, onSwitchToPhoto }: SpaceAppProps) {
+export default function SpaceApp({
+  profile,
+  onSwitchToPhoto,
+  onOpenGlb,
+}: SpaceAppProps) {
   const [phase, setPhase] = useState<SpacePhase>('landing')
   const [frameBudget, setFrameBudget] = useState<FrameBudgetPreset>(16)
   const [highDetail, setHighDetail] = useState(false)
@@ -205,6 +210,13 @@ export default function SpaceApp({ profile, onSwitchToPhoto }: SpaceAppProps) {
         if (batch.kind === 'unsupported') {
           setError(batch.notice || 'Unsupported file type.')
           setPhase('error')
+          return
+        }
+
+        // Direct open for saved Blender / Photo3D .glb files
+        if (batch.kind === 'glb' && batch.glbFile) {
+          setPhase('landing')
+          onOpenGlb(batch.glbFile)
           return
         }
 
@@ -425,7 +437,7 @@ export default function SpaceApp({ profile, onSwitchToPhoto }: SpaceAppProps) {
         if (abortRef.current === ac) abortRef.current = null
       }
     },
-    [clearKeyframes, frameBudget, highDetail, profile, releaseSceneSourceCanvas],
+    [clearKeyframes, frameBudget, highDetail, onOpenGlb, profile, releaseSceneSourceCanvas],
   )
 
   const removeKeyframe = (idx: number) => {
