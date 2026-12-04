@@ -327,9 +327,44 @@ export default function SpaceApp({ profile, onSwitchToPhoto }: SpaceAppProps) {
           return
         }
 
-        // Multi-view photo burst (or single image / HEIC)
+        // Multi-view photo burst (or single image / Live Photo still / HEIC)
         if (batch.kind === 'photos' && batch.photoFiles.length > 0) {
           setSourceBaseName(stripExtension(batch.photoFiles[0].name) || 'space')
+          if (batch.photoFiles.length === 1) {
+            setProgress({
+              stage: 'inspect',
+              progress: 12,
+              label: `Decoding full-res Hero photo (${batch.photoFiles[0].name})…`,
+            })
+            const heroMaxEdge = Math.min(
+              profile?.maxTextureEdge ?? 2048,
+              profile?.isIOS
+                ? highDetail
+                  ? 2048
+                  : 1536
+                : highDetail
+                  ? 3072
+                  : 2048,
+            )
+            const heroStill = await extractHeroStillKeyframe(batch.photoFiles[0], {
+              maxEdge: heroMaxEdge,
+              signal: ac.signal,
+            })
+            if (ac.signal.aborted) {
+              if (heroStill) {
+                releaseCanvas(heroStill.heroCanvas)
+                disposeKeyframes([heroStill.keyframe])
+              }
+              throw new DOMException('Aborted', 'AbortError')
+            }
+            if (heroStill) {
+              heroStillCanvasRef.current = heroStill.heroCanvas
+              setClipDurationSec(null)
+              setKeyframes([heroStill.keyframe])
+              setPhase('review')
+              return
+            }
+          }
           const frames = await extractImageKeyframes(batch.photoFiles, {
             maxFrames: frameBudget,
             maxEdge: highDetail ? 1440 : 1280,

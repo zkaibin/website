@@ -44,8 +44,9 @@ import {
   alignDa2ToDa3Depth,
   buildHeroTearMask,
   jointBilateralRefineDepth,
-  rgbaToLuma,
+  snapDepthTransitionPixels,
 } from './heroDepthRefine'
+import { synthesizeHeroBackgroundLayer } from './heroDisocclusionFill'
 import type { HeroSurfacePayload } from './heroSurface'
 import { computeSafeAttentionChunks } from '../lib/onnxAttentionChunker'
 import type {
@@ -136,7 +137,7 @@ export function planLocalSplatBudget(params: {
     secondaryLongEdge = params.highDetail ? 768 : 672
     heroGridLongEdge = params.highDetail ? 448 : 384
     heroTextureMaxEdge = params.highDetail ? 2048 : 1536
-  } else if (params.isMobile || params.preferFallback) {
+  } else if (params.isMobile) {
     maxViews = params.highDetail ? 8 : 6
     maxLongEdge = params.highDetail ? 378 : 336
     maxTokens = params.highDetail ? 4_200 : 3_000
@@ -145,12 +146,12 @@ export function planLocalSplatBudget(params: {
     heroGridLongEdge = params.highDetail ? 448 : 384
     heroTextureMaxEdge = params.highDetail ? 2048 : 1536
   } else {
-    maxViews = params.highDetail ? 10 : 8
-    maxLongEdge = params.highDetail ? 448 : 392
-    maxTokens = params.highDetail ? 7_500 : 5_000
+    maxViews = params.highDetail ? 10 : params.preferFallback ? 6 : 8
+    maxLongEdge = params.highDetail ? 448 : params.preferFallback ? 364 : 392
+    maxTokens = params.highDetail ? 7_500 : params.preferFallback ? 3_800 : 5_000
     maxSplats = params.highDetail ? 320_000 : 240_000
     secondaryLongEdge = params.highDetail ? 960 : 784
-    heroGridLongEdge = 512
+    heroGridLongEdge = 518
     heroTextureMaxEdge = params.highDetail ? 3072 : 2048
   }
 
@@ -332,22 +333,21 @@ async function prepareMultiViewTensor(
   return pixelValues
 }
 
-function extractCanvasLuma(
+function extractCanvasRgbaExact(
   source: HTMLCanvasElement,
   width: number,
   height: number,
-): Float32Array {
+): Uint8ClampedArray {
   const c = document.createElement('canvas')
   c.width = width
   c.height = height
   try {
     const ctx = c.getContext('2d', { willReadFrequently: true })
-    if (!ctx) return new Float32Array(width * height).fill(0.5)
+    if (!ctx) return new Uint8ClampedArray(width * height * 4)
     ctx.imageSmoothingEnabled = true
     ctx.imageSmoothingQuality = 'high'
     ctx.drawImage(source, 0, 0, width, height)
-    const img = ctx.getImageData(0, 0, width, height)
-    return rgbaToLuma(img.data, width, height)
+    return ctx.getImageData(0, 0, width, height).data
   } finally {
     releaseCanvas(c)
   }
@@ -525,9 +525,13 @@ export async function generateLocalSplat(
       })
 
       try {
+        const heroDepthProfile: DeviceProfile =
+          !profile.isMobile && profile.inferenceLongEdge < 518
+            ? { ...profile, inferenceLongEdge: 518, depthTileEdge: 518 }
+            : profile
         const da2Res = await estimateDepth(
           ownedHeroCanvas,
-          profile,
+          heroDepthProfile,
           'quality',
           (dp) => {
             if (signal?.aborted) return
@@ -557,7 +561,7 @@ export async function generateLocalSplat(
           da3Confidence: da3HeroConf,
           da3Width: budget.width,
           da3Height: budget.height,
-          residualWeight: 0.75,
+          residualWeight: selectedFrames.length === 1 ? 0.3 : 0.6,
         })
         refinedDepth = aligned.depth
         refinedWidth = aligned.width
@@ -612,7 +616,7 @@ export async function generateLocalSplat(
 
     if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
 
-    // ——— Stage 3: Bilateral edge snap + Hero visibility tear mask ———
+    // ——— Stage 3: RGB trilateral edge snap + silhouette cliff sharpening ———
     updateStageBreadcrumb(
       'da3-space:bilateral',
       `Edge-snapping Hero depth (${refinedWidth}×${refinedHeight})`,
@@ -620,23 +624,37 @@ export async function generateLocalSplat(
     onProgress?.({
       stage: 'synthesize',
       progress: 82,
-      label: 'Snapping depth boundaries to Hero photo edges…',
+      label: 'Snapping depth boundaries cleanly to Hero photo edges…',
     })
 
-    const guideLuma = extractCanvasLuma(ownedHeroCanvas, refinedWidth, refinedHeight)
+    const HERO_TEAR_RATIO = 1.1
+    const guideRgba = extractCanvasRgbaExact(
+      ownedHeroCanvas,
+      refinedWidth,
+      refinedHeight,
+    )
     refinedDepth = jointBilateralRefineDepth({
       depth: refinedDepth,
       width: refinedWidth,
       height: refinedHeight,
-      guideLuma,
-      sigmaSpatial: 1.6,
-      sigmaRange: 0.075,
+      guideRgba,
+      sigmaSpatial: 1.5,
+      sigmaRange: 0.08,
+      sigmaRelInvDepth: 0.14,
+    })
+    refinedDepth = snapDepthTransitionPixels({
+      depth: refinedDepth,
+      guideRgba,
+      width: refinedWidth,
+      height: refinedHeight,
+      minJumpRatio: 1.18,
+      passes: 3,
     })
     const heroTearMask = buildHeroTearMask(
       refinedDepth,
       refinedWidth,
       refinedHeight,
-      1.12,
+      HERO_TEAR_RATIO,
     )
 
     // ——— Stage 4: Stream high-res secondary frames through Hero visibility gate ———
@@ -745,6 +763,23 @@ export async function generateLocalSplat(
       }
     }
 
+    // ——— Stage 5: Synthesize clean background disocclusion surfels behind Hero cliffs ———
+    onProgress?.({
+      stage: 'synthesize',
+      progress: 96,
+      label: 'Synthesizing clean background fill behind foreground silhouettes…',
+    })
+    const bgLayer = synthesizeHeroBackgroundLayer({
+      heroDepth: refinedDepth,
+      heroRgba: guideRgba,
+      width: refinedWidth,
+      height: refinedHeight,
+      heroIntrinsicsNorm: sceneGeo.heroIntrinsicsNorm,
+      tearRatio: HERO_TEAR_RATIO,
+      maxFillRadius: profile.isIOS ? 50 : 64,
+    })
+    accumulator.ingestSynthesizedBackgroundSurfels(bgLayer)
+
     const hybrid = accumulator.finalizeHybridPly()
     const recommendedNavMode = recommendedNavModeForBaseline(
       sceneGeo.baselineRatio,
@@ -761,7 +796,8 @@ export async function generateLocalSplat(
       heroCamPos: sceneGeo.heroPosition,
       medianDepth: sceneGeo.medianDepth,
       gridLongEdge: budget.heroGridLongEdge,
-      tearRatio: 1.12,
+      tearRatio: HERO_TEAR_RATIO,
+      allowGrazingDiscard: accumulator.stats.wideAngleBackup > 500,
     }
 
     const exportMaxEdge = profile.isIOS ? 512 : 768

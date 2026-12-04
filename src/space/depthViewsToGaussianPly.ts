@@ -23,6 +23,7 @@
 
 import { sampleGridBilinear } from '../lib/depthTiling'
 import type { NormalizedIntrinsics } from './heroSurface'
+import type { SynthesizedBackgroundLayer } from './heroDisocclusionFill'
 
 const SH_C0 = 0.28209479177387814
 /** Spark's LN_SCALE_ZERO threshold is -30; writing -32 activates true 2DGS surfels */
@@ -694,7 +695,7 @@ function encodePlyFromBuffers(params: {
 
   const [medX, medY, medZ] = medOffset
   const scaleMin = Math.max(1e-4, sceneRadius * 0.0005)
-  const scaleMax = Math.max(0.02, sceneRadius * 0.05)
+  const scaleMax = Math.max(0.02, sceneRadius * 0.09)
 
   for (let i = 0; i < outCount; i++) {
     const src = selectedIndices[i]!
@@ -800,6 +801,7 @@ export class StreamingDisocclusionAccumulator {
     disoccluded: 0,
     tearFill: 0,
     wideAngleBackup: 0,
+    synthesizedBackground: 0,
     rejectedHeroVisible: 0,
     rejectedDynamicGhost: 0,
   }
@@ -845,7 +847,8 @@ export class StreamingDisocclusionAccumulator {
     opacity: number,
     score: number,
     cellFocal: number,
-  ): void {
+    onlyIfEmpty = false,
+  ): boolean {
     const key = computeDepthAdaptiveCellKey(
       wx,
       wy,
@@ -857,6 +860,7 @@ export class StreamingDisocclusionAccumulator {
     const existing = this.cellIndex.get(key)
 
     if (existing !== undefined) {
+      if (onlyIfEmpty) return false
       const oldScore = this.vScore[existing]!
       const colorDiff =
         Math.abs(this.vCol[existing * 3]! - r) +
@@ -881,6 +885,7 @@ export class StreamingDisocclusionAccumulator {
         this.vScale[existing * 2 + 1] = Math.min(this.vScale[existing * 2 + 1]!, s2) * 0.65 + s2 * 0.35
         this.vOpacity[existing] = Math.max(this.vOpacity[existing]!, opacity)
         this.vScore[existing] = Math.max(oldScore, score)
+        return true
       } else if (score > oldScore) {
         // Sharpest / highest-confidence winner takes color (never averages misaligned edges!)
         this.vPos[existing * 3] = wx
@@ -896,7 +901,9 @@ export class StreamingDisocclusionAccumulator {
         this.vScale[existing * 2 + 1] = s2
         this.vOpacity[existing] = opacity
         this.vScore[existing] = score
+        return true
       }
+      return false
     } else if (this.fusedCount < this.capacity) {
       const slot = this.fusedCount++
       this.cellIndex.set(key, slot)
@@ -913,7 +920,9 @@ export class StreamingDisocclusionAccumulator {
       this.vScale[slot * 2 + 1] = s2
       this.vOpacity[slot] = opacity
       this.vScore[slot] = score
+      return true
     }
+    return false
   }
 
   /**
@@ -997,15 +1006,20 @@ export class StreamingDisocclusionAccumulator {
           continue
         }
 
-        // Cliff check in DA3 grid so we don't emit interpolated flying pixels
-        const dxU = Math.min(1, u + 1 / da3Width)
-        const dyV = Math.min(1, v + 1 / da3Height)
-        const dRight = sampleDepthEdgePreserving(da3Depth, da3Width, da3Height, dxU, v)
-        const dDown = sampleDepthEdgePreserving(da3Depth, da3Width, da3Height, u, dyV)
+        // 4-neighbor cliff check in DA3 grid so secondary views never emit
+        // foreground-colored flying ramp pixels behind the Hero silhouette
+        const stepU = 1 / da3Width
+        const stepV = 1 / da3Height
+        const dRight = sampleDepthEdgePreserving(da3Depth, da3Width, da3Height, Math.min(1, u + stepU), v)
+        const dLeft = sampleDepthEdgePreserving(da3Depth, da3Width, da3Height, Math.max(0, u - stepU), v)
+        const dDown = sampleDepthEdgePreserving(da3Depth, da3Width, da3Height, u, Math.min(1, v + stepV))
+        const dUp = sampleDepthEdgePreserving(da3Depth, da3Width, da3Height, u, Math.max(0, v - stepV))
         const jumpR = dRight > 1e-4 ? Math.abs(dRight - d) / d : 0
+        const jumpL = dLeft > 1e-4 ? Math.abs(dLeft - d) / d : 0
         const jumpD = dDown > 1e-4 ? Math.abs(dDown - d) / d : 0
-        const maxJump = Math.max(jumpR, jumpD)
-        if (maxJump > 0.14) continue
+        const jumpU = dUp > 1e-4 ? Math.abs(dUp - d) / d : 0
+        const maxJump = Math.max(jumpR, jumpL, jumpD, jumpU)
+        if (maxJump > 0.12) continue
 
         const xc = (x - cxHi) * invFxHi * d
         const yc = rayY * d
@@ -1125,6 +1139,46 @@ export class StreamingDisocclusionAccumulator {
           score,
           focalHi,
         )
+      }
+    }
+  }
+
+  /**
+   * Append clean background-only 2DGS surfels synthesized behind Hero occlusion
+   * cliffs. Only fills cells not already observed by real multi-view secondary
+   * frames so genuine multi-view observations always take precedence.
+   */
+  public ingestSynthesizedBackgroundSurfels(
+    layer: SynthesizedBackgroundLayer,
+  ): void {
+    if (layer.count <= 0) return
+    const heroFocal =
+      0.5 *
+      (this.geometry.heroIntrinsicsNorm.fxNorm * this.heroWidth +
+        this.geometry.heroIntrinsicsNorm.fyNorm * this.heroHeight)
+    // Lower priority than real observed multi-view splats (which have score >= 0.5)
+    const synthScore = 0.25
+
+    for (let i = 0; i < layer.count; i++) {
+      const inserted = this.pushSplat(
+        layer.positions[i * 3]!,
+        layer.positions[i * 3 + 1]!,
+        layer.positions[i * 3 + 2]!,
+        layer.colors[i * 3]!,
+        layer.colors[i * 3 + 1]!,
+        layer.colors[i * 3 + 2]!,
+        layer.normals[i * 3]!,
+        layer.normals[i * 3 + 1]!,
+        layer.normals[i * 3 + 2]!,
+        layer.scales[i * 2]!,
+        layer.scales[i * 2 + 1]!,
+        layer.opacities[i]!,
+        synthScore,
+        heroFocal,
+        true,
+      )
+      if (inserted) {
+        this.stats.synthesizedBackground++
       }
     }
   }
