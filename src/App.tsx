@@ -32,6 +32,7 @@ import {
   type TripoProgress,
 } from './lib/tripoSR'
 import { solidMeshToGlbBlob } from './lib/glbExport'
+import { inspectGlb, isGlbFile } from './lib/glbLoad'
 import { downloadBlob } from './lib/capture'
 import { preferredMatteKind } from './lib/matte'
 import { releaseCanvas, settleMemory } from './lib/memory'
@@ -76,6 +77,8 @@ export default function App() {
   const [useSolid, setUseSolid] = useState(true)
   const [lookDev, setLookDev] = useState<StudioLookDev>(DEFAULT_STUDIO_LOOKDEV)
   const [showStudioPanel, setShowStudioPanel] = useState(false)
+  const [playGlbAnim, setPlayGlbAnim] = useState(false)
+  const [glbReturnMode, setGlbReturnMode] = useState<AppMode>('photo')
   const [solidMeta, setSolidMeta] = useState<{
     modelId: string
     modelLabel: string
@@ -292,8 +295,21 @@ export default function App() {
     setSolidMeta(null)
     setError(null)
     setUseSolid(true)
+    setShowStudioPanel(false)
+    setPlayGlbAnim(false)
     setPhase('landing')
-  }, [])
+    if (glbReturnMode === 'space') {
+      setGlbReturnMode('photo')
+      setAppMode('space')
+      try {
+        const url = new URL(window.location.href)
+        url.searchParams.set('mode', 'space')
+        window.history.replaceState(null, '', url.toString())
+      } catch {
+        /* ignore */
+      }
+    }
+  }, [glbReturnMode])
 
   const runDepthOnTexture = useCallback(
     async (
@@ -417,7 +433,7 @@ export default function App() {
   )
 
   const runSolidMesh = useCallback(async () => {
-    if (!profile || !mesh) return
+    if (!profile || !mesh || !mesh.textureSource) return
     if (!canRunTripoSR(profile)) {
       setStatusToast(
         'This device reports less than 2 GB RAM, which is not enough for on-device 3D mesh generation. Try Depth parallax instead.',
@@ -554,10 +570,86 @@ export default function App() {
     }
   }, [profile, mesh])
 
+  const openGlbFile = useCallback(async (file: File, fromMode: AppMode = 'photo') => {
+    cancelRef.current = false
+    setError(null)
+    setSolidMeta(null)
+    setMeta(null)
+    setCrashBanner(null)
+    setPlayGlbAnim(false)
+    setShowStudioPanel(false)
+    setLookDev(DEFAULT_STUDIO_LOOKDEV)
+    setGlbReturnMode(fromMode)
+    setAppMode('photo')
+    try {
+      const url = new URL(window.location.href)
+      url.searchParams.delete('mode')
+      window.history.replaceState(null, '', url.toString())
+    } catch {
+      /* ignore */
+    }
+
+    setPhase('processing')
+    setProgress({
+      stage: 'download',
+      progress: 15,
+      label: `Loading ${file.name || 'model.glb'}…`,
+    })
+
+    disposeIngested(imageRef.current)
+    imageRef.current = null
+    setMesh((prev) => {
+      releaseCanvas(prev?.textureSource)
+      return null
+    })
+
+    try {
+      const buf = await file.arrayBuffer()
+      if (cancelRef.current) return
+      const bytes = new Uint8Array(buf)
+      const inspection = inspectGlb(bytes)
+      const name = file.name || 'model.glb'
+      setFileName(name)
+      setMesh({
+        depth: null,
+        depthWidth: 0,
+        depthHeight: 0,
+        textureSource: null,
+        meshGrid: 0,
+        glb: {
+          bytes,
+          fileName: name,
+          inspection,
+        },
+      })
+      setUseSolid(true)
+      setPhase('explore')
+      const kindLabel = inspection.isSpaceScene
+        ? '3D Space .glb loaded — drag to orbit'
+        : '3D model .glb loaded — drag for full 360°'
+      setStatusToast(
+        `${kindLabel} (${inspection.triangleCount.toLocaleString()} tris).`,
+      )
+    } catch (err) {
+      if (cancelRef.current) return
+      console.error(err)
+      setError(
+        err instanceof Error ? err.message : 'Could not open this .glb file.',
+      )
+      setPhase('error')
+    }
+  }, [])
+
   const runPipeline = useCallback(
     async (file: File) => {
       if (!profile) return
+      if (await isGlbFile(file)) {
+        await openGlbFile(file, 'photo')
+        return
+      }
       cancelRef.current = false
+      setGlbReturnMode('photo')
+      setPlayGlbAnim(false)
       setError(null)
       setSolidMeta(null)
       setMeta(null)
@@ -618,7 +710,7 @@ export default function App() {
         setPhase('error')
       }
     },
-    [profile, runDepthOnTexture],
+    [openGlbFile, profile, runDepthOnTexture],
   )
 
   const onSave = async () => {
@@ -690,10 +782,13 @@ export default function App() {
     }
   }, [])
 
+  const hasGlb = Boolean(mesh?.glb)
   const hasDepth = Boolean(mesh?.depth)
   const hasSolid = Boolean(mesh?.solid)
-  const showSolid = hasSolid && useSolid
-  const canMesh = Boolean(profile && canRunTripoSR(profile))
+  const showSolid = (hasSolid && useSolid) || hasGlb
+  const isGlbSpaceScene = Boolean(mesh?.glb?.inspection.isSpaceScene)
+  const hasGlbAnimation = Boolean(mesh?.glb?.inspection.hasAnimation)
+  const canMesh = Boolean(profile && canRunTripoSR(profile) && mesh?.textureSource)
 
   if (appMode === 'space') {
     return (
@@ -712,6 +807,7 @@ export default function App() {
           <SpaceApp
             profile={profile}
             onSwitchToPhoto={() => switchMode('photo')}
+            onOpenGlb={(f) => void openGlbFile(f, 'space')}
           />
         </Suspense>
       </div>
@@ -821,27 +917,46 @@ export default function App() {
             mesh={mesh}
             useSolid={showSolid}
             lookDev={lookDev}
+            playAnimation={playGlbAnim}
+            onAnimationStop={() => setPlayGlbAnim(false)}
+            onError={(msg) => {
+              setError(msg)
+              setPhase('error')
+            }}
           />
 
           <header className="explore-bar">
             <div className="explore-brand">
               <span className="explore-logo">Photo3D</span>
               <span className="explore-hint">
-                {showSolid
-                  ? 'Drag for full 360° · scroll to dolly · PBR turntable grounded on y=0'
-                  : hasDepth
-                    ? 'Drag to orbit · use On-device 3D for full 360°'
-                    : 'Photo ready (0 MB ML loaded) · pick On-device 3D or Depth parallax'}
+                {hasGlb
+                  ? isGlbSpaceScene
+                    ? 'Drag to orbit 3D Space .glb · scroll to zoom · right-drag to pan'
+                    : 'Drag for full 360° · scroll to dolly · saved .glb on Studio turntable'
+                  : showSolid
+                    ? 'Drag for full 360° · scroll to dolly · PBR turntable grounded on y=0'
+                    : hasDepth
+                      ? 'Drag to orbit · use On-device 3D for full 360°'
+                      : 'Photo ready (0 MB ML loaded) · pick On-device 3D or Depth parallax'}
               </span>
             </div>
             <div className="explore-actions">
-              {canMesh && !hasSolid && (
+              {canMesh && !hasSolid && !hasGlb && (
                 <button
                   type="button"
                   className="btn primary"
                   onClick={() => void runSolidMesh()}
                 >
                   On-device 3D
+                </button>
+              )}
+              {hasGlbAnimation && (
+                <button
+                  type="button"
+                  className={`btn ghost ${playGlbAnim ? 'is-active' : ''}`}
+                  onClick={() => setPlayGlbAnim((v) => !v)}
+                >
+                  {playGlbAnim ? 'Pause path' : 'Play camera path'}
                 </button>
               )}
               {showSolid && (
@@ -876,11 +991,12 @@ export default function App() {
                     : 'Use on-device 3D'}
                 </button>
               )}
-              {!hasDepth && !showSolid && profile && (
+              {!hasDepth && !showSolid && !hasGlb && profile && mesh.textureSource && (
                 <button
                   type="button"
                   className="btn ghost"
                   onClick={() =>
+                    mesh.textureSource &&
                     void runDepthOnTexture(mesh.textureSource, fileName, profile)
                   }
                 >
@@ -901,7 +1017,11 @@ export default function App() {
                 className="btn ghost"
                 onClick={resetToLanding}
               >
-                New photo
+                {hasGlb
+                  ? glbReturnMode === 'space'
+                    ? 'Back to 3D Space'
+                    : 'New file'
+                  : 'New photo'}
               </button>
               <button
                 type="button"
@@ -1001,19 +1121,21 @@ export default function App() {
                 <span className="studio-val">{lookDev.exposure.toFixed(2)}</span>
               </label>
 
-              <label className="studio-toggle">
-                <input
-                  type="checkbox"
-                  checked={lookDev.showShadows}
-                  onChange={(e) =>
-                    setLookDev((prev) => ({
-                      ...prev,
-                      showShadows: e.target.checked,
-                    }))
-                  }
-                />
-                <span>Studio floor shadows</span>
-              </label>
+              {!isGlbSpaceScene && (
+                <label className="studio-toggle">
+                  <input
+                    type="checkbox"
+                    checked={lookDev.showShadows}
+                    onChange={(e) =>
+                      setLookDev((prev) => ({
+                        ...prev,
+                        showShadows: e.target.checked,
+                      }))
+                    }
+                  />
+                  <span>Studio floor shadows</span>
+                </label>
+              )}
             </aside>
           )}
 
@@ -1025,12 +1147,30 @@ export default function App() {
 
           <footer className="explore-footer">
             <p>
-              {showSolid
-                ? 'Blender-ready PBR solid mesh (QEM topology, tangent-space normal + ORM maps, grounded y=0). Download GLB for Blender / Quick Look.'
-                : hasDepth
-                  ? 'Parallax depth preview built on-device. Choose On-device 3D (private, 256³ isolated workers) for full 360° viewing.'
-                  : 'Depth model is deferred on iOS to save ~400 MB WASM heap. Tap On-device 3D or Depth parallax.'}
+              {hasGlb
+                ? isGlbSpaceScene
+                  ? 'Local 3D Space .glb scene loaded in-browser (never uploaded). Use Studio to inspect Clay, Normal, or Wireframe.'
+                  : 'Local .glb model loaded in-browser (never uploaded). Use Studio to adjust PBR lighting, Clay, Normal, or Wireframe.'
+                : showSolid
+                  ? 'Blender-ready PBR solid mesh (QEM topology, tangent-space normal + ORM maps, grounded y=0). Download GLB for Blender / Quick Look.'
+                  : hasDepth
+                    ? 'Parallax depth preview built on-device. Choose On-device 3D (private, 256³ isolated workers) for full 360° viewing.'
+                    : 'Depth model is deferred on iOS to save ~400 MB WASM heap. Tap On-device 3D or Depth parallax.'}
             </p>
+            {mesh.glb && (
+              <p className="attribution">
+                GLB: {mesh.glb.fileName} ·{' '}
+                {(mesh.glb.inspection.byteLength / (1024 * 1024)).toFixed(2)} MB ·{' '}
+                {mesh.glb.inspection.vertexCount.toLocaleString()} verts ·{' '}
+                {mesh.glb.inspection.triangleCount.toLocaleString()} tris
+                {mesh.glb.inspection.hasNormalMap || mesh.glb.inspection.hasOrmMap
+                  ? ' · PBR normal+ORM'
+                  : ''}
+                {mesh.glb.inspection.hasCamera ? ' · Hero camera' : ''}
+                {mesh.glb.inspection.hasAnimation ? ' · camera path' : ''} ·{' '}
+                {mesh.glb.inspection.generator}
+              </p>
+            )}
             {meta && (
               <p className="attribution">
                 Depth: {meta.model.split('/').pop()} · {meta.dtype} ·{' '}

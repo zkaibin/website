@@ -60,8 +60,8 @@ export default function SpaceUpload({
         <h1 className="brand">Photo3D Space</h1>
         <p className="hero-lede">
           Drop a short panning video, an Apple Live Photo pair, multi-angle
-          photos, or an existing <code>.ply</code>/<code>.spz</code> splat —
-          then walk freely inside the reconstructed 3D space.
+          photos, or a saved <code>.ply</code>/<code>.spz</code>/<code>.glb</code>{' '}
+          file — then explore the reconstructed 3D space.
         </p>
 
         <div
@@ -85,11 +85,11 @@ export default function SpaceUpload({
           aria-label="Upload video, Live Photo, photos, or 3DGS splat file"
         >
           <span className="dropzone-title">
-            Drop video, Live Photo, or 3DGS file
+            Drop video, Live Photo, 3DGS, or .glb file
           </span>
           <span className="dropzone-sub">
             MP4 / MOV / WebM · Live Photo (.heic/.jpg + .mov) · .ply / .spz /
-            .sog / .splat
+            .sog / .splat / .glb
           </span>
           <span className="dropzone-cta">Choose files</span>
         </div>
@@ -146,7 +146,7 @@ export default function SpaceUpload({
             onClick={() => !disabled && splatInputRef.current?.click()}
             disabled={disabled}
           >
-            Open saved .ply / .spz
+            Open saved .ply / .spz / .glb
           </button>
           <button
             type="button"
