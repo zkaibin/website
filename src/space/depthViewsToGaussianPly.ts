@@ -21,6 +21,7 @@
  *    with tight pixel-matched tangent radii (`0.58×`).
  */
 
+import type { PackedSplats } from '@sparkjsdev/spark'
 import { sampleGridBilinear } from '../lib/depthTiling'
 import type { NormalizedIntrinsics } from './heroSurface'
 import type { SynthesizedBackgroundLayer } from './heroDisocclusionFill'
@@ -597,6 +598,8 @@ function sampleDepthEdgePreserving(
 
 interface EncodedSplatBuffers {
   count: number
+  /** Optional per-splat unit tangent along local +u (aligns scale_0 with the surface) */
+  vTan?: Float32Array
   vPos: Float32Array
   vCol: Float32Array
   vNorm: Float32Array
@@ -610,6 +613,32 @@ export interface PlyCameraMeta {
   heroLookTarget?: [number, number, number]
   heroFovY?: number
   baselineRatio?: number
+  heroAspect?: number
+}
+
+/** Invisible (opacity ≈ 0) splat whose position carries Hero camera values; survives SPZ. */
+export interface CameraAnchor {
+  position: [number, number, number]
+  /** Identifies the anchor role: 0 = Hero position, 1 = look target, 2 = fov/aspect/baseline */
+  role: 0 | 1 | 2
+}
+
+export const CAMERA_ANCHOR_LOG_SCALE_BASE = -10
+
+export function cameraAnchorsFromMeta(meta: PlyCameraMeta): CameraAnchor[] {
+  if (!meta.heroPosition || !meta.heroLookTarget) return []
+  return [
+    { position: meta.heroPosition, role: 0 },
+    { position: meta.heroLookTarget, role: 1 },
+    {
+      position: [
+        meta.heroFovY ?? 0,
+        meta.heroAspect ?? 0,
+        meta.baselineRatio ?? 0,
+      ],
+      role: 2,
+    },
+  ]
 }
 
 function encodePlyFromBuffers(params: {
@@ -619,9 +648,11 @@ function encodePlyFromBuffers(params: {
   maxSplats: number
   use2DGS: boolean
   cameraMeta?: PlyCameraMeta
+  anchors?: CameraAnchor[]
 }): { plyBytes: Uint8Array; splatCount: number } {
   const { buffers, medOffset, sceneRadius, maxSplats, use2DGS, cameraMeta } = params
-  const { count, vPos, vCol, vNorm, vScale, vOpacity, vScore } = buffers
+  const anchors = params.anchors ?? []
+  const { count, vPos, vCol, vNorm, vScale, vOpacity, vScore, vTan } = buffers
 
   // Importance-ranked selection with scale compensation when over budget
   let selectedIndices: Uint32Array
@@ -689,13 +720,15 @@ function encodePlyFromBuffers(params: {
       `comment photo3d_baseline_ratio ${cameraMeta.baselineRatio.toFixed(5)}`,
     )
   }
-
+  if (typeof cameraMeta?.heroAspect === 'number' && Number.isFinite(cameraMeta.heroAspect)) {
+    metaComments.push(`comment photo3d_hero_aspect ${cameraMeta.heroAspect.toFixed(5)}`)
+  }
   const headerText = [
     'ply',
     'format binary_little_endian 1.0',
     'comment coordinate_system opengl_y_up',
     ...metaComments,
-    `element vertex ${outCount}`,
+    `element vertex ${outCount + anchors.length}`,
     'property float x',
     'property float y',
     'property float z',
@@ -717,14 +750,14 @@ function encodePlyFromBuffers(params: {
   const headerBytes = new TextEncoder().encode(headerText)
   const bytesPerSplat = 14 * 4
   const plyBytes = new Uint8Array(
-    headerBytes.byteLength + outCount * bytesPerSplat,
+    headerBytes.byteLength + (outCount + anchors.length) * bytesPerSplat,
   )
   plyBytes.set(headerBytes, 0)
 
   const outView = new DataView(
     plyBytes.buffer,
     plyBytes.byteOffset + headerBytes.byteLength,
-    outCount * bytesPerSplat,
+    (outCount + anchors.length) * bytesPerSplat,
   )
 
   const [medX, medY, medZ] = medOffset
@@ -755,16 +788,38 @@ function encodePlyFromBuffers(params: {
       nz = 1
     }
 
-    const refX = Math.abs(ny) < 0.9 ? 0 : 1
-    const refY = Math.abs(ny) < 0.9 ? 1 : 0
-    const refZ = 0
-    let t1x = refY * nz - refZ * ny
-    let t1y = refZ * nx - refX * nz
-    let t1z = refX * ny - refY * nx
-    const t1Len = Math.hypot(t1x, t1y, t1z) || 1
-    t1x /= t1Len
-    t1y /= t1Len
-    t1z /= t1Len
+    let t1x = 0
+    let t1y = 0
+    let t1z = 0
+    let haveTangent = false
+    if (vTan) {
+      const tx = vTan[src * 3]!
+      const ty = vTan[src * 3 + 1]!
+      const tz = vTan[src * 3 + 2]!
+      const dot = tx * nx + ty * ny + tz * nz
+      t1x = tx - dot * nx
+      t1y = ty - dot * ny
+      t1z = tz - dot * nz
+      const t1Len = Math.hypot(t1x, t1y, t1z)
+      if (t1Len > 1e-6) {
+        t1x /= t1Len
+        t1y /= t1Len
+        t1z /= t1Len
+        haveTangent = true
+      }
+    }
+    if (!haveTangent) {
+      const refX = Math.abs(ny) < 0.9 ? 0 : 1
+      const refY = Math.abs(ny) < 0.9 ? 1 : 0
+      const refZ = 0
+      t1x = refY * nz - refZ * ny
+      t1y = refZ * nx - refX * nz
+      t1z = refX * ny - refY * nx
+      const t1Len = Math.hypot(t1x, t1y, t1z) || 1
+      t1x /= t1Len
+      t1y /= t1Len
+      t1z /= t1Len
+    }
 
     const t2x = ny * t1z - nz * t1y
     const t2y = nz * t1x - nx * t1z
@@ -802,6 +857,27 @@ function encodePlyFromBuffers(params: {
     outView.setFloat32(off + 52, qz, true)
   }
 
+  anchors.forEach((anchor, k) => {
+    const off = (outCount + k) * bytesPerSplat
+    const [ax, ay, az] = anchor.position
+    outView.setFloat32(off + 0, ax, true)
+    outView.setFloat32(off + 4, ay, true)
+    outView.setFloat32(off + 8, az, true)
+    outView.setFloat32(off + 12, 0, true)
+    outView.setFloat32(off + 16, 0, true)
+    outView.setFloat32(off + 20, 0, true)
+    // logit(1e-4) ≈ -9.2: fully transparent, invisible in any renderer
+    outView.setFloat32(off + 24, -9.2, true)
+    const logScale = CAMERA_ANCHOR_LOG_SCALE_BASE + anchor.role
+    outView.setFloat32(off + 28, logScale, true)
+    outView.setFloat32(off + 32, logScale, true)
+    outView.setFloat32(off + 36, logScale, true)
+    outView.setFloat32(off + 40, 1, true)
+    outView.setFloat32(off + 44, 0, true)
+    outView.setFloat32(off + 48, 0, true)
+    outView.setFloat32(off + 52, 0, true)
+  })
+
   return { plyBytes, splatCount: outCount }
 }
 
@@ -824,6 +900,7 @@ export class StreamingDisocclusionAccumulator {
   private readonly vPos: Float32Array
   private readonly vCol: Float32Array
   private readonly vNorm: Float32Array
+  private readonly vTan: Float32Array
   private readonly vScale: Float32Array
   private readonly vOpacity: Float32Array
   private readonly vScore: Float32Array
@@ -861,6 +938,7 @@ export class StreamingDisocclusionAccumulator {
     this.vPos = new Float32Array(this.capacity * 3)
     this.vCol = new Float32Array(this.capacity * 3)
     this.vNorm = new Float32Array(this.capacity * 3)
+    this.vTan = new Float32Array(this.capacity * 3)
     this.vScale = new Float32Array(this.capacity * 2)
     this.vOpacity = new Float32Array(this.capacity)
     this.vScore = new Float32Array(this.capacity)
@@ -882,6 +960,7 @@ export class StreamingDisocclusionAccumulator {
     score: number,
     cellFocal: number,
     onlyIfEmpty = false,
+    tan?: readonly [number, number, number],
   ): boolean {
     const key = computeDepthAdaptiveCellKey(
       wx,
@@ -931,6 +1010,9 @@ export class StreamingDisocclusionAccumulator {
         this.vNorm[existing * 3] = nx
         this.vNorm[existing * 3 + 1] = ny
         this.vNorm[existing * 3 + 2] = nz
+        this.vTan[existing * 3] = tan ? tan[0] : 0
+        this.vTan[existing * 3 + 1] = tan ? tan[1] : 0
+        this.vTan[existing * 3 + 2] = tan ? tan[2] : 0
         this.vScale[existing * 2] = s1
         this.vScale[existing * 2 + 1] = s2
         this.vOpacity[existing] = opacity
@@ -950,6 +1032,9 @@ export class StreamingDisocclusionAccumulator {
       this.vNorm[slot * 3] = nx
       this.vNorm[slot * 3 + 1] = ny
       this.vNorm[slot * 3 + 2] = nz
+      this.vTan[slot * 3] = tan ? tan[0] : 0
+      this.vTan[slot * 3 + 1] = tan ? tan[1] : 0
+      this.vTan[slot * 3 + 2] = tan ? tan[2] : 0
       this.vScale[slot * 2] = s1
       this.vScale[slot * 2 + 1] = s2
       this.vOpacity[slot] = opacity
@@ -1172,6 +1257,8 @@ export class StreamingDisocclusionAccumulator {
           opacity,
           score,
           focalHi,
+          false,
+          [dux, duy, duz],
         )
       }
     }
@@ -1210,6 +1297,7 @@ export class StreamingDisocclusionAccumulator {
         synthScore,
         heroFocal,
         true,
+        [layer.tangents[i * 3]!, layer.tangents[i * 3 + 1]!, layer.tangents[i * 3 + 2]!],
       )
       if (inserted) {
         this.stats.synthesizedBackground++
@@ -1249,6 +1337,7 @@ export class StreamingDisocclusionAccumulator {
         vPos: this.vPos,
         vCol: this.vCol,
         vNorm: this.vNorm,
+        vTan: this.vTan,
         vScale: this.vScale,
         vOpacity: this.vOpacity,
         vScore: this.vScore,
@@ -1273,7 +1362,17 @@ export class StreamingDisocclusionAccumulator {
     maxExportSplats: number
   }): { plyBytes: Uint8Array; splatCount: number } {
     const { heroRgba, heroRgbWidth, heroRgbHeight, maxExportSplats } = params
-    const heroCap = Math.min(heroRgbWidth * heroRgbHeight, Math.round(maxExportSplats * 0.7))
+    const cameraMeta: PlyCameraMeta = {
+      heroPosition: this.geometry.heroPosition,
+      heroLookTarget: this.geometry.heroLookTarget,
+      heroFovY: this.geometry.heroFovY,
+      baselineRatio: this.geometry.baselineRatio,
+      heroAspect: heroRgbWidth / Math.max(1, heroRgbHeight),
+    }
+    const heroCap = Math.min(
+      heroRgbWidth * heroRgbHeight,
+      Math.max(1, maxExportSplats - this.fusedCount),
+    )
     const step = Math.max(1, Math.ceil(Math.sqrt((heroRgbWidth * heroRgbHeight) / Math.max(1, heroCap))))
     const heroCols = Math.ceil(heroRgbWidth / step)
     const heroRows = Math.ceil(heroRgbHeight / step)
@@ -1282,6 +1381,7 @@ export class StreamingDisocclusionAccumulator {
     const vPos = new Float32Array(maxTotal * 3)
     const vCol = new Float32Array(maxTotal * 3)
     const vNorm = new Float32Array(maxTotal * 3)
+    const vTan = new Float32Array(maxTotal * 3)
     const vScale = new Float32Array(maxTotal * 2)
     const vOpacity = new Float32Array(maxTotal)
     const vScore = new Float32Array(maxTotal)
@@ -1295,7 +1395,9 @@ export class StreamingDisocclusionAccumulator {
     const invFx = 1 / Math.max(1, fx)
     const invFy = 1 / Math.max(1, fy)
     const focal = 0.5 * (fx + fy)
-    const footprintFactor = step * 0.62
+    // Full-pixel Hero grids need a footprint of at least one pixel so grazing
+    // floor/ceiling surfels overlap instead of leaving scanline gaps.
+    const footprintFactor = Math.max(step * 0.62, 0.95)
 
     // 1. High-res Hero surfels (never confidence-dropped!)
     for (let y = 0; y < heroRgbHeight; y += step) {
@@ -1373,6 +1475,9 @@ export class StreamingDisocclusionAccumulator {
         vNorm[slot * 3] = nx
         vNorm[slot * 3 + 1] = ny
         vNorm[slot * 3 + 2] = nz
+        vTan[slot * 3] = dux
+        vTan[slot * 3 + 1] = duy
+        vTan[slot * 3 + 2] = duz
         vScale[slot * 2] = s1
         vScale[slot * 2 + 1] = s2
         vOpacity[slot] = 0.99
@@ -1393,6 +1498,9 @@ export class StreamingDisocclusionAccumulator {
       vNorm[slot * 3] = this.vNorm[i * 3]!
       vNorm[slot * 3 + 1] = this.vNorm[i * 3 + 1]!
       vNorm[slot * 3 + 2] = this.vNorm[i * 3 + 2]!
+      vTan[slot * 3] = this.vTan[i * 3]!
+      vTan[slot * 3 + 1] = this.vTan[i * 3 + 1]!
+      vTan[slot * 3 + 2] = this.vTan[i * 3 + 2]!
       vScale[slot * 2] = this.vScale[i * 2]!
       vScale[slot * 2 + 1] = this.vScale[i * 2 + 1]!
       vOpacity[slot] = this.vOpacity[i]!
@@ -1400,17 +1508,13 @@ export class StreamingDisocclusionAccumulator {
     }
 
     return encodePlyFromBuffers({
-      buffers: { count, vPos, vCol, vNorm, vScale, vOpacity, vScore },
+      buffers: { count, vPos, vCol, vNorm, vTan, vScale, vOpacity, vScore },
       medOffset: this.geometry.medOffset,
       sceneRadius: this.geometry.sceneRadius,
       maxSplats: maxExportSplats,
       use2DGS: this.use2DGS,
-      cameraMeta: {
-        heroPosition: this.geometry.heroPosition,
-        heroLookTarget: this.geometry.heroLookTarget,
-        heroFovY: this.geometry.heroFovY,
-        baselineRatio: this.geometry.baselineRatio,
-      },
+      cameraMeta,
+      anchors: cameraAnchorsFromMeta(cameraMeta),
     })
   }
 }
@@ -1788,15 +1892,61 @@ export function parsePlyCameraMeta(bytes: Uint8Array): PlyCameraMeta | undefined
   const heroLookTarget = parseVec3('photo3d_hero_target')
   const heroFovY = parseNum('photo3d_hero_fov')
   const baselineRatio = parseNum('photo3d_baseline_ratio')
+  const heroAspect = parseNum('photo3d_hero_aspect')
 
   if (
     !heroPosition &&
     !heroLookTarget &&
     heroFovY === undefined &&
-    baselineRatio === undefined
+    baselineRatio === undefined &&
+    heroAspect === undefined
   ) {
     return undefined
   }
 
-  return { heroPosition, heroLookTarget, heroFovY, baselineRatio }
+  return { heroPosition, heroLookTarget, heroFovY, baselineRatio, heroAspect }
+}
+
+export interface DetectedHeroCamera {
+  heroPosition: [number, number, number]
+  heroLookTarget: [number, number, number]
+  heroFovY?: number
+  heroAspect?: number
+  baselineRatio: number
+}
+
+const ANCHOR_LOG_SCALE_BASE = -10
+const ANCHOR_TOLERANCE = 0.25
+
+/**
+ * Recover the Hero camera from invisible anchor splats written by Photo3D Space
+ * exports (see `cameraAnchorsFromMeta`). Works for `.spz` files, which cannot
+ * carry PLY header comments.
+ */
+export function readDetectedHeroCamera(
+  packed: PackedSplats,
+): DetectedHeroCamera | null {
+  const roles: Partial<Record<0 | 1 | 2, [number, number, number]>> = {}
+  packed.forEachSplat((_index, center, scales, _quat, opacity) => {
+    if (opacity > 0.004) return
+    const logS = Math.log(Math.max(1e-12, scales.x))
+    for (const role of [0, 1, 2] as const) {
+      if (Math.abs(logS - (ANCHOR_LOG_SCALE_BASE + role)) < ANCHOR_TOLERANCE) {
+        if (!roles[role]) roles[role] = [center.x, center.y, center.z]
+      }
+    }
+  })
+  const pos = roles[0]
+  const target = roles[1]
+  if (!pos || !target) return null
+  const cfg = roles[2]
+  const fov = cfg?.[0]
+  const aspect = cfg?.[1]
+  return {
+    heroPosition: pos,
+    heroLookTarget: target,
+    heroFovY: fov && fov > 1 ? fov : undefined,
+    heroAspect: aspect && aspect > 0 ? aspect : undefined,
+    baselineRatio: cfg?.[2] ?? 0,
+  }
 }

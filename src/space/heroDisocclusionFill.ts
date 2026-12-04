@@ -36,6 +36,8 @@ export interface SynthesizedBackgroundLayer {
   colors: Float32Array
   /** [count * 3] unit surface normals facing toward Hero camera */
   normals: Float32Array
+  /** [count * 3] unit tangents along the local +u direction (aligns scale_0 with the surface) */
+  tangents: Float32Array
   /** [count * 2] tangent-plane radii (s1, s2) in world units */
   scales: Float32Array
   /** [count] opacity values in (0, 1] */
@@ -86,6 +88,7 @@ export function synthesizeHeroBackgroundLayer(
       positions: new Float32Array(0),
       colors: new Float32Array(0),
       normals: new Float32Array(0),
+      tangents: new Float32Array(0),
       scales: new Float32Array(0),
       opacities: new Float32Array(0),
       mask,
@@ -149,6 +152,7 @@ export function synthesizeHeroBackgroundLayer(
       positions: new Float32Array(0),
       colors: new Float32Array(0),
       normals: new Float32Array(0),
+      tangents: new Float32Array(0),
       scales: new Float32Array(0),
       opacities: new Float32Array(0),
       mask,
@@ -716,6 +720,7 @@ export function synthesizeHeroBackgroundLayer(
   const positions = new Float32Array(totalCount * 3)
   const colors = new Float32Array(totalCount * 3)
   const normals = new Float32Array(totalCount * 3)
+  const tangents = new Float32Array(totalCount * 3)
   const scales = new Float32Array(totalCount * 2)
   const opacities = new Float32Array(totalCount)
 
@@ -808,6 +813,10 @@ export function synthesizeHeroBackgroundLayer(
       normals[out * 3] = nx
       normals[out * 3 + 1] = ny
       normals[out * 3 + 2] = nz
+      const duLenT = Math.hypot(dux, duy, duz) || 1
+      tangents[out * 3] = dux / duLenT
+      tangents[out * 3 + 1] = duy / duLenT
+      tangents[out * 3 + 2] = duz / duLenT
       scales[out * 2] = s1
       scales[out * 2 + 1] = s2
       opacities[out] = 0.98
@@ -820,6 +829,7 @@ export function synthesizeHeroBackgroundLayer(
     positions: out === totalCount ? positions : positions.subarray(0, out * 3),
     colors: out === totalCount ? colors : colors.subarray(0, out * 3),
     normals: out === totalCount ? normals : normals.subarray(0, out * 3),
+    tangents: out === totalCount ? tangents : tangents.subarray(0, out * 3),
     scales: out === totalCount ? scales : scales.subarray(0, out * 2),
     opacities: out === totalCount ? opacities : opacities.subarray(0, out),
     mask,

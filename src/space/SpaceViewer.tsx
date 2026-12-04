@@ -19,6 +19,10 @@ import { downloadCanvasPng } from '../lib/capture'
 import type { SplatFormatKind } from './videoIngest'
 import { populateSampleSplatSpace } from './sampleSpace'
 import {
+  readDetectedHeroCamera,
+  type DetectedHeroCamera,
+} from './depthViewsToGaussianPly'
+import {
   buildHeroSurfaceGeometry,
   createHeroPhotoTexture,
   createHeroSurfaceMaterial,
@@ -52,6 +56,10 @@ export type SpaceSceneSource =
       baselineRatio?: number
       /** Optional full-resolution unlit Hero Depth Surface (Hybrid mode) */
       heroSurface?: HeroSurfacePayload
+      /** Hero photo width / height for framing when no heroSurface is present (saved .ply/.spz) */
+      heroAspect?: number
+      /** Render 2DGS splats crisply (no blur) because the file was exported from Hybrid Hero mode */
+      crispSplats?: boolean
       /** Optional lazy pure-2DGS PLY builder for complete standalone exports */
       buildExportPly?: () => Uint8Array
     }
@@ -78,6 +86,7 @@ interface Props {
   onError?: (message: string) => void
   onAutoTourStop?: () => void
   onTeleportNotice?: (message: string) => void
+  onCameraDetected?: (camera: DetectedHeroCamera) => void
 }
 
 function toSparkFileType(kind: SplatFormatKind): SplatFileType | undefined {
@@ -118,6 +127,7 @@ interface ViewerRuntime {
   sceneRadius: number
   teleportTarget: THREE.Vector3 | null
   trajectoryPoints: THREE.Vector3[]
+  detectedCamera: DetectedHeroCamera | null
   reframe: (flipped: boolean) => void
   resetCamera: () => void
 }
@@ -134,6 +144,7 @@ const SpaceViewer = forwardRef<SpaceViewerHandle, Props>(function SpaceViewer(
     onError,
     onAutoTourStop,
     onTeleportNotice,
+    onCameraDetected,
   },
   ref,
 ) {
@@ -150,6 +161,7 @@ const SpaceViewer = forwardRef<SpaceViewerHandle, Props>(function SpaceViewer(
   const speedScaleRef = useRef(speedScale)
   const onAutoTourStopRef = useRef(onAutoTourStop)
   const onTeleportNoticeRef = useRef(onTeleportNotice)
+  const onCameraDetectedRef = useRef(onCameraDetected)
 
   const [joyKnob, setJoyKnob] = useState<{ x: number; y: number }>({
     x: 0,
@@ -203,6 +215,10 @@ const SpaceViewer = forwardRef<SpaceViewerHandle, Props>(function SpaceViewer(
   useEffect(() => {
     onTeleportNoticeRef.current = onTeleportNotice
   }, [onTeleportNotice])
+
+  useEffect(() => {
+    onCameraDetectedRef.current = onCameraDetected
+  }, [onCameraDetected])
 
   // Apply OpenCV ↔ OpenGL up-axis flip live and re-frame so camera never ends up in void.
   useEffect(() => {
@@ -327,17 +343,21 @@ const SpaceViewer = forwardRef<SpaceViewerHandle, Props>(function SpaceViewer(
     const scene = new THREE.Scene()
     scene.background = new THREE.Color(0x05080c)
 
-    const baseHeroFov =
+    let baseHeroFov =
       source.kind === 'file' &&
       typeof source.heroFovY === 'number' &&
       Number.isFinite(source.heroFovY)
         ? source.heroFovY
         : 62
-    const heroPhotoAspect =
+    let heroPhotoAspect: number | null =
       source.kind === 'file' && source.heroSurface
         ? source.heroSurface.depthWidth /
           Math.max(1, source.heroSurface.depthHeight)
-        : null
+        : source.kind === 'file' &&
+            typeof source.heroAspect === 'number' &&
+            source.heroAspect > 0
+          ? source.heroAspect
+          : null
     const computeFittedFov = (viewW: number, viewH: number): number => {
       if (!heroPhotoAspect || viewW <= 0 || viewH <= 0) return baseHeroFov
       const viewAspect = viewW / viewH
@@ -377,7 +397,9 @@ const SpaceViewer = forwardRef<SpaceViewerHandle, Props>(function SpaceViewer(
       'Photo3D 3D Gaussian Splat virtual space viewer',
     )
 
-    const isHybridHero = Boolean(source.kind === 'file' && source.heroSurface)
+    const isHybridHero = Boolean(
+      source.kind === 'file' && (source.heroSurface || source.crispSplats),
+    )
     const spark = new SparkRenderer({
       renderer,
       enable2DGS: true,
@@ -479,6 +501,7 @@ const SpaceViewer = forwardRef<SpaceViewerHandle, Props>(function SpaceViewer(
       sceneRadius: 4.5,
       teleportTarget: null,
       trajectoryPoints: [],
+      detectedCamera: null,
       reframe(flipped: boolean) {
         if (source.kind === 'sample') {
           this.sceneRadius = 6.2
@@ -523,21 +546,19 @@ const SpaceViewer = forwardRef<SpaceViewerHandle, Props>(function SpaceViewer(
           )
           this.trajectoryPoints = traj
 
-          if (source.heroPosition && source.heroLookTarget) {
+          const heroPos =
+            this.detectedCamera?.heroPosition ??
+            (source.kind === 'file' ? source.heroPosition : undefined)
+          const heroTarget =
+            this.detectedCamera?.heroLookTarget ??
+            (source.kind === 'file' ? source.heroLookTarget : undefined)
+          if (heroPos && heroTarget) {
             // Exact Hero camera pose & optical axis (pixel-accurate primary view!)
             this.spawnPos
-              .set(
-                source.heroPosition[0],
-                source.heroPosition[1],
-                source.heroPosition[2],
-              )
+              .set(heroPos[0], heroPos[1], heroPos[2])
               .applyQuaternion(flipQuat)
             this.spawnTarget
-              .set(
-                source.heroLookTarget[0],
-                source.heroLookTarget[1],
-                source.heroLookTarget[2],
-              )
+              .set(heroTarget[0], heroTarget[1], heroTarget[2])
               .applyQuaternion(flipQuat)
           } else if (traj.length > 0 && validBox) {
             this.spawnPos.copy(traj[0])
@@ -596,7 +617,30 @@ const SpaceViewer = forwardRef<SpaceViewerHandle, Props>(function SpaceViewer(
       .then(() => {
         if (disposed) return
         const numSplats = splatMesh.packedSplats?.numSplats ?? 0
+        if (
+          source.kind === 'file' &&
+          !source.heroPosition &&
+          !source.heroSurface &&
+          splatMesh.packedSplats
+        ) {
+          const detected = readDetectedHeroCamera(splatMesh.packedSplats)
+          if (detected) {
+            runtime.detectedCamera = detected
+            if (typeof detected.heroFovY === 'number') {
+              baseHeroFov = detected.heroFovY
+            }
+            if (typeof detected.heroAspect === 'number') {
+              heroPhotoAspect = detected.heroAspect
+            }
+            spark.blurAmount = 0
+            onCameraDetectedRef.current?.(detected)
+          }
+        }
         runtime.reframe(flipUp)
+        if (runtime.detectedCamera) {
+          camera.fov = computeFittedFov(mount.clientWidth || width, mount.clientHeight || height)
+          camera.updateProjectionMatrix()
+        }
         onLoaded?.({
           splatCount: numSplats,
           sceneRadius: runtime.sceneRadius,
