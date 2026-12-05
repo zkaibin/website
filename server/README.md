@@ -41,14 +41,23 @@ Open API docs: [http://127.0.0.1:8787/docs](http://127.0.0.1:8787/docs)
 |---|---|---|---|
 | `GET` | `/health` | — | `{ ok: true }` |
 | `GET` | `/v1/info` | — | Model id / device / cache |
-| `POST` | `/v1/image-to-glb` | `multipart/form-data` field `image` | binary `.glb` |
+| `POST` | `/v1/image-to-glb` | `multipart/form-data` field `image` (+ optional `aux` side photos) | binary `.glb` |
 
 Optional query: `resolution=96` (48–160). Higher = slower / denser mesh.
+
+The browser SPA projects optional orbit photos / video keyframes onto back/left/right UV charts. This local API still builds geometry+texture from the hero `image` today; extra `aux` files are accepted for forward-compatible clients (`X-Photo3D-Aux-Accepted` reports how many were received).
 
 ```bash
 curl -sS -X POST 'http://127.0.0.1:8787/v1/image-to-glb?resolution=96' \
   -F 'image=@photo.jpg' \
   -o photo-photo3d.glb
+
+# Optional aux angles (accepted; hero drives the mesh today):
+curl -sS -X POST 'http://127.0.0.1:8787/v1/image-to-glb' \
+  -F 'image=@front.jpg' \
+  -F 'aux=@back.jpg' \
+  -F 'aux=@left.jpg' \
+  -o multi-photo3d.glb
 
 # With token:
 curl -sS -X POST 'http://127.0.0.1:8787/v1/image-to-glb' \

@@ -1,6 +1,6 @@
 # Photo3D
 
-Client-only SPA: upload a photo → on-device monocular depth preview → full 360° **On-device 3D** (TripoSR 256³) → orbit 360° → save a PNG / **Download GLB**.
+Client-only SPA: upload a photo (or a short orbit video / multi-angle burst) → on-device monocular depth preview → full 360° **On-device 3D** (TripoSR 256³) → orbit 360° → save a PNG / **Download GLB**. Extra views improve back/side colour on the exported mesh; geometry still comes from the sharpest Hero frame.
 
 Optional standalone **local GLB API** (`server/`) runs the same TripoSR ONNX path on a Mac Mini / LAN host (`POST /v1/image-to-glb`) for CLI / local developer workflows.
 
@@ -69,9 +69,12 @@ npm run preview
 
 Same ONNX weights everywhere (`cgb/triposr-onnx-webgpu`, ~485 MB):
 
-1. After depth preview, click **On-device 3D**.
-2. Subject cutout (BiRefNet Lite with U²-Net-p fallback) → mid-grey 0.85 framing → triplane encode → adaptive coarse/mid shell → serialized Z-slab 256³ marching cubes → Taubin smooth → chunked vertex colour → depth-gated front colour projection.
-3. Orbit freely (full 360°). **Download GLB** exports the mesh.
+1. Drop a single photo, several angles around the subject, or a short orbit video (`.mp4` / `.mov` / `.webm`). Sharpness + parallax scoring picks a Hero frame for shape and up to three side/back views for colour.
+2. After depth preview, click **On-device 3D**.
+3. Subject cutout (BiRefNet Lite with U²-Net-p fallback) → mid-grey 0.85 framing → triplane encode → adaptive coarse/mid shell → serialized Z-slab 256³ marching cubes → Taubin smooth → chunked vertex colour → depth-gated front colour projection → optional silhouette-matched aux views projected onto back/left/right UV charts (remaining gaps still use harmonic fill).
+4. Orbit freely (full 360°). **Download GLB** exports the mesh.
+
+Tip: walk slowly around the subject (or shoot front + back + both sides). TripoSR is still single-image for geometry — multi-view mainly lifts back/side texture fidelity versus inventing colour from the front alone.
 
 ### 3D Space — Video / Live Photo → 3D Gaussian Splatting (3DGS)
 

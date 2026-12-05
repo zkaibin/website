@@ -2,6 +2,8 @@ import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { marchingCubesBox } from '../src/lib/marchingCubes.ts'
 import {
+  AUX_VIEW_MIN_IOU,
+  assignAndAlignAuxViews,
   buildTexturedMesh,
   calibrateTripoColors,
   computeCreviceAo,
@@ -10,6 +12,7 @@ import {
   computeVertexTangents,
   delightPhotoRgb,
   extendFrontColors,
+  remapNativePositionsForCardinal,
 } from '../src/lib/meshPostProcess.ts'
 import { encodeTexturedGlb } from '../src/lib/glbEncode.ts'
 
@@ -81,6 +84,138 @@ describe('meshPostProcess & textured GLB export', () => {
     }
     // The pinch crease between the two merged spheres should register genuine crevice darkening
     assert.ok(minAo < 0.96, `expected crevice darkening < 0.96, got ${minAo}`)
+  })
+
+  it('remaps native positions so each cardinal side faces +X for silhouette align', () => {
+    // Point on the back (−X), right (+Y), and left (−Y)
+    const positions = new Float32Array([
+      -0.5, 0.1, 0.2, // back
+      0.05, 0.6, 0.1, // right
+      0.05, -0.55, 0.15, // left
+    ])
+    const back = remapNativePositionsForCardinal(positions, 1)
+    assert.ok(back[0]! > 0, 'back vertex should face +X after remap')
+    const right = remapNativePositionsForCardinal(positions, 2)
+    assert.ok(right[3]! > 0, 'right vertex should face +X after remap')
+    const left = remapNativePositionsForCardinal(positions, 3)
+    assert.ok(left[6]! > 0, 'left vertex should face +X after remap')
+  })
+
+  it('assigns a synthetic back photo to the back cardinal via silhouette IoU', () => {
+    const mesh = buildNativeTestMesh()
+    const vertCount = mesh.positions.length / 3
+    const projSize = 160
+    const projRgb = new Uint8Array(projSize * projSize * 3)
+    const projAlpha = new Uint8Array(projSize * projSize)
+    const focal = 0.5 / Math.tan((40 * Math.PI) / 360)
+    // Paint silhouette as seen from the back (−X)
+    for (let i = 0; i < vertCount; i++) {
+      const x = mesh.positions[i * 3]!
+      const y = mesh.positions[i * 3 + 1]!
+      const z = mesh.positions[i * 3 + 2]!
+      const depth = -x
+      const u = 0.5 + ((-y) / (1.9 - depth)) * focal
+      const v = 0.5 + ((-z) / (1.9 - depth)) * focal
+      const px = Math.max(0, Math.min(projSize - 1, Math.round(u * (projSize - 1))))
+      const py = Math.max(0, Math.min(projSize - 1, Math.round(v * (projSize - 1))))
+      for (let dy = -2; dy <= 2; dy++) {
+        for (let dx = -2; dx <= 2; dx++) {
+          const nx = px + dx
+          const ny = py + dy
+          if (nx < 0 || ny < 0 || nx >= projSize || ny >= projSize) continue
+          const idx = ny * projSize + nx
+          projAlpha[idx] = 255
+          projRgb[idx * 3] = 40
+          projRgb[idx * 3 + 1] = 160
+          projRgb[idx * 3 + 2] = 220
+        }
+      }
+    }
+
+    const assigned = assignAndAlignAuxViews(
+      mesh.positions,
+      mesh.indices,
+      [{ projRgb, projAlpha, projSize }],
+      { delightPhoto: false, minIou: AUX_VIEW_MIN_IOU },
+    )
+    assert.ok(assigned.length >= 1, 'expected at least one aux assignment')
+    assert.equal(assigned[0]!.dir, 1, 'synthetic back silhouette should map to back')
+    assert.ok(assigned[0]!.iou >= AUX_VIEW_MIN_IOU)
+  })
+
+  it('bakes multi-view aux colour into back charts without dropping GLB validity', () => {
+    const mesh = buildNativeTestMesh()
+    const vertCount = mesh.positions.length / 3
+    const tripoColors = new Float32Array(vertCount * 3)
+    for (let i = 0; i < vertCount; i++) {
+      tripoColors[i * 3] = 0.55
+      tripoColors[i * 3 + 1] = 0.5
+      tripoColors[i * 3 + 2] = 0.48
+    }
+
+    const projSize = 192
+    const focal = 0.5 / Math.tan((40 * Math.PI) / 360)
+    const makeView = (fromBack: boolean) => {
+      const projRgb = new Uint8Array(projSize * projSize * 3)
+      const projAlpha = new Uint8Array(projSize * projSize)
+      for (let i = 0; i < vertCount; i++) {
+        const x = mesh.positions[i * 3]!
+        const y = mesh.positions[i * 3 + 1]!
+        const z = mesh.positions[i * 3 + 2]!
+        const depth = fromBack ? -x : x
+        const yr = fromBack ? -y : y
+        const u = 0.5 + (yr / (1.9 - depth)) * focal
+        const v = 0.5 + (-z / (1.9 - depth)) * focal
+        const px = Math.max(0, Math.min(projSize - 1, Math.round(u * (projSize - 1))))
+        const py = Math.max(0, Math.min(projSize - 1, Math.round(v * (projSize - 1))))
+        for (let dy = -2; dy <= 2; dy++) {
+          for (let dx = -2; dx <= 2; dx++) {
+            const nx = px + dx
+            const ny = py + dy
+            if (nx < 0 || ny < 0 || nx >= projSize || ny >= projSize) continue
+            const idx = ny * projSize + nx
+            projAlpha[idx] = 255
+            if (fromBack) {
+              projRgb[idx * 3] = 30
+              projRgb[idx * 3 + 1] = 190
+              projRgb[idx * 3 + 2] = 80
+            } else {
+              projRgb[idx * 3] = 240
+              projRgb[idx * 3 + 1] = 100
+              projRgb[idx * 3 + 2] = 40
+            }
+          }
+        }
+      }
+      return { projRgb, projAlpha, projSize }
+    }
+
+    const front = makeView(false)
+    const back = makeView(true)
+    const baked = buildTexturedMesh({
+      positionsNative: mesh.positions,
+      indices: mesh.indices,
+      tripoColors,
+      projRgb: front.projRgb,
+      projAlpha: front.projAlpha,
+      projSize,
+      atlasSize: 512,
+      auxViews: [back],
+    })
+    assert.ok(baked.atlasRgba.length === 512 * 512 * 4)
+    assert.ok(baked.positions.length > 0)
+    // Atlas should contain some of the green back colour (not only orange front)
+    let greenish = 0
+    for (let i = 0; i < baked.atlasRgba.length; i += 4) {
+      const r = baked.atlasRgba[i]!
+      const g = baked.atlasRgba[i + 1]!
+      const b = baked.atlasRgba[i + 2]!
+      if (g > r + 20 && g > b + 20 && g > 80) greenish++
+    }
+    assert.ok(
+      greenish > 80,
+      `expected green back-photo texels in atlas, found ${greenish}`,
+    )
   })
 
   it('extends front photo chroma onto back vertices while keeping TripoSR luminance', () => {
