@@ -77,7 +77,13 @@ def info(
 
 @app.post('/v1/image-to-glb')
 async def create_glb(
-  image: UploadFile = File(..., description='JPEG/PNG/WebP photo'),
+  image: UploadFile = File(..., description='JPEG/PNG/WebP hero photo (geometry)'),
+  aux: list[UploadFile] | None = File(
+    default=None,
+    description='Optional side/back photos (up to 3). Browser SPA uses these for '
+    'back/side texture; the local API currently uses the hero image only for '
+    'geometry+texture (aux accepted for forward-compatible clients).',
+  ),
   resolution: int = Query(
     256,
     ge=48,
@@ -94,6 +100,13 @@ async def create_glb(
   max_bytes = int(os.environ.get('PHOTO3D_MAX_UPLOAD_MB', '25')) * 1024 * 1024
   if len(raw) > max_bytes:
     raise HTTPException(status_code=413, detail='Image too large.')
+
+  aux_count = 0
+  if aux:
+    for extra in aux[:3]:
+      extra_raw = await extra.read()
+      if extra_raw:
+        aux_count += 1
 
   try:
     pil = Image.open(io.BytesIO(raw))
@@ -118,5 +131,6 @@ async def create_glb(
       'X-Photo3D-Seconds': f'{elapsed:.2f}',
       'X-Photo3D-Resolution': str(resolution),
       'X-Photo3D-Bytes': str(len(glb)),
+      'X-Photo3D-Aux-Accepted': str(aux_count),
     },
   )

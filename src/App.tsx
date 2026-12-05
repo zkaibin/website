@@ -21,8 +21,6 @@ import {
 } from './lib/device'
 import {
   disposeIngested,
-  ingestFile,
-  bitmapToCanvas,
   type IngestedImage,
 } from './lib/ingest'
 import type { DepthProgress } from './lib/depth'
@@ -34,6 +32,11 @@ import {
 } from './lib/tripoSR'
 import { solidMeshToGlbBlob } from './lib/glbExport'
 import { inspectGlb, isGlbFile } from './lib/glbLoad'
+import {
+  disposePhoto3dViewSet,
+  ingestPhoto3dViews,
+  type Photo3dViewSet,
+} from './lib/multiViewIngest'
 import { downloadBlob } from './lib/capture'
 import { preferredMatteKind } from './lib/matte'
 import { releaseCanvas, settleMemory } from './lib/memory'
@@ -114,11 +117,18 @@ export default function App() {
   const [showDebug] = useState(() => isDebugOverlayEnabled())
 
   const imageRef = useRef<IngestedImage | null>(null)
+  /** Aux orbit canvases kept for multi-view back/side texture bake */
+  const auxViewsRef = useRef<HTMLCanvasElement[]>([])
   const depthLoadedRef = useRef(false)
   const cancelRef = useRef(false)
   const depthAbortRef = useRef<AbortController | null>(null)
   const meshAbortRef = useRef<AbortController | null>(null)
   const viewerRef = useRef<DepthViewerHandle>(null)
+
+  const clearAuxViews = useCallback(() => {
+    for (const c of auxViewsRef.current) releaseCanvas(c)
+    auxViewsRef.current = []
+  }, [])
 
   useEffect(() => {
     void detectDevice().then(setProfile)
@@ -289,6 +299,7 @@ export default function App() {
     finishRunBreadcrumb('cancelled', 'Reset to landing')
     disposeIngested(imageRef.current)
     imageRef.current = null
+    clearAuxViews()
     setMesh((prev) => {
       releaseCanvas(prev?.textureSource)
       return null
@@ -311,7 +322,7 @@ export default function App() {
         /* ignore */
       }
     }
-  }, [glbReturnMode])
+  }, [clearAuxViews, glbReturnMode])
 
   const runDepthOnTexture = useCallback(
     async (
@@ -475,6 +486,7 @@ export default function App() {
       const solid = await generateTripoMesh(mesh.textureSource, profile, {
         signal: ac.signal,
         matteKind,
+        auxSources: auxViewsRef.current,
         onBeforeStart: async () => {
           if (depthLoadedRef.current) {
             const { disposeDepth } = await import('./lib/depth')
@@ -600,6 +612,7 @@ export default function App() {
 
     disposeIngested(imageRef.current)
     imageRef.current = null
+    clearAuxViews()
     setMesh((prev) => {
       releaseCanvas(prev?.textureSource)
       return null
@@ -640,13 +653,13 @@ export default function App() {
       )
       setPhase('error')
     }
-  }, [])
+  }, [clearAuxViews])
 
   const runPipeline = useCallback(
-    async (file: File) => {
-      if (!profile) return
-      if (await isGlbFile(file)) {
-        await openGlbFile(file, 'photo')
+    async (files: File[]) => {
+      if (!profile || files.length === 0) return
+      if (files.length === 1 && (await isGlbFile(files[0]!))) {
+        await openGlbFile(files[0]!, 'photo')
         return
       }
       cancelRef.current = false
@@ -661,29 +674,54 @@ export default function App() {
       setProgress({
         stage: 'download',
         progress: 1,
-        label: 'Reading photo…',
+        label:
+          files.length > 1 || files.some((f) => f.type.startsWith('video/'))
+            ? 'Reading multi-view upload…'
+            : 'Reading photo…',
       })
 
       disposeIngested(imageRef.current)
       imageRef.current = null
+      clearAuxViews()
       setMesh((prev) => {
         releaseCanvas(prev?.textureSource)
         return null
       })
 
+      let views: Photo3dViewSet | null = null
       try {
-        const ingested = await ingestFile(file, profile.maxTextureEdge)
+        views = await ingestPhoto3dViews(files, {
+          maxEdge: profile.maxTextureEdge,
+          isIOS: profile.isIOS,
+          onProgress: (p) => {
+            if (!cancelRef.current) {
+              setProgress({
+                stage: 'download',
+                progress: Math.max(1, Math.min(40, p.progress * 0.4)),
+                label: p.label,
+              })
+            }
+          },
+        })
         if (cancelRef.current) {
-          disposeIngested(ingested)
+          disposePhoto3dViewSet(views)
           return
         }
-        imageRef.current = ingested
 
-        const textureSource = bitmapToCanvas(ingested.bitmap)
-        const name = ingested.fileName
-        disposeIngested(ingested)
-        imageRef.current = null
+        const textureSource = views.heroCanvas
+        const name = views.heroFileName
+        const viewNotice = views.notice
+        // Transfer ownership: Hero → mesh.textureSource, aux → auxViewsRef.
+        auxViewsRef.current = views.auxCanvases
+        views = null
+
         setFileName(name)
+        if (auxViewsRef.current.length > 0) {
+          setStatusToast(
+            viewNotice ??
+              `Using ${1 + auxViewsRef.current.length} views — extras refine back/side .glb colour.`,
+          )
+        }
 
         // iPhone/iOS lazy depth: skip loading the 140 MB depth model until explicitly
         // requested so On-device 3D launches with 0 MB of depth WASM & WebGL.
@@ -703,16 +741,18 @@ export default function App() {
         await runDepthOnTexture(textureSource, name, profile)
       } catch (err) {
         if (cancelRef.current) return
+        disposePhoto3dViewSet(views)
+        clearAuxViews()
         console.error(err)
         setError(
           err instanceof Error
             ? err.message
-            : 'Something went wrong while reading this photo.',
+            : 'Something went wrong while reading this upload.',
         )
         setPhase('error')
       }
     },
-    [openGlbFile, profile, runDepthOnTexture],
+    [clearAuxViews, openGlbFile, profile, runDepthOnTexture],
   )
 
   const onSave = async () => {
@@ -877,7 +917,7 @@ export default function App() {
               </div>
             </div>
           )}
-          <UploadHero disabled={!profile} onFile={(f) => void runPipeline(f)} />
+          <UploadHero disabled={!profile} onFiles={(f) => void runPipeline(f)} />
         </>
       )}
 

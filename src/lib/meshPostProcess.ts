@@ -436,6 +436,232 @@ export function alignFrontCamera(
 }
 
 /**
+ * Cardinal side directions for auxiliary photo / video views (Y-up chart dirs):
+ *   1 = Back (−Z), 2 = Right (+X), 3 = Left (−X)
+ * Front (0) is always the Hero TripoSR photo.
+ */
+export type CardinalViewDir = 1 | 2 | 3
+
+export const CARDINAL_VIEW_DIRS: readonly CardinalViewDir[] = [1, 2, 3]
+
+/** Minimum silhouette IoU to accept an aux photo as a match for a cardinal side. */
+export const AUX_VIEW_MIN_IOU = 0.16
+
+/**
+ * Remap TripoSR-native positions (+X front, +Y right, +Z up) so the chosen
+ * cardinal side faces +X — letting alignFrontCamera reuse the same silhouette search.
+ */
+export function remapNativePositionsForCardinal(
+  positionsNative: Float32Array,
+  dir: CardinalViewDir,
+): Float32Array {
+  const out = new Float32Array(positionsNative.length)
+  for (let i = 0; i < positionsNative.length; i += 3) {
+    const x = positionsNative[i]!
+    const y = positionsNative[i + 1]!
+    const z = positionsNative[i + 2]!
+    if (dir === 1) {
+      // Back (−X): 180° yaw so the back faces +X; flip Y to keep photo left/right.
+      out[i] = -x
+      out[i + 1] = -y
+      out[i + 2] = z
+    } else if (dir === 2) {
+      // Right (+Y): yaw so +Y faces +X.
+      out[i] = y
+      out[i + 1] = -x
+      out[i + 2] = z
+    } else {
+      // Left (−Y): yaw so −Y faces +X.
+      out[i] = -y
+      out[i + 1] = x
+      out[i + 2] = z
+    }
+  }
+  return out
+}
+
+/** Depth along the remapped +X camera axis (same convention as front align). */
+function cardinalDepthNative(
+  positionsNative: Float32Array,
+  dir: CardinalViewDir,
+): Float32Array {
+  const vertCount = Math.floor(positionsNative.length / 3)
+  const depth = new Float32Array(vertCount)
+  for (let i = 0; i < vertCount; i++) {
+    const o = i * 3
+    const x = positionsNative[o]!
+    const y = positionsNative[o + 1]!
+    if (dir === 1) depth[i] = -x
+    else if (dir === 2) depth[i] = y
+    else depth[i] = -y
+  }
+  return depth
+}
+
+export function alignCardinalCamera(
+  positionsNative: Float32Array,
+  projAlpha: Uint8Array,
+  projSize: number,
+  dir: CardinalViewDir,
+  camDist = 1.9,
+): { u: Float32Array; v: Float32Array; iou: number; params: FrontCameraParams } {
+  const remapped = remapNativePositionsForCardinal(positionsNative, dir)
+  return alignFrontCamera(remapped, projAlpha, projSize, camDist)
+}
+
+export interface AuxViewProjection {
+  projRgb: Uint8Array
+  projAlpha: Uint8Array
+  projSize: number
+  /** Optional hint; otherwise the best IoU among back/left/right wins. */
+  preferDir?: CardinalViewDir
+}
+
+export interface AssignedAuxView {
+  dir: CardinalViewDir
+  projRgb: Uint8Array
+  projAlpha: Uint8Array
+  projSize: number
+  delightedRgb: Uint8Array
+  u: Float32Array
+  v: Float32Array
+  vis: Float32Array
+  iou: number
+  detailMaps: {
+    gradX: Float32Array
+    gradY: Float32Array
+    roughnessCue: Float32Array
+    metallicCue: Float32Array
+  }
+}
+
+/**
+ * Match each auxiliary photo to at most one cardinal side via silhouette IoU,
+ * then build occlusion-gated UV + visibility for texture projection.
+ */
+export function assignAndAlignAuxViews(
+  positionsNative: Float32Array,
+  indices: Uint32Array,
+  auxViews: readonly AuxViewProjection[],
+  options?: { camDist?: number; delightPhoto?: boolean; minIou?: number },
+): AssignedAuxView[] {
+  if (!auxViews.length) return []
+  const camDist = options?.camDist ?? 1.9
+  const delight = options?.delightPhoto !== false
+  const minIou = options?.minIou ?? AUX_VIEW_MIN_IOU
+  const vertCount = Math.floor(positionsNative.length / 3)
+  const zRes = 512
+  const eps = 0.035
+
+  type Candidate = {
+    viewIdx: number
+    dir: CardinalViewDir
+    iou: number
+    u: Float32Array
+    v: Float32Array
+  }
+  const candidates: Candidate[] = []
+
+  for (let vi = 0; vi < auxViews.length; vi++) {
+    const view = auxViews[vi]!
+    const dirs: CardinalViewDir[] = view.preferDir
+      ? [view.preferDir]
+      : [...CARDINAL_VIEW_DIRS]
+    for (const dir of dirs) {
+      const aligned = alignCardinalCamera(
+        positionsNative,
+        view.projAlpha,
+        view.projSize,
+        dir,
+        camDist,
+      )
+      candidates.push({
+        viewIdx: vi,
+        dir,
+        iou: aligned.iou,
+        u: aligned.u,
+        v: aligned.v,
+      })
+    }
+  }
+
+  candidates.sort((a, b) => b.iou - a.iou)
+  const usedViews = new Set<number>()
+  const usedDirs = new Set<CardinalViewDir>()
+  const assigned: AssignedAuxView[] = []
+
+  for (const cand of candidates) {
+    if (cand.iou < minIou) break
+    if (usedViews.has(cand.viewIdx) || usedDirs.has(cand.dir)) continue
+    usedViews.add(cand.viewIdx)
+    usedDirs.add(cand.dir)
+
+    const view = auxViews[cand.viewIdx]!
+    const depth = cardinalDepthNative(positionsNative, cand.dir)
+    const zBuf = rasterizeMaxZBuffer(cand.u, cand.v, depth, indices, null, zRes)
+    const vis = new Float32Array(vertCount)
+    for (let i = 0; i < vertCount; i++) {
+      const iu = Math.max(0, Math.min(zRes - 1, Math.round(cand.u[i]! * (zRes - 1))))
+      const iv = Math.max(0, Math.min(zRes - 1, Math.round(cand.v[i]! * (zRes - 1))))
+      const depthDiff = zBuf[iv * zRes + iu]! - depth[i]!
+      vis[i] = Math.max(
+        0,
+        Math.min(1, 1 - Math.max(0, depthDiff - eps * 0.5) / (eps * 1.5)),
+      )
+    }
+
+    const delightedRgb = delight
+      ? delightPhotoRgb(view.projRgb, view.projAlpha, view.projSize, 0.36)
+      : view.projRgb
+    const detailMaps = buildPhotoDetailMaps(view.projRgb, view.projAlpha, view.projSize)
+
+    assigned.push({
+      dir: cand.dir,
+      projRgb: view.projRgb,
+      projAlpha: view.projAlpha,
+      projSize: view.projSize,
+      delightedRgb,
+      u: cand.u,
+      v: cand.v,
+      vis,
+      iou: cand.iou,
+      detailMaps,
+    })
+  }
+
+  return assigned
+}
+
+/** Match aux photo mean colour to calibrated TripoSR colour in the visible region. */
+function matchAuxPhotometricGain(
+  photoRgb: Float32Array,
+  referenceRgb: Float32Array,
+  weights: Float32Array,
+): [number, number, number] {
+  let count = 0
+  const src = [0, 0, 0]
+  const dst = [0, 0, 0]
+  for (let i = 0; i < weights.length; i++) {
+    if (weights[i]! < 0.55) continue
+    const o = i * 3
+    src[0]! += photoRgb[o]!
+    src[1]! += photoRgb[o + 1]!
+    src[2]! += photoRgb[o + 2]!
+    dst[0]! += referenceRgb[o]!
+    dst[1]! += referenceRgb[o + 1]!
+    dst[2]! += referenceRgb[o + 2]!
+    count++
+  }
+  if (count < 80) return [1, 1, 1]
+  const inv = 1 / count
+  return [
+    Math.min(1.35, Math.max(0.75, (dst[0]! * inv) / Math.max(0.04, src[0]! * inv))),
+    Math.min(1.35, Math.max(0.75, (dst[1]! * inv) / Math.max(0.04, src[1]! * inv))),
+    Math.min(1.35, Math.max(0.75, (dst[2]! * inv) / Math.max(0.04, src[2]! * inv))),
+  ]
+}
+
+/**
  * Gentle intrinsic delighting on the edge-decontaminated projection photo so baked
  * directional cast shadows and blown specular highlights don't double-shade when
  * relit in Blender Cycles/EEVEE or the Three.js studio turntable.
@@ -1673,6 +1899,11 @@ export function buildTexturedMesh(params: {
   targetTriangles?: number
   /** Delight front photo before baking baseColor (default true) */
   delightPhoto?: boolean
+  /**
+   * Extra orbit photos / video keyframes. Each is silhouette-matched to back /
+   * left / right and projected onto those charts for real back-side colour.
+   */
+  auxViews?: readonly AuxViewProjection[]
 }): BakedTexturedMesh {
   const {
     projRgb: rawProjRgb,
@@ -1683,6 +1914,7 @@ export function buildTexturedMesh(params: {
     earZones = [],
     targetTriangles,
     delightPhoto = true,
+    auxViews = [],
   } = params
 
   const rawFaceCount = Math.floor(params.indices.length / 3)
@@ -1803,6 +2035,65 @@ export function buildTexturedMesh(params: {
     const nw = smoothstep(0.15, 0.5, normalsNative[i * 3]!)
     const aw = smoothstep(0.45, 0.85, aSample)
     calWeights[i] = nw * vis * aw
+  }
+
+  // 3b) Optional multi-view aux photos → real back / left / right colour (beats harmonic fill)
+  const assignedAux = assignAndAlignAuxViews(positionsNative, indices, auxViews, {
+    camDist,
+    delightPhoto,
+  })
+  const auxByDir = new Map<CardinalViewDir, AssignedAuxView>()
+  for (const aux of assignedAux) auxByDir.set(aux.dir, aux)
+
+  for (const aux of assignedAux) {
+    const auxPhoto = new Float32Array(vertCount * 3)
+    const auxW = new Float32Array(vertCount)
+    for (let i = 0; i < vertCount; i++) {
+      const aSample = samplePhotoBilinear(
+        aux.delightedRgb,
+        aux.projAlpha,
+        aux.projSize,
+        aux.u[i]!,
+        aux.v[i]!,
+        auxPhoto,
+        i * 3,
+      )
+      // Facing strength in TripoSR native: back looks −X, right +Y, left −Y
+      const nx = normalsNative[i * 3]!
+      const ny = normalsNative[i * 3 + 1]!
+      const facing =
+        aux.dir === 1
+          ? smoothstep(0.12, 0.48, -nx)
+          : aux.dir === 2
+            ? smoothstep(0.12, 0.48, ny)
+            : smoothstep(0.12, 0.48, -ny)
+      auxW[i] =
+        facing * aux.vis[i]! * smoothstep(0.4, 0.85, aSample)
+    }
+    // Match aux exposure to TripoSR colours in the visible region (front photo is N/A there).
+    const gain = matchAuxPhotometricGain(auxPhoto, tripoColors, auxW)
+    for (let i = 0; i < vertCount; i++) {
+      // Front-locked vertices keep the Hero photo; aux only fills sides/back.
+      if (calWeights[i]! >= 0.55) continue
+      if (auxW[i]! <= calWeights[i]!) continue
+      const o = i * 3
+      photoVerts[o] = clamp01(auxPhoto[o]! * gain[0]!)
+      photoVerts[o + 1] = clamp01(auxPhoto[o + 1]! * gain[1]!)
+      photoVerts[o + 2] = clamp01(auxPhoto[o + 2]! * gain[2]!)
+      calWeights[i] = auxW[i]!
+      roughVerts[i] = sampleScalarBilinear(
+        aux.detailMaps.roughnessCue,
+        aux.projSize,
+        aux.u[i]!,
+        aux.v[i]!,
+      )
+      metalVerts[i] = sampleScalarBilinear(
+        aux.detailMaps.metallicCue,
+        aux.projSize,
+        aux.u[i]!,
+        aux.v[i]!,
+      )
+    }
   }
 
   // 4) Front-to-back color calibration + harmonic extension + true 3D hemispherical AO
@@ -2458,6 +2749,80 @@ export function buildTexturedMesh(params: {
               const pStrength = PHOTO_RELIEF_STRENGTH * blend * smoothstep(0.25, 0.6, nLowZ)
               nwX -= pgx * pStrength
               nwY += pgy * pStrength
+            }
+          } else {
+            const dId = chartToDir[cId]!
+            const aux =
+              dId === 1 || dId === 2 || dId === 3
+                ? auxByDir.get(dId as CardinalViewDir)
+                : undefined
+            if (aux) {
+              const puA = w0 * aux.u[ga]! + w1 * aux.u[gb]! + w2 * aux.u[gc]!
+              const pvA = w0 * aux.v[ga]! + w1 * aux.v[gb]! + w2 * aux.v[gc]!
+              const visA = w0 * aux.vis[ga]! + w1 * aux.vis[gb]! + w2 * aux.vis[gc]!
+              const aP = samplePhotoBilinear(
+                aux.delightedRgb,
+                aux.projAlpha,
+                aux.projSize,
+                puA,
+                pvA,
+                photoSampleTmp,
+                0,
+              )
+              const facing =
+                dId === 1
+                  ? smoothstep(0.15, 0.45, -nLowZ)
+                  : dId === 2
+                    ? smoothstep(0.15, 0.45, nLowX)
+                    : smoothstep(0.15, 0.45, -nLowX)
+              const blend = facing * visA * smoothstep(0.4, 0.8, aP)
+              if (blend > 0.02) {
+                r = r * (1 - blend) + photoSampleTmp[0]! * blend
+                g = g * (1 - blend) + photoSampleTmp[1]! * blend
+                b = b * (1 - blend) + photoSampleTmp[2]! * blend
+                const photoRough = sampleScalarBilinear(
+                  aux.detailMaps.roughnessCue,
+                  aux.projSize,
+                  puA,
+                  pvA,
+                )
+                const photoMetal = sampleScalarBilinear(
+                  aux.detailMaps.metallicCue,
+                  aux.projSize,
+                  puA,
+                  pvA,
+                )
+                roughP =
+                  roughP * (1 - blend) +
+                  Math.max(0.26, Math.min(0.88, photoRough + (1 - aoP) * 0.1)) * blend
+                metalP = metalP * (1 - blend) + photoMetal * blend
+                if (blend > 0.05) {
+                  const pgx = sampleScalarBilinear(
+                    aux.detailMaps.gradX,
+                    aux.projSize,
+                    puA,
+                    pvA,
+                  )
+                  const pgy = sampleScalarBilinear(
+                    aux.detailMaps.gradY,
+                    aux.projSize,
+                    puA,
+                    pvA,
+                  )
+                  const pStrength = PHOTO_RELIEF_STRENGTH * blend * facing
+                  // Aux camera plane: +U ≈ chart right, +V ≈ chart down in Yup frame
+                  if (dId === 1) {
+                    nwX -= pgx * pStrength
+                    nwY += pgy * pStrength
+                  } else if (dId === 2) {
+                    nwZ += pgx * pStrength
+                    nwY += pgy * pStrength
+                  } else {
+                    nwZ -= pgx * pStrength
+                    nwY += pgy * pStrength
+                  }
+                }
+              }
             }
           }
 

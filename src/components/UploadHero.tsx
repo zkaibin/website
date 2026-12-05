@@ -2,30 +2,31 @@ import { useCallback, useRef, useState, type DragEvent, type ChangeEvent } from 
 
 interface Props {
   disabled?: boolean
-  onFile: (file: File) => void
+  /** Multi-file drop: photos, orbit video, or a single .glb */
+  onFiles: (files: File[]) => void
 }
 
-export default function UploadHero({ disabled, onFile }: Props) {
+export default function UploadHero({ disabled, onFiles }: Props) {
   const inputRef = useRef<HTMLInputElement>(null)
   const glbInputRef = useRef<HTMLInputElement>(null)
   const [dragging, setDragging] = useState(false)
 
-  const accept = useCallback(
-    (file: File | undefined | null) => {
-      if (!file || disabled) return
-      onFile(file)
+  const acceptList = useCallback(
+    (list: FileList | null | undefined) => {
+      if (!list || list.length === 0 || disabled) return
+      onFiles(Array.from(list))
     },
-    [disabled, onFile],
+    [disabled, onFiles],
   )
 
   const onDrop = (e: DragEvent) => {
     e.preventDefault()
     setDragging(false)
-    accept(e.dataTransfer.files?.[0])
+    acceptList(e.dataTransfer.files)
   }
 
   const onChange = (e: ChangeEvent<HTMLInputElement>) => {
-    accept(e.target.files?.[0])
+    acceptList(e.target.files)
     e.target.value = ''
   }
 
@@ -38,8 +39,9 @@ export default function UploadHero({ disabled, onFile }: Props) {
         <p className="hero-kicker">On-device 3D</p>
         <h1 className="brand">Photo3D</h1>
         <p className="hero-lede">
-          Drop a photo to generate a full 360° 3D model on-device, or open a
-          saved <code>.glb</code> exported from Photo3D or Blender.
+          Drop a photo, a short orbit video, or several angles for a fuller
+          360° model — extras improve back and side colour on the{' '}
+          <code>.glb</code>. Or open a saved export from Photo3D / Blender.
         </p>
 
         <div
@@ -60,17 +62,20 @@ export default function UploadHero({ disabled, onFile }: Props) {
             }
           }}
           onClick={() => !disabled && inputRef.current?.click()}
-          aria-label="Upload a photo or .glb model"
+          aria-label="Upload photos, orbit video, or a .glb model"
         >
-          <span className="dropzone-title">Drop a photo or .glb here</span>
-          <span className="dropzone-sub">or click to choose · JPEG / PNG / WebP / GLB</span>
-          <span className="dropzone-cta">Open photo</span>
+          <span className="dropzone-title">Drop photos, video, or .glb</span>
+          <span className="dropzone-sub">
+            JPEG / PNG / WebP · MP4 / MOV / WebM · multi-angle burst · GLB
+          </span>
+          <span className="dropzone-cta">Choose files</span>
         </div>
 
+        {/* Omit restrictive `accept` so multi-select + video stay available on iOS. */}
         <input
           ref={inputRef}
           type="file"
-          accept="image/jpeg,image/png,image/webp"
+          multiple
           hidden
           onChange={onChange}
           disabled={disabled}
@@ -98,7 +103,8 @@ export default function UploadHero({ disabled, onFile }: Props) {
 
         <p className="privacy-note">
           On-device depth, 3D generation, and <code>.glb</code> viewing stay in
-          your browser — your files are never uploaded.
+          your browser — your files are never uploaded. Orbit video and extra
+          angles stay on-device too; they only refine back/side texture.
         </p>
       </div>
     </section>

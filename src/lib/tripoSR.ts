@@ -26,7 +26,10 @@ import {
   keepMainComponents,
   taubinSmoothAsync,
 } from './marchingCubes'
-import { buildTexturedMesh } from './meshPostProcess'
+import {
+  buildTexturedMesh,
+  type AuxViewProjection,
+} from './meshPostProcess'
 import {
   MAX_PROJ_SIZE_DESKTOP,
   prepareTripoInput,
@@ -297,6 +300,11 @@ export async function generateTripoMesh(
     signal?: AbortSignal
     onProgress?: (p: TripoProgress) => void
     matteKind?: MatteKind
+    /**
+     * Extra orbit photos / video keyframes. Geometry still comes from `source`
+     * (Hero); these improve back / left / right GLB texture quality.
+     */
+    auxSources?: HTMLCanvasElement[]
     /** Optional hook to dispose any cached non-worker models before starting */
     onBeforeStart?: () => Promise<void>
   },
@@ -308,6 +316,7 @@ export async function generateTripoMesh(
   const slabCells = tripoSlabCellsFor(profile)
   const constrained = tripoConstrainedPath(profile)
   const useWorkers = profile.useIsolatedWorkers && typeof Worker !== 'undefined'
+  const auxSources = (options?.auxSources ?? []).slice(0, 3)
 
   if (!canRunTripoSR(profile)) {
     throw new Error(
@@ -479,8 +488,77 @@ export async function generateTripoMesh(
 
   if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
 
-  // Stage 5b: QEM topology cleanup + full PBR UV texture baking (albedo, normal, ORM)
+  // Stage 5b-aux: matte + frame each side/back photo (serialized; free matte between)
   const targetTris = tripoTargetTrianglesFor(profile)
+  const auxViews: AuxViewProjection[] = []
+  if (auxSources.length > 0) {
+    updateStageBreadcrumb(
+      'tripo:aux-views',
+      `Preparing ${auxSources.length} aux view${auxSources.length === 1 ? '' : 's'} for back/side colour`,
+    )
+    onProgress?.({
+      stage: 'color',
+      progress: 92,
+      label: `Stage 5/5: Projecting ${auxSources.length} side view${auxSources.length === 1 ? '' : 's'}…`,
+    })
+    // Cap aux projection resolution on constrained devices to keep bake RAM bounded.
+    const auxProjSize = constrained
+      ? Math.min(768, texSizes.projSize)
+      : Math.min(1024, texSizes.projSize)
+    for (let ai = 0; ai < auxSources.length; ai++) {
+      if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
+      const auxCanvas = auxSources[ai]!
+      onProgress?.({
+        stage: 'color',
+        progress: 92 + Math.round(((ai + 0.5) / auxSources.length) * 4),
+        label: `Stage 5/5: Cutting out side view ${ai + 1}/${auxSources.length}…`,
+      })
+      let auxMatte: MatteResult | null = null
+      try {
+        auxMatte = await runSubjectMatte(
+          auxCanvas,
+          profile,
+          preferredMatte,
+          signal,
+          (p) => {
+            onProgress?.({
+              stage: 'color',
+              progress:
+                92 +
+                Math.round(((ai + p.progress / 100) / auxSources.length) * 4),
+              label: `Stage 5/5: Side view ${ai + 1}/${auxSources.length} — ${p.label}`,
+            })
+          },
+        )
+        await disposeMatte()
+        const auxPrepared = prepareTripoInput(
+          auxCanvas,
+          auxMatte.alpha,
+          auxMatte.width,
+          auxMatte.height,
+          auxProjSize,
+        )
+        auxMatte = null
+        auxViews.push({
+          projRgb: auxPrepared.projRgb,
+          projAlpha: auxPrepared.projAlpha,
+          projSize: auxPrepared.projSize,
+        })
+      } catch (err) {
+        if (
+          signal?.aborted ||
+          (err instanceof DOMException && err.name === 'AbortError')
+        ) {
+          throw err
+        }
+        console.warn(`Aux view ${ai + 1} matte/prep failed; skipping.`, err)
+        await disposeMatte()
+      }
+      await settleMemory(constrained, profile.isIOS ? 80 : 12)
+    }
+  }
+
+  // Stage 5c: QEM topology cleanup + full PBR UV texture baking (albedo, normal, ORM)
   updateStageBreadcrumb(
     'tripo:texture-bake',
     `QEM decimate & bake ${texSizes.atlasSize}² PBR maps (${(positions.length / 3).toLocaleString()} raw verts)`,
@@ -502,6 +580,7 @@ export async function generateTripoMesh(
     atlasSize: texSizes.atlasSize,
     earZones,
     targetTriangles: targetTris,
+    auxViews,
   })
 
   await settleMemory(constrained, profile.isIOS ? 96 : 8)
