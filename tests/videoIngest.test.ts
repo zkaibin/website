@@ -208,6 +208,30 @@ describe('Hero & parallax-aware keyframe selection', () => {
     assert.ok(!picked.includes(0) && !picked.includes(6), 'Should reject motion-blurred ends')
   })
 
+  it('for photo bursts maximizes visual coverage over arbitrary file order', () => {
+    const makeThumb = (val: number) => new Uint8Array(24 * 18).fill(val)
+    // Unordered multi-angle stills: near-duplicate neighbours + far-left / far-right
+    const frames = [
+      { timestampSec: 0, sharpness: 140, thumbLuma: makeThumb(120), isHero: true }, // Hero
+      { timestampSec: 1, sharpness: 130, thumbLuma: makeThumb(122) }, // near-duplicate
+      { timestampSec: 2, sharpness: 135, thumbLuma: makeThumb(30) }, // far left
+      { timestampSec: 3, sharpness: 128, thumbLuma: makeThumb(124) }, // near-duplicate
+      { timestampSec: 4, sharpness: 132, thumbLuma: makeThumb(230) }, // far right
+      { timestampSec: 5, sharpness: 125, thumbLuma: makeThumb(118) }, // near-duplicate
+      { timestampSec: 6, sharpness: 138, thumbLuma: makeThumb(160) }, // mid-distinct
+    ]
+    const picked = selectViewsWithHeroAndParallax(frames, 4, {
+      isVideoClip: false,
+    })
+    assert.equal(picked[0], 0, 'Hero must always be View 0')
+    assert.equal(picked.length, 4)
+    assert.ok(picked.includes(2), 'Should keep far-left angle')
+    assert.ok(picked.includes(4), 'Should keep far-right angle')
+    // Should not waste all slots on near-duplicates of the Hero
+    const nearDupCount = [1, 3, 5].filter((i) => picked.includes(i)).length
+    assert.ok(nearDupCount <= 1, `too many near-duplicates selected: ${picked}`)
+  })
+
   it('computes compact thumbLuma signatures and L1 visual distance', () => {
     const black = new Uint8ClampedArray(32 * 24 * 4)
     const white = new Uint8ClampedArray(32 * 24 * 4).fill(255)
