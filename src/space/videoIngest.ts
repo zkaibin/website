@@ -453,6 +453,11 @@ export function selectHeroKeyframeIndex(
  * Select up to `maxViews` indices with the Hero frame ALWAYS at position 0,
  * rejecting severely motion-blurred frames and greedily maximizing parallax
  * diversity + temporal spread + sharpness for secondary views.
+ *
+ * Photo bursts (`isVideoClip: false`) treat file order as arbitrary — selection
+ * weights visual thumb diversity much higher than index distance so a
+ * multi-angle playground / room set covers the full available orbit rather
+ * than near-duplicate neighbouring files.
  */
 export function selectViewsWithHeroAndParallax(
   keyframes: readonly Pick<
@@ -474,6 +479,8 @@ export function selectViewsWithHeroAndParallax(
     return [heroIdx, ...rest]
   }
 
+  const isPhotoBurst = !options?.isVideoClip
+
   // Compute median sharpness among non-hero frames to filter blurry outlier ends
   const nonHeroIndices = Array.from({ length: n }, (_, i) => i).filter(
     (i) => i !== heroIdx,
@@ -483,7 +490,7 @@ export function selectViewsWithHeroAndParallax(
     .sort((a, b) => a - b)
   const medianSharp = sharpVals[Math.floor(sharpVals.length / 2)] ?? 0
   const maxSharp = Math.max(1e-3, sharpVals[sharpVals.length - 1] ?? 1)
-  const blurFloor = medianSharp * 0.45
+  const blurFloor = medianSharp * (isPhotoBurst ? 0.35 : 0.45)
 
   const crispCandidates = nonHeroIndices.filter(
     (i) => keyframes[i]!.sharpness >= blurFloor,
@@ -520,9 +527,12 @@ export function selectViewsWithHeroAndParallax(
       const sharpNorm = Math.max(0, Math.min(1, keyframes[cand]!.sharpness / maxSharp))
       // Penalize near-identical static frames when visual thumbs exist
       const parallaxTerm = hasThumbs
-        ? Math.min(1, minVisualDist / 0.14)
+        ? Math.min(1, minVisualDist / (isPhotoBurst ? 0.11 : 0.14))
         : minIdxDist
-      const score = 0.48 * parallaxTerm + 0.34 * minIdxDist + 0.18 * sharpNorm
+      // Photo bursts: maximize visual coverage; video clips: also honour timeline gaps
+      const score = isPhotoBurst
+        ? 0.72 * parallaxTerm + 0.1 * minIdxDist + 0.18 * sharpNorm
+        : 0.48 * parallaxTerm + 0.34 * minIdxDist + 0.18 * sharpNorm
 
       if (score > bestScore) {
         bestScore = score
@@ -535,7 +545,12 @@ export function selectViewsWithHeroAndParallax(
     chosenSet.add(bestIdx)
   }
 
-  // Keep Hero at slot 0; order secondary views chronologically for smooth camera trajectory
+  // Keep Hero at slot 0; order secondary views chronologically for video
+  // trajectories. Photo bursts keep greedy coverage order — DA3 pose yaw
+  // reorders them later for a smooth walk-around fusion path.
+  if (isPhotoBurst) {
+    return selected
+  }
   const secondary = selected.slice(1).sort((a, b) => a - b)
   return [heroIdx, ...secondary]
 }

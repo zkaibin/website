@@ -37,7 +37,10 @@ import {
 } from './videoIngest'
 import {
   buildAlignedSceneGeometry,
+  orderSecondaryViewIndicesByYaw,
+  permuteMultiViewDa3Buffers,
   recommendedNavModeForBaseline,
+  shouldEnableWideCoverage,
   StreamingDisocclusionAccumulator,
 } from './depthViewsToGaussianPly'
 import {
@@ -83,12 +86,16 @@ export interface LocalSplatResult {
   heroLookTarget: [number, number, number]
   medianDepth: number
   baselineRatio: number
+  /** Horizontal camera arc around the Hero look target (degrees) */
+  angularSpanDeg: number
   recommendedNavMode: 'orbit' | 'walk'
   isOpenCvCoords: boolean
   /** True when Apple HEIC auxiliary depth was used instead of DA2 */
   heroAuxDepthApplied: boolean
   /** True when occluded background colours came from MI-GAN */
   neuralFillApplied: boolean
+  /** True when side-angle multi-view backup surfaces were fused for orbit coverage */
+  wideCoverageApplied: boolean
   /** Full-resolution Hero Depth Surface rendered alongside Spark 2DGS */
   heroSurface: HeroSurfacePayload
   /** Lazily synthesizes a standalone pure-2DGS `.ply` (Hero + disocclusion) for export */
@@ -122,6 +129,8 @@ export function planLocalSplatBudget(params: {
   isMobile: boolean
   preferFallback: boolean
   highDetail: boolean
+  /** False for multi-still photo bursts (enables wider view / splat budget) */
+  isVideoClip?: boolean
 }): LocalSplatBudget {
   const aspect =
     Number.isFinite(params.aspectRatio) && params.aspectRatio > 0.2
@@ -136,8 +145,13 @@ export function planLocalSplatBudget(params: {
   let heroGridLongEdge: number
   let heroTextureMaxEdge: number
 
+  // Multi-photo bursts benefit from a slightly higher view / splat budget so
+  // every distinct angle around a space can contribute side-view surfaces.
+  const photoBurstBoost =
+    params.isVideoClip === false && params.availableViews >= 4 ? 1 : 0
+
   if (params.isIOS) {
-    maxViews = params.highDetail ? 7 : 6
+    maxViews = params.highDetail ? 7 + photoBurstBoost : 6 + photoBurstBoost
     maxLongEdge = params.highDetail ? 364 : 336
     maxTokens = params.highDetail ? 3_600 : 2_800
     maxSplats = params.highDetail ? 200_000 : 160_000
@@ -145,7 +159,7 @@ export function planLocalSplatBudget(params: {
     heroGridLongEdge = params.highDetail ? 448 : 384
     heroTextureMaxEdge = params.highDetail ? 2048 : 1536
   } else if (params.isMobile) {
-    maxViews = params.highDetail ? 8 : 6
+    maxViews = params.highDetail ? 8 + photoBurstBoost : 6 + photoBurstBoost
     maxLongEdge = params.highDetail ? 378 : 336
     maxTokens = params.highDetail ? 4_200 : 3_000
     maxSplats = params.highDetail ? 220_000 : 180_000
@@ -153,11 +167,19 @@ export function planLocalSplatBudget(params: {
     heroGridLongEdge = params.highDetail ? 448 : 384
     heroTextureMaxEdge = params.highDetail ? 2048 : 1536
   } else {
-    maxViews = params.highDetail ? 10 : params.preferFallback ? 6 : 8
+    maxViews = params.highDetail
+      ? 10 + photoBurstBoost
+      : params.preferFallback
+        ? 6 + photoBurstBoost
+        : 8 + photoBurstBoost
     maxLongEdge = params.highDetail ? 448 : params.preferFallback ? 364 : 392
     maxTokens = params.highDetail ? 7_500 : params.preferFallback ? 3_800 : 5_000
-    maxSplats = params.highDetail ? 320_000 : 240_000
-    secondaryLongEdge = params.highDetail ? 960 : 784
+    maxSplats = params.highDetail
+      ? 320_000 + photoBurstBoost * 40_000
+      : 240_000 + photoBurstBoost * 40_000
+    secondaryLongEdge = params.highDetail
+      ? 960 + photoBurstBoost * 64
+      : 784 + photoBurstBoost * 64
     heroGridLongEdge = 518
     heroTextureMaxEdge = params.highDetail ? 3072 : 2048
   }
@@ -430,6 +452,7 @@ export async function generateLocalSplat(
     isMobile: profile.isMobile,
     preferFallback: profile.preferFallback,
     highDetail: Boolean(options?.highDetail),
+    isVideoClip,
   })
 
   const chosenIndices = selectViewsWithHeroAndParallax(
@@ -437,8 +460,9 @@ export async function generateLocalSplat(
     budget.maxViews,
     { isVideoClip },
   )
-  const selectedFrames = chosenIndices.map((idx) => keyframes[idx]!)
+  let selectedFrames = chosenIndices.map((idx) => keyframes[idx]!)
   const heroFrame = selectedFrames[0]!
+  const isPhotoBurst = !isVideoClip && selectedFrames.length >= 4
 
   beginRunBreadcrumb({
     kind: 'space',
@@ -513,10 +537,49 @@ export async function generateLocalSplat(
     // Wait for WebKit to unmap 100% of DA3 worker WASM heap before Worker 2 / synthesis
     await settleMemory(profile.isIOS || profile.isMobile, profile.isIOS ? 120 : 16)
 
+    // ——— Pose-aware secondary reordering (photo bursts have arbitrary file order) ———
+    // Walk secondary views around the scene by yaw so fusion + auto-tour fill a
+    // continuous orbit instead of jumping between unordered stills.
+    let da3Depths = inference.depths
+    let da3Confs = inference.confidences
+    let da3Extrinsics = inference.extrinsics
+    let da3Intrinsics = inference.intrinsics
+    if (selectedFrames.length > 2) {
+      const prelimGeo = buildAlignedSceneGeometry({
+        numViews: selectedFrames.length,
+        da3Width: budget.width,
+        da3Height: budget.height,
+        depths: da3Depths,
+        confidences: da3Confs,
+        extrinsics: da3Extrinsics,
+        intrinsics: da3Intrinsics,
+        confDropPercentile: 0.12,
+      })
+      const yawOrder = orderSecondaryViewIndicesByYaw(
+        prelimGeo.cameraTrajectory,
+        prelimGeo.heroLookTarget,
+      )
+      if (!yawOrder.every((v, i) => v === i)) {
+        const permuted = permuteMultiViewDa3Buffers({
+          order: yawOrder,
+          pixelsPerView: budget.width * budget.height,
+          depths: da3Depths,
+          confidences: da3Confs,
+          extrinsics: da3Extrinsics,
+          intrinsics: da3Intrinsics,
+        })
+        da3Depths = permuted.depths
+        da3Confs = permuted.confidences
+        da3Extrinsics = permuted.extrinsics
+        da3Intrinsics = permuted.intrinsics
+        selectedFrames = yawOrder.map((i) => selectedFrames[i]!)
+      }
+    }
+
     // ——— Stage 2: Ephemeral isolated DA2 Base q8 518px Hero depth refinement ———
     const da3PixelsPerView = budget.width * budget.height
-    const da3HeroDepth = inference.depths.subarray(0, da3PixelsPerView)
-    const da3HeroConf = inference.confidences.subarray(0, da3PixelsPerView)
+    const da3HeroDepth = da3Depths.subarray(0, da3PixelsPerView)
+    const da3HeroConf = da3Confs.subarray(0, da3PixelsPerView)
 
     let refinedDepth: Float32Array
     let refinedWidth: number
@@ -701,14 +764,21 @@ export async function generateLocalSplat(
       numViews: selectedFrames.length,
       da3Width: budget.width,
       da3Height: budget.height,
-      depths: inference.depths,
-      confidences: inference.confidences,
-      extrinsics: inference.extrinsics,
-      intrinsics: inference.intrinsics,
+      depths: da3Depths,
+      confidences: da3Confs,
+      extrinsics: da3Extrinsics,
+      intrinsics: da3Intrinsics,
       heroDepth: refinedDepth,
       heroDepthWidth: refinedWidth,
       heroDepthHeight: refinedHeight,
       confDropPercentile: 0.12,
+    })
+
+    const wideCoverageMode = shouldEnableWideCoverage({
+      baselineRatio: sceneGeo.baselineRatio,
+      angularSpanDeg: sceneGeo.angularSpanDeg,
+      numViews: selectedFrames.length,
+      isPhotoBurst,
     })
 
     const accumulator = new StreamingDisocclusionAccumulator({
@@ -720,6 +790,8 @@ export async function generateLocalSplat(
       maxSplats: budget.maxSplats,
       use2DGS: true,
       heroRgba: guideRgba,
+      wideCoverageMode,
+      rejectColorInconsistentGhosts: wideCoverageMode || isPhotoBurst,
     })
 
     const maxSharp = Math.max(
@@ -769,8 +841,8 @@ export async function generateLocalSplat(
             frameRgba,
             frameWidth: frameW,
             frameHeight: frameH,
-            da3Depth: inference.depths.subarray(dOff, dOff + da3PixelsPerView),
-            da3Conf: inference.confidences.subarray(dOff, dOff + da3PixelsPerView),
+            da3Depth: da3Depths.subarray(dOff, dOff + da3PixelsPerView),
+            da3Conf: da3Confs.subarray(dOff, dOff + da3PixelsPerView),
             da3Width: budget.width,
             da3Height: budget.height,
             sharpnessWeight,
@@ -853,6 +925,7 @@ export async function generateLocalSplat(
     const hybrid = accumulator.finalizeHybridPly()
     const recommendedNavMode = recommendedNavModeForBaseline(
       sceneGeo.baselineRatio,
+      sceneGeo.angularSpanDeg,
     )
 
     const heroCanvasForSurface = ownedHeroCanvas
@@ -867,7 +940,8 @@ export async function generateLocalSplat(
       medianDepth: sceneGeo.medianDepth,
       gridLongEdge: budget.heroGridLongEdge,
       tearRatio: HERO_TEAR_RATIO,
-      allowGrazingDiscard: accumulator.stats.wideAngleBackup > 500,
+      allowGrazingDiscard:
+        wideCoverageMode || accumulator.stats.wideAngleBackup > 500,
     }
 
     const exportMaxEdge = profile.isIOS ? 640 : 1024
@@ -917,9 +991,12 @@ export async function generateLocalSplat(
           : heroDepthRefined
             ? ' & DA2 Base'
             : ''
-      }${neuralFillApplied ? ' + MI-GAN fill' : ''} (${inference.device})`,
+      }${neuralFillApplied ? ' + MI-GAN fill' : ''}${
+        wideCoverageMode ? ' + wide-orbit coverage' : ''
+      } (${inference.device})`,
       heroAuxDepthApplied: heroAuxApplied,
       neuralFillApplied,
+      wideCoverageApplied: wideCoverageMode,
       device: inference.device,
       frameCount: selectedFrames.length,
       inferenceWidth: budget.width,
@@ -935,6 +1012,7 @@ export async function generateLocalSplat(
       heroLookTarget: sceneGeo.heroLookTarget,
       medianDepth: sceneGeo.medianDepth,
       baselineRatio: sceneGeo.baselineRatio,
+      angularSpanDeg: sceneGeo.angularSpanDeg,
       recommendedNavMode,
       isOpenCvCoords: false,
       heroSurface,

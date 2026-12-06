@@ -59,9 +59,9 @@ export default function SpaceUpload({
         <p className="hero-kicker">3D Gaussian Splatting · Virtual Space</p>
         <h1 className="brand">Photo3D Space</h1>
         <p className="hero-lede">
-          Drop a short panning video, an Apple Live Photo pair, multi-angle
-          photos, or a saved <code>.ply</code>/<code>.spz</code>/<code>.glb</code>{' '}
-          file — then explore the reconstructed 3D space.
+          Drop a short panning video, an Apple Live Photo pair, 6–12 multi-angle
+          photos around a space, or a saved <code>.ply</code>/<code>.spz</code>/
+          <code>.glb</code> file — then walk the reconstructed 3D orbit.
         </p>
 
         <div
@@ -85,11 +85,11 @@ export default function SpaceUpload({
           aria-label="Upload video, Live Photo, photos, or 3DGS splat file"
         >
           <span className="dropzone-title">
-            Drop video, Live Photo, 3DGS, or .glb file
+            Drop video, Live Photo, multi-angle photos, or 3DGS
           </span>
           <span className="dropzone-sub">
-            MP4 / MOV / WebM · Live Photo (.heic/.jpg + .mov) · .ply / .spz /
-            .sog / .splat / .glb
+            MP4 / MOV / WebM · Live Photo (.heic/.jpg + .mov) · multi-angle JPG /
+            PNG · .ply / .spz / .sog / .splat / .glb
           </span>
           <span className="dropzone-cta">Choose files</span>
         </div>

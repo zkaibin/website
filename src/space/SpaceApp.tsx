@@ -527,8 +527,11 @@ export default function SpaceApp({
         result.recommendedNavMode === 'orbit'
           ? 'Orbit/Parallax mode active (tap Mode: Orbit to Walk)'
           : 'Walk mode active'
+      const coverageHint = result.wideCoverageApplied
+        ? ` · ${Math.round(result.angularSpanDeg)}° multi-view orbit coverage`
+        : ''
       setStatusToast(
-        `Hero ${result.heroWidth}×${result.heroHeight} + ${result.splatCount.toLocaleString()} disocclusion splats ready in ${result.durationSec.toFixed(1)}s · ${modeHint}.`,
+        `Hero ${result.heroWidth}×${result.heroHeight} + ${result.splatCount.toLocaleString()} disocclusion splats ready in ${result.durationSec.toFixed(1)}s · ${modeHint}${coverageHint}.`,
       )
     } catch (err) {
       if (

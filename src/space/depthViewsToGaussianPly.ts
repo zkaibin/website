@@ -102,6 +102,8 @@ export interface AlignedSceneGeometry {
   avgFocal: number
   sceneRadius: number
   baselineRatio: number
+  /** Max horizontal camera arc around the Hero look target (degrees) */
+  angularSpanDeg: number
   confThreshold: number
 }
 
@@ -267,16 +269,156 @@ export function computeBaselineRatio(
 }
 
 /**
+ * Horizontal yaw (degrees) of a camera around a look-at target, measured in the
+ * XZ plane. 0° is the Hero optical-axis side (camera sits at higher Z than the
+ * look target, viewing along -Z); +90° is camera to the +X side of the subject.
+ */
+export function computeCameraYawDegrees(
+  camCenter: readonly [number, number, number],
+  lookTarget: readonly [number, number, number] = [0, 0, 0],
+): number {
+  const dx = camCenter[0] - lookTarget[0]
+  const dz = camCenter[2] - lookTarget[2]
+  return (Math.atan2(dx, dz) * 180) / Math.PI
+}
+
+/**
+ * Horizontal angular span (degrees) of cameras around a look-at target.
+ * Multi-angle photo bursts that walk around a playground / room typically
+ * exceed ~45° even when baselineRatio is only moderate.
+ *
+ * Uses the open yaw arc for ordinary walk-arounds. When cameras surround the
+ * subject (wrap-around gap no larger than the open arc), reports the covered
+ * ring `360 - maxGap` so full orbits score near 360°.
+ */
+export function computeAngularSpanDegrees(
+  camCenters: readonly (readonly [number, number, number])[],
+  lookTarget: readonly [number, number, number] = [0, 0, 0],
+): number {
+  if (camCenters.length < 2) return 0
+  const yaws = camCenters
+    .map((c) => computeCameraYawDegrees(c, lookTarget))
+    .sort((a, b) => a - b)
+  const openArc = yaws[yaws.length - 1]! - yaws[0]!
+  if (yaws.length < 3) return Math.max(0, Math.min(360, openArc))
+
+  let maxGap = 0
+  for (let i = 0; i < yaws.length - 1; i++) {
+    maxGap = Math.max(maxGap, yaws[i + 1]! - yaws[i]!)
+  }
+  const wrapGap = 360 - openArc
+  maxGap = Math.max(maxGap, wrapGap)
+  const covered = 360 - maxGap
+  // Surrounding ring: empty sector is not dominant → use covered span
+  if (wrapGap <= openArc * 0.65 && covered >= openArc) {
+    return Math.max(0, Math.min(360, covered))
+  }
+  return Math.max(0, Math.min(360, openArc))
+}
+
+/**
+ * Keep Hero at slot 0; sort secondary views by yaw so fusion + auto-tour
+ * walk around the scene instead of following arbitrary file order.
+ */
+export function orderSecondaryViewIndicesByYaw(
+  camCenters: readonly (readonly [number, number, number])[],
+  lookTarget: readonly [number, number, number] = [0, 0, 0],
+): number[] {
+  const n = camCenters.length
+  if (n <= 1) return n === 1 ? [0] : []
+  if (n === 2) return [0, 1]
+  const secondary = Array.from({ length: n - 1 }, (_, i) => i + 1)
+  secondary.sort((a, b) => {
+    const ya = computeCameraYawDegrees(camCenters[a]!, lookTarget)
+    const yb = computeCameraYawDegrees(camCenters[b]!, lookTarget)
+    return ya - yb
+  })
+  return [0, ...secondary]
+}
+
+/**
+ * Reorder multi-view DA3 buffers so View 0 stays Hero and secondary slots
+ * follow `order` (a permutation of `[0..numViews)` with `order[0] === 0`).
+ */
+export function permuteMultiViewDa3Buffers(params: {
+  order: readonly number[]
+  pixelsPerView: number
+  depths: Float32Array
+  confidences: Float32Array
+  extrinsics: Float32Array
+  intrinsics: Float32Array
+}): {
+  depths: Float32Array
+  confidences: Float32Array
+  extrinsics: Float32Array
+  intrinsics: Float32Array
+} {
+  const { order, pixelsPerView, depths, confidences, extrinsics, intrinsics } =
+    params
+  const n = order.length
+  if (n <= 1 || (order[0] === 0 && order.every((v, i) => v === i))) {
+    return { depths, confidences, extrinsics, intrinsics }
+  }
+
+  const outDepths = new Float32Array(n * pixelsPerView)
+  const outConf = new Float32Array(n * pixelsPerView)
+  const outExt = new Float32Array(n * 12)
+  const outInt = new Float32Array(n * 9)
+  for (let dst = 0; dst < n; dst++) {
+    const src = order[dst]!
+    outDepths.set(
+      depths.subarray(src * pixelsPerView, (src + 1) * pixelsPerView),
+      dst * pixelsPerView,
+    )
+    outConf.set(
+      confidences.subarray(src * pixelsPerView, (src + 1) * pixelsPerView),
+      dst * pixelsPerView,
+    )
+    outExt.set(extrinsics.subarray(src * 12, (src + 1) * 12), dst * 12)
+    outInt.set(intrinsics.subarray(src * 9, (src + 1) * 9), dst * 9)
+  }
+  return {
+    depths: outDepths,
+    confidences: outConf,
+    extrinsics: outExt,
+    intrinsics: outInt,
+  }
+}
+
+/**
+ * True when the capture spans enough angle / baseline for side-view 2DGS
+ * backup surfaces (multi-photo walk-arounds and wide pans).
+ */
+export function shouldEnableWideCoverage(params: {
+  baselineRatio: number
+  angularSpanDeg: number
+  numViews: number
+  isPhotoBurst?: boolean
+}): boolean {
+  const { baselineRatio, angularSpanDeg, numViews, isPhotoBurst } = params
+  if (numViews < 2) return false
+  if (baselineRatio >= 0.25) return true
+  if (angularSpanDeg >= 40) return true
+  if (isPhotoBurst && numViews >= 4 && (baselineRatio >= 0.14 || angularSpanDeg >= 28)) {
+    return true
+  }
+  return false
+}
+
+/**
  * Pick default navigation mode from camera baseline:
  * - Narrow-baseline Live Photos (`baselineRatio < 0.25`): `'orbit'` (Parallax / Orbit
  *   centered on Hero subject so users immediately enjoy crisp 3D depth without
  *   flying into void; Walk remains one tap away).
  * - Wide-baseline panning clips (`baselineRatio >= 0.25`): `'walk'`.
+ * - Multi-photo bursts with large angular span also default to `'walk'`.
  */
 export function recommendedNavModeForBaseline(
   baselineRatio: number,
+  angularSpanDeg = 0,
 ): 'orbit' | 'walk' {
-  return baselineRatio < 0.25 ? 'orbit' : 'walk'
+  if (baselineRatio >= 0.25 || angularSpanDeg >= 45) return 'walk'
+  return 'orbit'
 }
 
 /**
@@ -536,6 +678,10 @@ export function buildAlignedSceneGeometry(params: {
     heroPosition[2] - medianDepth,
   ]
   const baselineRatio = computeBaselineRatio(cameraTrajectory, medianDepth)
+  const angularSpanDeg = computeAngularSpanDegrees(
+    cameraTrajectory,
+    heroLookTarget,
+  )
 
   return {
     viewCameras,
@@ -552,6 +698,7 @@ export function buildAlignedSceneGeometry(params: {
     avgFocal,
     sceneRadius,
     baselineRatio,
+    angularSpanDeg,
     confThreshold,
   }
 }
@@ -917,11 +1064,19 @@ export function fitPhotometricGain(
   return gain
 }
 
+/** L1 RGB residual (0..3) after photometric gain that marks a moved subject */
+const COLOR_GHOST_L1 = 0.55
+
 /**
  * Streaming, memory-safe accumulator for secondary video frames in
  * Hero-Anchored Hybrid 3D Space. Processes ONE high-resolution secondary frame
  * at a time, gating every pixel against Hero View 0's depth buffer + tear mask
  * to eliminate primary-view blurring and dynamic-subject ghosting.
+ *
+ * Multi-photo / wide-coverage mode additionally emits side-angle backup
+ * surfaces so the space remains viewable when orbiting away from the Hero
+ * camera, while colour-inconsistent Hero overlaps are rejected as ghosts
+ * (kids / people who moved between stills).
  */
 export class StreamingDisocclusionAccumulator {
   private readonly geometry: AlignedSceneGeometry
@@ -933,6 +1088,8 @@ export class StreamingDisocclusionAccumulator {
   private readonly maxSplats: number
   private readonly use2DGS: boolean
   private readonly capacity: number
+  private readonly wideCoverageMode: boolean
+  private readonly rejectColorInconsistentGhosts: boolean
 
   private readonly vPos: Float32Array
   private readonly vCol: Float32Array
@@ -952,6 +1109,7 @@ export class StreamingDisocclusionAccumulator {
     synthesizedBackground: 0,
     rejectedHeroVisible: 0,
     rejectedDynamicGhost: 0,
+    rejectedColorGhost: 0,
     /** Gain applied to the most recently ingested secondary view (RGB) */
     photometricGain: [1, 1, 1] as [number, number, number],
   }
@@ -966,6 +1124,16 @@ export class StreamingDisocclusionAccumulator {
     use2DGS?: boolean
     /** Hero RGBA at heroWidth × heroHeight, used for photometric matching */
     heroRgba?: Uint8ClampedArray
+    /**
+     * Emit denser side-angle / out-of-frustum surfels for multi-photo
+     * walk-arounds so the space stays filled when orbiting off Hero.
+     */
+    wideCoverageMode?: boolean
+    /**
+     * Reject Hero-overlapping secondary pixels whose colour disagrees with
+     * the Hero photo after photometric matching (moved people / objects).
+     */
+    rejectColorInconsistentGhosts?: boolean
   }) {
     this.geometry = params.geometry
     this.heroRgba = params.heroRgba ?? null
@@ -975,7 +1143,10 @@ export class StreamingDisocclusionAccumulator {
     this.heroHeight = params.heroHeight
     this.maxSplats = Math.max(2_000, params.maxSplats)
     this.use2DGS = params.use2DGS ?? true
-    this.capacity = Math.round(this.maxSplats * 1.35)
+    this.wideCoverageMode = Boolean(params.wideCoverageMode)
+    this.rejectColorInconsistentGhosts =
+      params.rejectColorInconsistentGhosts ?? this.wideCoverageMode
+    this.capacity = Math.round(this.maxSplats * (this.wideCoverageMode ? 1.55 : 1.35))
 
     this.vPos = new Float32Array(this.capacity * 3)
     this.vCol = new Float32Array(this.capacity * 3)
@@ -1079,6 +1250,42 @@ export class StreamingDisocclusionAccumulator {
     }
 
     return fitPhotometricGain(hero, view, count)
+  }
+
+  /**
+   * Compare a secondary RGB sample (already gain-corrected) against the Hero
+   * photo at the same projected pixel. Large residuals imply a dynamic subject
+   * that moved between stills rather than a stable side-angle surface.
+   */
+  private isColorInconsistentWithHero(
+    wx: number,
+    wy: number,
+    wz: number,
+    r: number,
+    g: number,
+    b: number,
+  ): boolean {
+    const heroRgba = this.heroRgba
+    if (!heroRgba) return false
+    const zProj = -wz
+    if (zProj <= 1e-4) return false
+    const K = this.geometry.heroIntrinsicsNorm
+    const hu = (wx / zProj) * K.fxNorm + K.cxNorm
+    const hv = (-wy / zProj) * K.fyNorm + K.cyNorm
+    if (hu < 0 || hu >= 1 || hv < 0 || hv >= 1) return false
+    const hx = Math.min(
+      this.heroWidth - 1,
+      Math.max(0, Math.round(hu * (this.heroWidth - 1))),
+    )
+    const hy = Math.min(
+      this.heroHeight - 1,
+      Math.max(0, Math.round(hv * (this.heroHeight - 1))),
+    )
+    const ho = (hy * this.heroWidth + hx) * 4
+    const hr = heroRgba[ho]! / 255
+    const hg = heroRgba[ho + 1]! / 255
+    const hb = heroRgba[ho + 2]! / 255
+    return Math.abs(hr - r) + Math.abs(hg - g) + Math.abs(hb - b) > COLOR_GHOST_L1
   }
 
   private pushSplat(
@@ -1215,8 +1422,14 @@ export class StreamingDisocclusionAccumulator {
 
     const T = cam.camToAligned
     const [camX, camY, camZ] = cam.camCenter
-    const { minDepth, maxDepth, confThreshold, heroIntrinsicsNorm, baselineRatio } =
-      this.geometry
+    const {
+      minDepth,
+      maxDepth,
+      confThreshold,
+      heroIntrinsicsNorm,
+      baselineRatio,
+      angularSpanDeg,
+    } = this.geometry
 
     // Normalized intrinsics for this secondary frame's high-res pixel grid
     const fxHi = cam.intrinsicsNorm.fxNorm * frameWidth
@@ -1238,10 +1451,23 @@ export class StreamingDisocclusionAccumulator {
     const lenV = Math.hypot(vxv, vyv, vzv) || 1
     const cosCamAngle = Math.max(-1, Math.min(1, (vx0 * vxv + vy0 * vyv + vz0 * vzv) / (Math.abs(vz0) * lenV)))
     const camAngleDeg = (Math.acos(cosCamAngle) * 180) / Math.PI
-    const allowWideBackup = baselineRatio >= 0.25 && camAngleDeg > 18
+    const coverageEnabled =
+      this.wideCoverageMode ||
+      shouldEnableWideCoverage({
+        baselineRatio,
+        angularSpanDeg,
+        numViews: this.geometry.viewCameras.length,
+      })
+    // Multi-photo walk-arounds: start emitting side backups earlier (~12°) so
+    // orbiting off Hero reveals real secondary-view surfaces instead of voids.
+    const wideAngleFloor = coverageEnabled ? 12 : 18
+    const allowWideBackup =
+      coverageEnabled && camAngleDeg > wideAngleFloor
 
-    // Sample grid step: keep per-frame work snappy while retaining high-res pixels
-    const pixelStep = frameWidth * frameHeight > 450_000 ? 2 : 1
+    // Sample grid step: keep per-frame work snappy while retaining high-res pixels.
+    // Wide-coverage photo bursts keep denser sampling so side angles stay crisp.
+    const denseCap = coverageEnabled ? 720_000 : 450_000
+    const pixelStep = frameWidth * frameHeight > denseCap ? 2 : 1
     const footprintFactor = pixelStep === 1 ? 0.62 : 1.12
 
     const [gainR, gainG, gainB] = this.estimateViewPhotometricGain(
@@ -1312,9 +1538,25 @@ export class StreamingDisocclusionAccumulator {
           this.stats.rejectedDynamicGhost++
           continue
         }
+
+        const rgbaOff = (rowOff + x) * 4
+        const r = clampUnit((frameRgba[rgbaOff]! / 255) * gainR)
+        const g = clampUnit((frameRgba[rgbaOff + 1]! / 255) * gainG)
+        const b = clampUnit((frameRgba[rgbaOff + 2]! / 255) * gainB)
+
         if (cls === 'hero-visible') {
           if (!allowWideBackup) {
             this.stats.rejectedHeroVisible++
+            continue
+          }
+          // Moved subjects (kids, scooters) that still land near Hero depth but
+          // disagree in colour after photometric matching → reject as ghosts.
+          if (
+            this.rejectColorInconsistentGhosts &&
+            this.heroRgba &&
+            this.isColorInconsistentWithHero(wx, wy, wz, r, g, b)
+          ) {
+            this.stats.rejectedColorGhost++
             continue
           }
           // Slightly recess backup splat behind Hero mesh so it never z-fights on primary view,
@@ -1382,13 +1624,21 @@ export class StreamingDisocclusionAccumulator {
             ? Math.max(baseRadius * 0.55, Math.min(baseRadius * 1.45, dvLen * 0.65))
             : baseRadius
 
-        const rgbaOff = (rowOff + x) * 4
-        const r = clampUnit((frameRgba[rgbaOff]! / 255) * gainR)
-        const g = clampUnit((frameRgba[rgbaOff + 1]! / 255) * gainG)
-        const b = clampUnit((frameRgba[rgbaOff + 2]! / 255) * gainB)
         const opacity = cls === 'hero-tear-fill' ? 0.96 : maxJump > 0.08 ? 0.84 : 0.96
         const noveltyBoost =
-          cls === 'out-of-frustum' ? 1.35 : cls === 'disoccluded' ? 1.25 : 1.0
+          cls === 'out-of-frustum'
+            ? coverageEnabled
+              ? 1.55
+              : 1.35
+            : cls === 'disoccluded'
+              ? coverageEnabled
+                ? 1.4
+                : 1.25
+              : cls === 'hero-visible'
+                ? coverageEnabled
+                  ? 1.2
+                  : 1.0
+                : 1.0
         const score = Math.max(0.05, c) * sharpnessWeight * noveltyBoost
 
         this.pushSplat(

@@ -81,9 +81,11 @@ Tip: walk slowly around the subject (or shoot front + back + both sides). TripoS
 An isolated feature tab (**Video / Live Photo → 3D Space** / `?mode=space`, lazy-loaded so the existing single-photo pipeline stays untouched):
 
 1. Drop a short panning video (`.mp4` / `.mov` / `.webm`), an Apple Live Photo pair (`.heic` + `.mov` from Files/Finder), a multi-angle photo burst, or an existing 3DGS file (`.ply` / `.spz` / `.sog` / `.splat` / `.ksplat` / `.rad`) — or click **Try sample 3DGS space** for an instant on-device walkthrough.
-2. Client-side Laplacian sharpness scoring selects the crispest keyframes in the browser and inspects HEIC boxes for Apple auxiliary depth metadata.
-3. Click **On-device 3DGS (private)** to run [`onnx-community/depth-anything-v3-small`](https://huggingface.co/onnx-community/depth-anything-v3-small) (~100 MB, Apache-2.0, cached locally) inside an isolated ephemeral Web Worker (WebGPU on desktop, WASM on iOS Safari — freed immediately when done). It jointly predicts multi-view camera poses, intrinsics, depth, and confidence, then synthesizes surface-aligned anisotropic 3D Gaussian Splats (`.ply`) with voxel fusion entirely in your browser.
+2. Client-side Laplacian sharpness scoring selects the crispest keyframes in the browser and inspects HEIC boxes for Apple auxiliary depth metadata. Multi-angle stills prefer visual coverage over file order, then reorder by estimated camera yaw after pose estimation.
+3. Click **On-device 3DGS (private)** to run [`onnx-community/depth-anything-v3-small`](https://huggingface.co/onnx-community/depth-anything-v3-small) (~100 MB, Apache-2.0, cached locally) inside an isolated ephemeral Web Worker (WebGPU on desktop, WASM on iOS Safari — freed immediately when done). It jointly predicts multi-view camera poses, intrinsics, depth, and confidence, then synthesizes surface-aligned anisotropic 3D Gaussian Splats (`.ply`) with voxel fusion entirely in your browser. Wide multi-photo / walk-around captures enable **wide-orbit coverage**: denser side-angle backup surfels, photometric ghost rejection for moving people, and Walk navigation when the camera arc is large enough.
 4. Explore the space in real time via [`@sparkjsdev/spark`](https://github.com/sparkjsdev/spark/) (WebGL2) with first-person **Walk / Fly** (`WASD`, `Q`/`E`, drag-to-look, double-click teleport, mobile thumbstick + gyro), **Orbit** toggle, **Auto tour**, **Flip up**, and **Download PLY / SPZ** export.
+
+Tip for true 360° rooms: walk slowly around the space (or shoot 6–12 stills spanning as much of a circle as you can). Coverage outside the photographed arcs is filled heuristically; angles you never captured cannot be reconstructed from thin air.
 
 ### Paper Tools — Batch Worksheet Handwriting Cleaner → PDF
 

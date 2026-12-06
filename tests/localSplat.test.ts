@@ -4,16 +4,21 @@ import {
   basisToQuaternion,
   buildAlignedSceneGeometry,
   classifySecondaryPointAgainstHero,
+  computeAngularSpanDegrees,
   computeBaselineRatio,
+  computeCameraYawDegrees,
   computeDepthAdaptiveCellKey,
   computeHeroFovY,
   depthViewsToGaussianPly,
   invertAffine44,
   isPlyOpenGlYUp,
   LN_SCALE_2DGS_ZERO,
+  orderSecondaryViewIndicesByYaw,
   parsePlyCameraMeta,
   parsePlyVertexCount,
+  permuteMultiViewDa3Buffers,
   recommendedNavModeForBaseline,
+  shouldEnableWideCoverage,
   StreamingDisocclusionAccumulator,
 } from '../src/space/depthViewsToGaussianPly'
 import { buildHeroTearMask } from '../src/space/heroDepthRefine'
@@ -81,6 +86,92 @@ describe('Camera FOV, baseline & nav defaults', () => {
     const panRatio = computeBaselineRatio(panTraj, 2.0)
     assert.ok(panRatio >= 0.25)
     assert.equal(recommendedNavModeForBaseline(panRatio), 'walk')
+  })
+
+  it('measures camera yaw / angular span and enables wide-orbit coverage for multi-photo walk-arounds', () => {
+    assert.ok(Math.abs(computeCameraYawDegrees([0, 0, 0], [0, 0, -2]) - 0) < 1e-6)
+    assert.ok(Math.abs(computeCameraYawDegrees([2, 0, -2], [0, 0, -2]) - 90) < 1e-4)
+    assert.ok(Math.abs(computeCameraYawDegrees([-2, 0, -2], [0, 0, -2]) + 90) < 1e-4)
+
+    const walkAround: Array<[number, number, number]> = [
+      [0, 0, 0],
+      [1.2, 0, -0.4],
+      [2.0, 0, -1.2],
+      [2.2, 0, -2.4],
+    ]
+    const span = computeAngularSpanDegrees(walkAround, [0, 0, -2])
+    assert.ok(span > 45, `expected wide angular span, got ${span}`)
+    assert.equal(
+      shouldEnableWideCoverage({
+        baselineRatio: 0.18,
+        angularSpanDeg: span,
+        numViews: 4,
+        isPhotoBurst: true,
+      }),
+      true,
+    )
+    assert.equal(
+      shouldEnableWideCoverage({
+        baselineRatio: 0.05,
+        angularSpanDeg: 12,
+        numViews: 3,
+        isPhotoBurst: false,
+      }),
+      false,
+    )
+    assert.equal(
+      shouldEnableWideCoverage({
+        baselineRatio: 0.16,
+        angularSpanDeg: 32,
+        numViews: 7,
+        isPhotoBurst: true,
+      }),
+      true,
+    )
+    assert.equal(recommendedNavModeForBaseline(0.1, 60), 'walk')
+  })
+
+  it('orders secondary views by yaw and permutes DA3 buffers while keeping Hero at slot 0', () => {
+    const cams: Array<[number, number, number]> = [
+      [0, 0, 0], // Hero · 0°
+      [2, 0, -2], // +90°
+      [-2, 0, -2], // -90°
+      [0.5, 0, -0.2], // small +yaw (~15°)
+    ]
+    const order = orderSecondaryViewIndicesByYaw(cams, [0, 0, -2])
+    assert.equal(order[0], 0)
+    // Secondary ascending yaw: -90° (2), ~15° (3), +90° (1)
+    assert.deepEqual(order, [0, 2, 3, 1])
+
+    const pixels = 4
+    const depths = new Float32Array([
+      1, 1, 1, 1, // v0
+      2, 2, 2, 2, // v1
+      3, 3, 3, 3, // v2
+      4, 4, 4, 4, // v3
+    ])
+    const conf = new Float32Array(depths.length).fill(1)
+    const extrinsics = new Float32Array(4 * 12)
+    const intrinsics = new Float32Array(4 * 9)
+    for (let v = 0; v < 4; v++) {
+      extrinsics[v * 12] = v + 1
+      intrinsics[v * 9] = (v + 1) * 10
+    }
+    const permuted = permuteMultiViewDa3Buffers({
+      order,
+      pixelsPerView: pixels,
+      depths,
+      confidences: conf,
+      extrinsics,
+      intrinsics,
+    })
+    assert.deepEqual([...permuted.depths], [1, 1, 1, 1, 3, 3, 3, 3, 4, 4, 4, 4, 2, 2, 2, 2])
+    assert.equal(permuted.extrinsics[0], 1)
+    assert.equal(permuted.extrinsics[12], 3)
+    assert.equal(permuted.extrinsics[24], 4)
+    assert.equal(permuted.extrinsics[36], 2)
+    assert.equal(permuted.intrinsics[0], 10)
+    assert.equal(permuted.intrinsics[9], 30)
   })
 })
 
@@ -269,6 +360,59 @@ describe('Depth-adaptive deduplication & Hero visibility/ghost gating', () => {
     assert.ok(hybrid.splatCount > 0)
     assert.equal(parsePlyVertexCount(hybrid.plyBytes), hybrid.splatCount)
 
+    // Wide-coverage with a strongly side-looking camera should emit Hero-overlapping backups
+    const sideDepths = new Float32Array(2 * hw)
+    sideDepths.fill(2.0, 0, hw)
+    sideDepths.fill(2.0, hw, 2 * hw)
+    const sideExt = new Float32Array([
+      1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0,
+      // ~40° yaw: camera translated along +X and slightly forward
+      1, 0, 0, -1.2, 0, 1, 0, 0, 0, 0, 1, 0.4,
+    ])
+    const sideGeo = buildAlignedSceneGeometry({
+      numViews: 2,
+      da3Width: w,
+      da3Height: h,
+      depths: sideDepths,
+      confidences,
+      extrinsics: sideExt,
+      intrinsics,
+      heroDepth,
+      heroDepthWidth: w,
+      heroDepthHeight: h,
+    })
+    const wideAcc = new StreamingDisocclusionAccumulator({
+      geometry: {
+        ...sideGeo,
+        baselineRatio: Math.max(0.3, sideGeo.baselineRatio),
+        angularSpanDeg: Math.max(50, sideGeo.angularSpanDeg),
+      },
+      heroDepth,
+      heroTearMask,
+      heroWidth: w,
+      heroHeight: h,
+      maxSplats: 10_000,
+      use2DGS: true,
+      wideCoverageMode: true,
+      rejectColorInconsistentGhosts: false,
+    })
+    wideAcc.ingestSecondaryFrame({
+      viewIndex: 1,
+      frameRgba: secRgba,
+      frameWidth: 32,
+      frameHeight: 32,
+      da3Depth: sideDepths.subarray(hw, 2 * hw),
+      da3Conf: confidences.subarray(hw, 2 * hw),
+      da3Width: w,
+      da3Height: h,
+      sharpnessWeight: 1.0,
+    })
+    assert.ok(
+      wideAcc.stats.wideAngleBackup + wideAcc.stats.outOfFrustum + wideAcc.stats.disoccluded >
+        0,
+      'Wide-coverage mode should emit side-angle / out-of-frustum / disocclusion surfels',
+    )
+
     const heroRgba = new Uint8ClampedArray(32 * 32 * 4).fill(180)
     const exported = acc.buildPure2DgsExportPly({
       heroRgba,
@@ -362,8 +506,36 @@ describe('planLocalSplatBudget, Q-chunking & selectUniformIndices', () => {
       isMobile: true,
       preferFallback: true,
       highDetail: false,
+      isVideoClip: true,
     })
     assert.ok(ios.maxViews <= 6)
+
+    const photoBurst = planLocalSplatBudget({
+      availableViews: 7,
+      aspectRatio: 4 / 3,
+      isIOS: false,
+      isMobile: false,
+      preferFallback: false,
+      highDetail: false,
+      isVideoClip: false,
+    })
+    const videoBudget = planLocalSplatBudget({
+      availableViews: 7,
+      aspectRatio: 4 / 3,
+      isIOS: false,
+      isMobile: false,
+      preferFallback: false,
+      highDetail: false,
+      isVideoClip: true,
+    })
+    assert.ok(
+      photoBurst.maxViews >= videoBudget.maxViews,
+      'Photo bursts should reserve at least as many views as video clips',
+    )
+    assert.ok(
+      photoBurst.maxSplats >= videoBudget.maxSplats,
+      'Photo bursts should allow a denser splat budget for orbit coverage',
+    )
     assert.ok(ios.width >= 280, `expected higher Q-chunked iOS width >= 280, got ${ios.width}`)
     assert.equal(ios.width % 14, 0)
     assert.equal(ios.height % 14, 0)
