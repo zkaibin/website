@@ -41,29 +41,86 @@ function fitEdge(
   }
 }
 
+function drawBitmap(
+  bitmap: CanvasImageSource & { width: number; height: number },
+  maxEdge: number,
+): HTMLCanvasElement {
+  const { width, height } = fitEdge(bitmap.width, bitmap.height, maxEdge)
+  const canvas = document.createElement('canvas')
+  canvas.width = width
+  canvas.height = height
+  const ctx = canvas.getContext('2d')
+  if (!ctx) throw new Error('2D canvas unavailable.')
+  ctx.fillStyle = '#ffffff'
+  ctx.fillRect(0, 0, width, height)
+  ctx.imageSmoothingEnabled = true
+  ctx.imageSmoothingQuality = 'high'
+  ctx.drawImage(bitmap, 0, 0, width, height)
+  return canvas
+}
+
 async function blobToCanvas(
   blob: Blob,
   maxEdge: number,
 ): Promise<HTMLCanvasElement> {
-  const bitmap = await createImageBitmap(blob, {
-    imageOrientation: 'from-image',
-  })
+  // `from-image` applies EXIF orientation (iPhone camera roll). Older WebKit
+  // builds can reject the options object, so fall back before giving up.
   try {
-    const { width, height } = fitEdge(bitmap.width, bitmap.height, maxEdge)
-    const canvas = document.createElement('canvas')
-    canvas.width = width
-    canvas.height = height
-    const ctx = canvas.getContext('2d')
-    if (!ctx) throw new Error('2D canvas unavailable.')
-    ctx.fillStyle = '#ffffff'
-    ctx.fillRect(0, 0, width, height)
-    ctx.imageSmoothingEnabled = true
-    ctx.imageSmoothingQuality = 'high'
-    ctx.drawImage(bitmap, 0, 0, width, height)
-    return canvas
-  } finally {
-    bitmap.close()
+    const bitmap = await createImageBitmap(blob, {
+      imageOrientation: 'from-image',
+    })
+    try {
+      return drawBitmap(bitmap, maxEdge)
+    } finally {
+      bitmap.close()
+    }
+  } catch {
+    try {
+      const bitmap = await createImageBitmap(blob)
+      try {
+        return drawBitmap(bitmap, maxEdge)
+      } finally {
+        bitmap.close()
+      }
+    } catch {
+      return drawImageElement(blob, maxEdge)
+    }
   }
+}
+
+function drawImageElement(blob: Blob, maxEdge: number): Promise<HTMLCanvasElement> {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(blob)
+    const img = new Image()
+    img.onload = () => {
+      URL.revokeObjectURL(url)
+      try {
+        const { width, height } = fitEdge(
+          img.naturalWidth,
+          img.naturalHeight,
+          maxEdge,
+        )
+        const canvas = document.createElement('canvas')
+        canvas.width = width
+        canvas.height = height
+        const ctx = canvas.getContext('2d')
+        if (!ctx) throw new Error('2D canvas unavailable.')
+        ctx.fillStyle = '#ffffff'
+        ctx.fillRect(0, 0, width, height)
+        ctx.imageSmoothingEnabled = true
+        ctx.imageSmoothingQuality = 'high'
+        ctx.drawImage(img, 0, 0, width, height)
+        resolve(canvas)
+      } catch (err) {
+        reject(err instanceof Error ? err : new Error('Could not decode image'))
+      }
+    }
+    img.onerror = () => {
+      URL.revokeObjectURL(url)
+      reject(new Error('Could not decode image'))
+    }
+    img.src = url
+  })
 }
 
 /**
@@ -134,8 +191,12 @@ export async function ingestWorksheetFiles(
         height: canvas.height,
       })
     } catch (err) {
+      const heic =
+        /heic|heif/i.test(file.type) || /\.(heic|heif)$/i.test(lower)
       warnings.push(
-        `${file.name}: ${err instanceof Error ? err.message : 'could not decode image'}`,
+        heic
+          ? `${file.name}: this browser cannot decode HEIC. On iPhone use Scan with camera, or export the photo as JPEG.`
+          : `${file.name}: ${err instanceof Error ? err.message : 'could not decode image'}`,
       )
     }
   }

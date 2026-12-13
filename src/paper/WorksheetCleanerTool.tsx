@@ -10,7 +10,12 @@ import { downloadBlob } from '../lib/capture'
 import type { DeviceProfile } from '../lib/device'
 import { releaseCanvas } from '../lib/memory'
 import {
+  detectPageQuad,
+  shouldOfferCropReview,
+} from './pageDetect'
+import {
   ingestWorksheetFiles,
+  nextPageId,
   processWorksheetPage,
   rgbaToCanvas,
   rgbaToJpegBytes,
@@ -18,6 +23,14 @@ import {
   type DecodedPaperPage,
   type PreparedSourcePixels,
 } from './pageIngest'
+import ScanFlow, {
+  type AcceptedScanPage,
+  type ScanReviewItem,
+} from './ScanFlow'
+import {
+  applyDocumentFilter,
+  type DocumentFilter,
+} from './scanFilter'
 import {
   buildPdfFromJpegs,
   DEFAULT_PDF_OPTIONS,
@@ -55,6 +68,9 @@ interface WorksheetPageItem {
   undoStack: Uint8Array[]
   redoStack: Uint8Array[]
   thumbUrl: string
+  documentFilter: DocumentFilter
+  /** True when this page was perspective-cropped from a photo. */
+  cropped: boolean
 }
 
 interface Props {
@@ -86,9 +102,26 @@ const PRESET_META: Array<{ id: CleanPresetId; label: string; hint: string }> = [
   },
 ]
 
+function finishClean(
+  result: CleanWorksheetResult,
+  filter: DocumentFilter,
+): CleanWorksheetResult {
+  if (filter === 'color') return result
+  return {
+    ...result,
+    cleanedRgba: applyDocumentFilter(
+      result.cleanedRgba,
+      result.width,
+      result.height,
+      filter,
+    ),
+  }
+}
+
 function buildPageItem(
   decoded: DecodedPaperPage,
   settings: CleanSettings,
+  filter: DocumentFilter = 'color',
 ): WorksheetPageItem {
   const { source, result } = processWorksheetPage(
     decoded.rawCanvas,
@@ -97,11 +130,12 @@ function buildPageItem(
     settings,
     null,
   )
+  const filtered = finishClean(result, filter)
   const manualEditMask = new Uint8Array(source.width * source.height)
   const thumbUrl = rgbaToThumbDataUrl(
-    result.cleanedRgba,
-    result.width,
-    result.height,
+    filtered.cleanedRgba,
+    filtered.width,
+    filtered.height,
   )
   return {
     id: decoded.id,
@@ -111,11 +145,33 @@ function buildPageItem(
     deskewDeg: 0,
     settings: { ...settings },
     source,
-    result,
+    result: filtered,
     manualEditMask,
     undoStack: [],
     redoStack: [],
     thumbUrl,
+    documentFilter: filter,
+    cropped: false,
+  }
+}
+
+/** iOS Safari often ignores `<a download>` for PDF blobs; the share sheet saves it. */
+async function sharePdfIfNeeded(
+  blob: Blob,
+  fileName: string,
+  isIOS: boolean,
+): Promise<'shared' | 'cancelled' | 'unavailable'> {
+  if (!isIOS || typeof navigator.share !== 'function' || typeof navigator.canShare !== 'function') {
+    return 'unavailable'
+  }
+  const file = new File([blob], fileName, { type: 'application/pdf' })
+  if (!navigator.canShare({ files: [file] })) return 'unavailable'
+  try {
+    await navigator.share({ files: [file], title: fileName })
+    return 'shared'
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') return 'cancelled'
+    return 'unavailable'
   }
 }
 
@@ -142,10 +198,15 @@ export default function WorksheetCleanerTool({ profile }: Props) {
   const [busyMessage, setBusyMessage] = useState<string | null>(null)
   const [exportingPdf, setExportingPdf] = useState(false)
   const [statusToast, setStatusToast] = useState<string | null>(null)
+  const [scanSession, setScanSession] = useState<
+    | null
+    | { kind: 'camera' }
+    | { kind: 'review'; items: ScanReviewItem[]; replaceId?: string }
+  >(null)
 
   const fileInputRef = useRef<HTMLInputElement>(null)
-  const cameraInputRef = useRef<HTMLInputElement>(null)
   const pagesRef = useRef<WorksheetPageItem[]>([])
+  const pdfTouchedRef = useRef(false)
 
   useEffect(() => {
     pagesRef.current = pages
@@ -210,12 +271,63 @@ export default function WorksheetCleanerTool({ profile }: Props) {
           },
         )
         if (decoded.length > 0) {
-          appendDecodedPages(decoded)
-          setStatusToast(
-            warnings.length > 0
-              ? `Added ${decoded.length} page${decoded.length === 1 ? '' : 's'}. ${warnings[0]}`
-              : `Cleaned ${decoded.length} page${decoded.length === 1 ? '' : 's'} — ready to inspect or export PDF.`,
-          )
+          const immediate: DecodedPaperPage[] = []
+          const review: ScanReviewItem[] = []
+          const weakNames: string[] = []
+          for (const page of decoded) {
+            const ctx = page.rawCanvas.getContext('2d', { willReadFrequently: true })
+            if (!ctx) {
+              immediate.push(page)
+              continue
+            }
+            try {
+              const pixels = ctx.getImageData(
+                0,
+                0,
+                page.rawCanvas.width,
+                page.rawCanvas.height,
+              )
+              const detection = detectPageQuad(
+                pixels.data,
+                page.rawCanvas.width,
+                page.rawCanvas.height,
+              )
+              if (shouldOfferCropReview(detection)) {
+                review.push({
+                  canvas: page.rawCanvas,
+                  fileName: page.fileName,
+                  detection,
+                  keepOnCancel: false,
+                })
+              } else {
+                immediate.push(page)
+                if (!detection.fillsFrame && detection.confidence < 0.45) {
+                  weakNames.push(page.fileName)
+                }
+              }
+            } catch {
+              immediate.push(page)
+            }
+          }
+          if (immediate.length > 0) appendDecodedPages(immediate)
+          if (review.length > 0) {
+            setScanSession({ kind: 'review', items: review })
+          }
+          const weakNote =
+            weakNames.length > 0
+              ? ` Couldn't find page edges on ${weakNames[0]} — added the full photo.`
+              : ''
+          if (review.length > 0 && immediate.length === 0) {
+            setStatusToast(
+              `Review the detected page edges, then add ${review.length === 1 ? 'the page' : `${review.length} pages`}.`,
+            )
+          } else if (decoded.length > 0) {
+            setStatusToast(
+              warnings.length > 0
+                ? `Added ${immediate.length} page${immediate.length === 1 ? '' : 's'}. ${warnings[0]}`
+                : `Added ${immediate.length || review.length} page${(immediate.length || review.length) === 1 ? '' : 's'}.${weakNote}${review.length > 0 ? ' Adjust the outlined pages next.' : ' Ready to inspect or export PDF.'}`,
+            )
+          }
         } else if (warnings.length > 0) {
           setStatusToast(warnings[0]!)
         }
@@ -272,6 +384,7 @@ export default function WorksheetCleanerTool({ profile }: Props) {
         deskewDeg?: number
         manualEditMask?: Uint8Array
         pushUndo?: boolean
+        documentFilter?: DocumentFilter
       },
     ) => {
       if (!activePage) return
@@ -284,6 +397,7 @@ export default function WorksheetCleanerTool({ profile }: Props) {
           const nextSettings = patch.settings ?? page.settings
           const nextRot = patch.rotationDeg ?? page.rotationDeg
           const nextDeskew = patch.deskewDeg ?? page.deskewDeg
+          const nextFilter = patch.documentFilter ?? page.documentFilter
           const geometryChanged =
             nextRot !== page.rotationDeg ||
             nextDeskew !== page.deskewDeg ||
@@ -322,6 +436,7 @@ export default function WorksheetCleanerTool({ profile }: Props) {
               nextEditMask,
             )
           }
+          nextResult = finishClean(nextResult, nextFilter)
 
           const thumbUrl = rgbaToThumbDataUrl(
             nextResult.cleanedRgba,
@@ -334,6 +449,7 @@ export default function WorksheetCleanerTool({ profile }: Props) {
             rotationDeg: nextRot,
             deskewDeg: nextDeskew,
             settings: nextSettings,
+            documentFilter: nextFilter,
             source: nextSource,
             result: nextResult,
             manualEditMask: nextEditMask,
@@ -368,6 +484,7 @@ export default function WorksheetCleanerTool({ profile }: Props) {
   const applySettingsToAllPages = () => {
     if (!activePage || pages.length <= 1) return
     const targetSettings = { ...activePage.settings }
+    const targetFilter = activePage.documentFilter
     setBusyMessage(`Applying settings to all ${pages.length} pages…`)
     window.setTimeout(() => {
       try {
@@ -397,18 +514,20 @@ export default function WorksheetCleanerTool({ profile }: Props) {
             const nextMask = geometryChanged
               ? new Uint8Array(processed.source.width * processed.source.height)
               : page.manualEditMask
+            const filtered = finishClean(processed.result, targetFilter)
             return {
               ...page,
               settings: { ...targetSettings },
+              documentFilter: targetFilter,
               source: processed.source,
-              result: processed.result,
+              result: filtered,
               manualEditMask: nextMask,
               undoStack: geometryChanged ? [] : page.undoStack,
               redoStack: geometryChanged ? [] : page.redoStack,
               thumbUrl: rgbaToThumbDataUrl(
-                processed.result.cleanedRgba,
-                processed.result.width,
-                processed.result.height,
+                filtered.cleanedRgba,
+                filtered.width,
+                filtered.height,
               ),
             }
           }),
@@ -436,20 +555,21 @@ export default function WorksheetCleanerTool({ profile }: Props) {
           page.settings,
           null,
         )
+        const filtered = finishClean(processed.result, page.documentFilter)
         return {
           ...page,
           rotationDeg: nextRot,
           source: processed.source,
-          result: processed.result,
+          result: filtered,
           manualEditMask: new Uint8Array(
             processed.source.width * processed.source.height,
           ),
           undoStack: [],
           redoStack: [],
           thumbUrl: rgbaToThumbDataUrl(
-            processed.result.cleanedRgba,
-            processed.result.width,
-            processed.result.height,
+            filtered.cleanedRgba,
+            filtered.width,
+            filtered.height,
           ),
         }
       }),
@@ -505,12 +625,15 @@ export default function WorksheetCleanerTool({ profile }: Props) {
         const prevMask = page.undoStack[page.undoStack.length - 1]!
         const nextUndo = page.undoStack.slice(0, -1)
         const nextRedo = [...page.redoStack, page.manualEditMask]
-        const nextResult = cleanWorksheetRgba(
-          page.source.rgba,
-          page.source.width,
-          page.source.height,
-          page.settings,
-          prevMask,
+        const nextResult = finishClean(
+          cleanWorksheetRgba(
+            page.source.rgba,
+            page.source.width,
+            page.source.height,
+            page.settings,
+            prevMask,
+          ),
+          page.documentFilter,
         )
         return {
           ...page,
@@ -537,12 +660,15 @@ export default function WorksheetCleanerTool({ profile }: Props) {
         const restoredMask = page.redoStack[page.redoStack.length - 1]!
         const nextRedo = page.redoStack.slice(0, -1)
         const nextUndo = [...page.undoStack, page.manualEditMask]
-        const nextResult = cleanWorksheetRgba(
-          page.source.rgba,
-          page.source.width,
-          page.source.height,
-          page.settings,
-          restoredMask,
+        const nextResult = finishClean(
+          cleanWorksheetRgba(
+            page.source.rgba,
+            page.source.width,
+            page.source.height,
+            page.settings,
+            restoredMask,
+          ),
+          page.documentFilter,
         )
         return {
           ...page,
@@ -604,9 +730,11 @@ export default function WorksheetCleanerTool({ profile }: Props) {
     try {
       const blob = await buildPdfBlob()
       const fileName = sanitizePdfFilename(pdfFileName)
-      await downloadBlob(blob, fileName)
+      const shared = await sharePdfIfNeeded(blob, fileName, Boolean(profile?.isIOS))
+      if (shared === 'cancelled') return
+      if (shared === 'unavailable') await downloadBlob(blob, fileName)
       setStatusToast(
-        `Exported ${fileName} (${pages.length} page${pages.length === 1 ? '' : 's'}, ${(blob.size / 1024).toFixed(0)} KB).`,
+        `${shared === 'shared' ? 'Shared' : 'Exported'} ${fileName} (${pages.length} page${pages.length === 1 ? '' : 's'}, ${(blob.size / 1024).toFixed(0)} KB).`,
       )
     } catch (err) {
       console.error(err)
@@ -665,6 +793,111 @@ export default function WorksheetCleanerTool({ profile }: Props) {
     }
   }
 
+  const acceptScannedPage = (payload: AcceptedScanPage) => {
+    if (payload.replaceId) {
+      setPages((prev) =>
+        prev.map((page) => {
+          if (page.id !== payload.replaceId) return page
+          if (page.rawCanvas !== payload.canvas) releaseCanvas(page.rawCanvas)
+          const built = buildPageItem(
+            {
+              id: page.id,
+              fileName: page.fileName,
+              rawCanvas: payload.canvas,
+              width: payload.canvas.width,
+              height: payload.canvas.height,
+            },
+            page.settings,
+            payload.filter,
+          )
+          return {
+            ...built,
+            id: page.id,
+            cropped: payload.cropped || page.cropped,
+          }
+        }),
+      )
+      setStatusToast(payload.cropped ? 'Updated the cropped page.' : 'Updated this page.')
+      return
+    }
+
+    const hadPages = pagesRef.current.length > 0
+    const built = buildPageItem(
+      {
+        id: nextPageId(),
+        fileName: payload.fileName,
+        rawCanvas: payload.canvas,
+        width: payload.canvas.width,
+        height: payload.canvas.height,
+      },
+      pagesRef.current[0]?.settings ?? DEFAULT_CLEAN_SETTINGS,
+      payload.filter,
+    )
+    built.cropped = payload.cropped
+    setPages((prev) => [...prev, built])
+    setStatusToast(
+      payload.cropped
+        ? 'Added the flattened page. Scan another or export the PDF.'
+        : 'Added the full photo.',
+    )
+    if (!hadPages) {
+      setActiveId(built.id)
+      const base = payload.fileName.replace(/\.[^.]+$/, '')
+      setPdfFileName(`${base || 'scan'}-clean`)
+    }
+    if (payload.cropped && !pdfTouchedRef.current && !hadPages) {
+      setPdfOptions((prev) => ({
+        ...prev,
+        pageSize: payload.suggestedPageSize,
+        orientation: 'auto',
+        margin: 'none',
+      }))
+    }
+  }
+
+  const openRecrop = () => {
+    if (!activePage) return
+    const ctx = activePage.rawCanvas.getContext('2d', {
+      willReadFrequently: true,
+    })
+    if (!ctx) return
+    const pixels = ctx.getImageData(
+      0,
+      0,
+      activePage.rawCanvas.width,
+      activePage.rawCanvas.height,
+    )
+    const detection = detectPageQuad(
+      pixels.data,
+      activePage.rawCanvas.width,
+      activePage.rawCanvas.height,
+    )
+    setScanSession({
+      kind: 'review',
+      replaceId: activePage.id,
+      items: [
+        {
+          canvas: activePage.rawCanvas,
+          fileName: activePage.fileName,
+          detection,
+          keepOnCancel: true,
+        },
+      ],
+    })
+  }
+
+  const scanOverlay = scanSession ? (
+    <ScanFlow
+      profile={profile}
+      initialPhase={scanSession.kind}
+      queue={scanSession.kind === 'review' ? scanSession.items : []}
+      replaceId={scanSession.kind === 'review' ? scanSession.replaceId : undefined}
+      pageCount={pages.length}
+      onAccept={acceptScannedPage}
+      onClose={() => setScanSession(null)}
+    />
+  ) : null
+
   const hiddenInputs = (
     <>
       <input
@@ -675,14 +908,6 @@ export default function WorksheetCleanerTool({ profile }: Props) {
         hidden
         onChange={onFileInputChange}
       />
-      <input
-        ref={cameraInputRef}
-        type="file"
-        accept="image/*"
-        capture="environment"
-        hidden
-        onChange={onFileInputChange}
-      />
     </>
   )
 
@@ -690,6 +915,7 @@ export default function WorksheetCleanerTool({ profile }: Props) {
   if (pages.length === 0) {
     return (
       <section className="hero paper-hero" aria-label="Worksheet scanner and cleaner">
+        {scanOverlay}
         <div className="hero-atmosphere paper-atmosphere" aria-hidden="true" />
         <div className="hero-grain" aria-hidden="true" />
         {hiddenInputs}
@@ -740,7 +966,7 @@ export default function WorksheetCleanerTool({ profile }: Props) {
             <button
               type="button"
               className="btn ghost"
-              onClick={() => cameraInputRef.current?.click()}
+              onClick={() => setScanSession({ kind: 'camera' })}
             >
               Scan with camera
             </button>
@@ -756,6 +982,7 @@ export default function WorksheetCleanerTool({ profile }: Props) {
           <div className="paper-feature-pills" aria-label="Key capabilities">
             <span>Removes blue, red &amp; green ink + highlighters</span>
             <span>Erases graphite pencil working steps</span>
+            <span>Finds page edges &amp; flattens the photo</span>
             <span>Flattens shadows &amp; whitens paper</span>
             <span>Manual brush &amp; box touch-up</span>
             <span>Multi-page A4 / Letter / 2-up PDF</span>
@@ -793,6 +1020,7 @@ export default function WorksheetCleanerTool({ profile }: Props) {
       onDragOver={(e) => e.preventDefault()}
       onDrop={onDrop}
     >
+      {scanOverlay}
       {hiddenInputs}
 
       <header className="paper-topbar">
@@ -823,7 +1051,7 @@ export default function WorksheetCleanerTool({ profile }: Props) {
           <button
             type="button"
             className="btn ghost paper-sm-btn"
-            onClick={() => cameraInputRef.current?.click()}
+            onClick={() => setScanSession({ kind: 'camera' })}
           >
             Camera
           </button>
@@ -1335,6 +1563,37 @@ export default function WorksheetCleanerTool({ profile }: Props) {
                 <span>Auto-trim dark desk edges</span>
               </label>
 
+              <span className="paper-sub-label">Document look</span>
+              <div className="paper-seg-group" role="group" aria-label="Document filter">
+                {(
+                  [
+                    ['color', 'Color'],
+                    ['enhance', 'Enhanced'],
+                    ['bw', 'Black & white'],
+                  ] as Array<[DocumentFilter, string]>
+                ).map(([id, label]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    className={`btn ghost paper-chip ${
+                      activePage.documentFilter === id ? 'is-active' : ''
+                    }`}
+                    onClick={() =>
+                      updateActivePage(() => ({ documentFilter: id }))
+                    }
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                className="btn ghost paper-full-btn"
+                onClick={openRecrop}
+              >
+                Adjust page edges
+              </button>
+
               <label className="studio-slider">
                 <span>Deskew</span>
                 <input
@@ -1396,9 +1655,10 @@ export default function WorksheetCleanerTool({ profile }: Props) {
                       className={`btn ghost studio-pill ${
                         pdfOptions.pageSize === id ? 'is-active' : ''
                       }`}
-                      onClick={() =>
+                      onClick={() => {
+                        pdfTouchedRef.current = true
                         setPdfOptions((prev) => ({ ...prev, pageSize: id }))
-                      }
+                      }}
                     >
                       {label}
                     </button>
@@ -1422,9 +1682,10 @@ export default function WorksheetCleanerTool({ profile }: Props) {
                       className={`btn ghost studio-pill ${
                         pdfOptions.orientation === id ? 'is-active' : ''
                       }`}
-                      onClick={() =>
+                      onClick={() => {
+                        pdfTouchedRef.current = true
                         setPdfOptions((prev) => ({ ...prev, orientation: id }))
-                      }
+                      }}
                     >
                       {label}
                     </button>
@@ -1436,9 +1697,10 @@ export default function WorksheetCleanerTool({ profile }: Props) {
                       className={`btn ghost studio-pill ${
                         pdfOptions.pagesPerSheet === n ? 'is-active' : ''
                       }`}
-                      onClick={() =>
+                      onClick={() => {
+                        pdfTouchedRef.current = true
                         setPdfOptions((prev) => ({ ...prev, pagesPerSheet: n }))
-                      }
+                      }}
                     >
                       {n === 1 ? '1 / sheet' : '2-up'}
                     </button>
@@ -1462,9 +1724,10 @@ export default function WorksheetCleanerTool({ profile }: Props) {
                       className={`btn ghost studio-pill ${
                         pdfOptions.margin === id ? 'is-active' : ''
                       }`}
-                      onClick={() =>
+                      onClick={() => {
+                        pdfTouchedRef.current = true
                         setPdfOptions((prev) => ({ ...prev, margin: id }))
-                      }
+                      }}
                     >
                       {label}
                     </button>
