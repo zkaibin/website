@@ -91,10 +91,11 @@ Tip for true 360° rooms: walk slowly around the space (or shoot 6–12 stills s
 
 An extensible study & paper utility tab (**Paper Tools** / `?mode=paper`, lazy-loaded via `src/paper/toolsRegistry.ts` so additional worksheet/study tools can be registered cleanly in the future):
 
-1. Drop a batch of student paper photos/scans (`.jpg` / `.png` / `.webp` or scanned `.pdf`), capture pages from a phone camera, or click **Try 2-page sample worksheet**.
-2. Runs 100% in-browser illumination flattening & paper whitening, blue/red/green pen & highlighter removal (preserving printed black text underneath highlighters), graphite pencil working-step removal, and optional connected-component black-pen working-step cleanup while preserving printed questions, answer lines, tables, and diagrams.
-3. Inspect results with **Split compare** or **Removed mask**, fine-tune with **Erase / Restore brush & box** touch-up tools (with Undo/Redo), rotate/deskew/reorder pages, and apply settings across the whole batch.
-4. Export a print-ready multi-page **PDF** (`A4` / `Letter` / `Fit`, `Auto` / `Portrait` / `Landscape`, margins, and `1 / sheet` or `2-up` layout) or open directly for printing.
+1. Drop a batch of student paper photos/scans (`.jpg` / `.png` / `.webp` or scanned `.pdf`), click **Scan with camera**, or click **Try 2-page sample worksheet**.
+2. Camera scan (and angled photos you upload) detects the four page corners in the browser, shows them as draggable handles, and perspective-warps the sheet to a flat upright page before the PDF is built. A live edge outline is drawn on the camera preview. If detection is unsure, use the full photo or drag the corners. Optional **Enhanced** and **Black & white** document filters sit alongside the handwriting cleaner. Heavy detection stays inside the Paper tab and only runs when you scan or open a photo.
+3. Runs 100% in-browser illumination flattening & paper whitening, blue/red/green pen & highlighter removal (preserving printed black text underneath highlighters), graphite pencil working-step removal, and optional connected-component black-pen working-step cleanup while preserving printed questions, answer lines, tables, and diagrams.
+4. Inspect results with **Split compare** or **Removed mask**, fine-tune with **Erase / Restore brush & box** touch-up tools (with Undo/Redo), rotate/deskew/reorder pages, and apply settings across the whole batch.
+5. Export a print-ready multi-page **PDF** (`A4` / `Letter` / `Fit`, `Auto` / `Portrait` / `Landscape`, margins, and `1 / sheet` or `2-up` layout) or open directly for printing. Cropped scans pick A4, Letter, or a fitted page from the sheet's aspect, in the matching orientation.
 
 ### Local GLB API (optional standalone dev server in `server/`)
 
