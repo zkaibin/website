@@ -1,10 +1,10 @@
 import {
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type PointerEvent as ReactPointerEvent,
 } from 'react'
-import { createPortal } from 'react-dom'
 import type { DeviceProfile } from '../lib/device'
 import { releaseCanvas } from '../lib/memory'
 import {
@@ -86,6 +86,8 @@ export default function ScanFlow({
   const itemsRef = useRef(items)
   const indexRef = useRef(index)
   const closedRef = useRef(false)
+  const dialogRef = useRef<HTMLDialogElement>(null)
+  const closeAllRef = useRef<() => void>(() => {})
 
   useEffect(() => {
     itemsRef.current = items
@@ -230,6 +232,31 @@ export default function ScanFlow({
     }
     onClose()
   }
+
+  const dismiss = () => {
+    const dialog = dialogRef.current
+    if (dialog?.open) dialog.close()
+    else closeAll()
+  }
+
+  useLayoutEffect(() => {
+    closeAllRef.current = closeAll
+    const dialog = dialogRef.current
+    if (!dialog || closedRef.current) return
+    if (!dialog.open) dialog.showModal()
+    const handleDialogClose = () => {
+      closeAllRef.current()
+    }
+    dialog.addEventListener('close', handleDialogClose)
+    return () => {
+      dialog.removeEventListener('close', handleDialogClose)
+    }
+  })
+
+  useEffect(() => {
+    if (phase !== 'camera' || !cameraReady) return
+    document.getElementById('paper-scan-shutter')?.focus()
+  }, [phase, cameraReady])
 
   const advanceAfterAccept = () => {
     setCorners(null)
@@ -388,8 +415,12 @@ export default function ScanFlow({
     setItems((prev) => prev.map((entry, i) => (i === index ? nextItem : entry)))
   }
 
-  return createPortal(
-    <div className="paper-scan-overlay" role="dialog" aria-modal="true" aria-label="Scan a page">
+  return (
+    <dialog
+      ref={dialogRef}
+      className="paper-scan-overlay"
+      aria-labelledby="paper-scan-heading"
+    >
       <input
         ref={fileRef}
         type="file"
@@ -417,11 +448,11 @@ export default function ScanFlow({
       {phase === 'camera' ? (
         <div className="paper-scan-shell">
           <header className="paper-scan-bar">
-            <button type="button" className="btn ghost paper-sm-btn" onClick={closeAll}>
+            <button type="button" className="btn ghost paper-sm-btn" onClick={dismiss}>
               {pageCount + accepted > 0 ? 'Done' : 'Cancel'}
             </button>
             <div className="paper-scan-title">
-              <strong>Scan a page</strong>
+              <h1 id="paper-scan-heading">Scan a page</h1>
               <span>{liveLabel}</span>
             </div>
             <button
@@ -480,6 +511,7 @@ export default function ScanFlow({
             </button>
             <button
               type="button"
+              id="paper-scan-shutter"
               className="paper-scan-shutter"
               aria-label="Capture page"
               disabled={!cameraReady || Boolean(busy)}
@@ -520,18 +552,17 @@ export default function ScanFlow({
             setPhase('camera')
           }}
           onAdd={() => void commit(false)}
-          onClose={closeAll}
+          onClose={dismiss}
         />
       ) : (
         <div className="paper-scan-shell">
           <p className="paper-scan-center-note">Nothing to review.</p>
-          <button type="button" className="btn ghost" onClick={closeAll}>
+          <button type="button" className="btn ghost" onClick={dismiss}>
             Close
           </button>
         </div>
       )}
-    </div>,
-    document.body,
+    </dialog>
   )
 }
 
@@ -688,11 +719,11 @@ function ReviewStage({
   return (
     <div className="paper-scan-shell">
       <header className="paper-scan-bar">
-        <button type="button" className="btn ghost paper-sm-btn" onClick={onClose} disabled={Boolean(busy)}>
-          Cancel
-        </button>
-        <div className="paper-scan-title">
-          <strong>Adjust the page edges</strong>
+          <button type="button" className="btn ghost paper-sm-btn" onClick={onClose} disabled={Boolean(busy)}>
+            Cancel
+          </button>
+          <div className="paper-scan-title">
+            <h1 id="paper-scan-heading">Adjust the page edges</h1>
           <span className={low ? 'is-warn' : 'is-good'}>
             {low
               ? 'Low confidence — drag the corners, or use the full photo'
@@ -804,6 +835,7 @@ function ReviewStage({
               type="button"
               className={`btn paper-sm-btn ${low ? 'ghost' : 'primary'}`}
               onClick={onAdd}
+              autoFocus
               disabled={Boolean(busy)}
             >
               {busy ? busy : 'Add page'}
