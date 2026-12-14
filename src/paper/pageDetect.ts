@@ -619,9 +619,7 @@ function boundaryPoints(mask: Uint8Array, w: number, h: number): ScanPoint[] {
 
 function convexHull(points: ScanPoint[]): ScanPoint[] {
   if (points.length < 4) return points.slice()
-  const pts = points
-    .slice()
-    .sort((a, b) => (a.x === b.x ? a.y - b.y : a.x - b.x))
+  const pts = points.toSorted((a, b) => (a.x === b.x ? a.y - b.y : a.x - b.x))
   const unique: ScanPoint[] = []
   for (const p of pts) {
     const prev = unique[unique.length - 1]
