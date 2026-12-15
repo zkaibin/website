@@ -1421,6 +1421,9 @@ input {
 }
 
 .paper-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
   padding: 0.28rem 0.58rem;
   font-size: 0.76rem;
 }
