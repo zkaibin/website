@@ -37,7 +37,7 @@ export default function ModeSwitch({
         onClick={() => onSelectMode('paper')}
       >
         Paper Tools
-        <span className="mode-badge mode-badge-mint">PDF</span>
+        <span className="mode-badge mode-badge-mint">Tools</span>
       </button>
     </nav>
   )

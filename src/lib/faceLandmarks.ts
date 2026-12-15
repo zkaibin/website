@@ -23,7 +23,16 @@ export interface SubjectFrame {
   framed: number
 }
 
+export interface DetectedFaceBox {
+  x1: number
+  y1: number
+  x2: number
+  y2: number
+  score: number
+}
+
 let sessionsPromise: Promise<{ det: Session; lm: Session }> | null = null
+let detectorPromise: Promise<Session> | null = null
 
 async function loadSessions(): Promise<{ det: Session; lm: Session }> {
   if (!sessionsPromise) {
@@ -41,13 +50,34 @@ async function loadSessions(): Promise<{ det: Session; lm: Session }> {
       ])
       const det = await ort.InferenceSession.create(detBytes, { executionProviders: ['wasm'] })
       const lm = await ort.InferenceSession.create(lmBytes, { executionProviders: ['wasm'] })
+      detectorPromise = Promise.resolve(det)
       return { det, lm }
     })()
     sessionsPromise.catch(() => {
       sessionsPromise = null
+      detectorPromise = null
     })
   }
   return sessionsPromise
+}
+
+async function loadDetector(): Promise<Session> {
+  if (detectorPromise) return detectorPromise
+  detectorPromise = (async () => {
+    const ort: OrtModule = await import('onnxruntime-web/webgpu')
+    try {
+      ort.env.wasm.numThreads = 1
+      ort.env.wasm.proxy = false
+    } catch {
+      /* ignore */
+    }
+    const detBytes = await fetchBinarySingleBuffer(DETECTOR_URL, undefined)
+    return ort.InferenceSession.create(detBytes, { executionProviders: ['wasm'] })
+  })()
+  detectorPromise.catch(() => {
+    detectorPromise = null
+  })
+  return detectorPromise
 }
 
 function canvasRgb(source: CanvasImageSource, w: number, h: number): Uint8ClampedArray {
@@ -64,6 +94,48 @@ function canvasRgb(source: CanvasImageSource, w: number, h: number): Uint8Clampe
   } finally {
     c.width = 0
     c.height = 0
+  }
+}
+
+/**
+ * Detect the highest-confidence face with UltraFace RFB-320.
+ * Returns axis-aligned box in source pixel coordinates, or null.
+ */
+export async function detectLargestFace(
+  source: HTMLCanvasElement,
+): Promise<DetectedFaceBox | null> {
+  try {
+    const det = await loadDetector()
+    const ort = (await import('onnxruntime-web/webgpu')) as OrtModule
+    const sw = source.width
+    const sh = source.height
+    const small = canvasRgb(source, 320, 240)
+    const detInput = new Float32Array(3 * 240 * 320)
+    for (let i = 0; i < 240 * 320; i++) {
+      detInput[i] = (small[i * 4]! - 127) / 128
+      detInput[240 * 320 + i] = (small[i * 4 + 1]! - 127) / 128
+      detInput[2 * 240 * 320 + i] = (small[i * 4 + 2]! - 127) / 128
+    }
+    const detOut = await det.run({
+      [det.inputNames[0]!]: new ort.Tensor('float32', detInput, [1, 3, 240, 320]),
+    })
+    const scores = detOut[det.outputNames[0]!]!.data as Float32Array
+    const boxes = detOut[det.outputNames[1]!]!.data as Float32Array
+    let best = 0
+    for (let i = 1; i < scores.length / 2; i++) {
+      if (scores[i * 2 + 1]! > scores[best * 2 + 1]!) best = i
+    }
+    const score = scores[best * 2 + 1]!
+    if (score < DETECTOR_MIN_SCORE) return null
+    return {
+      x1: boxes[best * 4]! * sw,
+      y1: boxes[best * 4 + 1]! * sh,
+      x2: boxes[best * 4 + 2]! * sw,
+      y2: boxes[best * 4 + 3]! * sh,
+      score,
+    }
+  } catch {
+    return null
   }
 }
 

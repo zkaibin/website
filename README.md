@@ -8,6 +8,8 @@ Optional standalone **local GLB API** (`server/`) runs the same TripoSR ONNX pat
 
 **Privacy:** 100% in-browser — depth estimation, 3D mesh generation, and 3DGS virtual space reconstruction run on-device and never upload your photos or videos.
 
+**Paper Tools** also includes an on-device **IC Photo** helper for Singapore ICA passport / NRIC photos (`?mode=paper&tool=ic-photo`): auto-frame to 35×45 mm and export a 400×514 JPEG for e-Services.
+
 ## Deploy (GitHub Pages)
 
 CI builds `dist/` and deploys via [`.github/workflows/deploy-pages.yml`](.github/workflows/deploy-pages.yml) on every push to `main` (Source: **GitHub Actions**).
