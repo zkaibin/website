@@ -1952,3 +1952,241 @@ input {
     max-height: 56vh;
   }
 }
+
+/* ——— Singapore ICA IC Photo ——— */
+
+.ic-atmosphere {
+  background:
+    radial-gradient(ellipse 70% 50% at 82% 16%, rgba(120, 196, 255, 0.16), transparent 55%),
+    radial-gradient(ellipse 55% 45% at 14% 78%, rgba(61, 255, 192, 0.12), transparent 50%),
+    radial-gradient(ellipse 90% 70% at 50% 50%, #0f2230 0%, var(--bg0) 70%);
+}
+
+.ic-camera,
+.ic-workspace {
+  min-height: 100vh;
+  min-height: 100dvh;
+  padding: 4.1rem clamp(0.75rem, 2vw, 1.35rem) 1.5rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+  background:
+    radial-gradient(ellipse 70% 35% at 50% 0%, rgba(120, 196, 255, 0.08), transparent 60%),
+    var(--bg0);
+}
+
+.ic-camera-bar,
+.ic-topbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+.ic-camera-bar h2,
+.ic-topbar h2 {
+  margin: 0;
+  font-size: 1.2rem;
+  letter-spacing: -0.02em;
+}
+
+.ic-kicker {
+  margin: 0 0 0.15rem;
+  font-size: 0.72rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.ic-camera-actions,
+.ic-topbar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.ic-camera-stage {
+  position: relative;
+  margin: 0 auto;
+  width: min(28rem, 100%);
+  aspect-ratio: 35 / 45;
+  border-radius: 1rem;
+  overflow: hidden;
+  background: #061018;
+  border: 1px solid var(--line);
+}
+
+.ic-camera-video {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.ic-camera-video.is-mirrored {
+  transform: scaleX(-1);
+}
+
+.ic-camera-guide {
+  pointer-events: none;
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  background: radial-gradient(
+    ellipse 48% 42% at 50% 42%,
+    transparent 62%,
+    rgba(4, 12, 18, 0.55) 63%
+  );
+}
+
+.ic-camera-frame {
+  width: 58%;
+  aspect-ratio: 35 / 45;
+  border: 1.5px solid rgba(255, 255, 255, 0.78);
+  border-radius: 0.35rem;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.25);
+}
+
+.ic-camera-note,
+.ic-camera-error {
+  position: absolute;
+  inset: auto 1rem 1rem;
+  text-align: center;
+  color: var(--text);
+  background: rgba(6, 16, 24, 0.82);
+  border-radius: 0.65rem;
+  padding: 0.75rem 0.9rem;
+}
+
+.ic-camera-error {
+  display: grid;
+  gap: 0.65rem;
+  justify-items: center;
+}
+
+.ic-camera-hint {
+  margin: 0 auto;
+  max-width: 34rem;
+  text-align: center;
+  color: var(--muted);
+  font-size: 0.86rem;
+  line-height: 1.45;
+}
+
+.ic-capture-btn {
+  align-self: center;
+  min-width: 10rem;
+}
+
+.ic-edit-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 22rem) minmax(0, 1fr);
+  gap: 1.1rem;
+  align-items: start;
+}
+
+.ic-preview-pane {
+  display: grid;
+  gap: 0.55rem;
+  justify-items: center;
+}
+
+.ic-preview-canvas {
+  width: min(20rem, 100%);
+  aspect-ratio: 400 / 514;
+  border-radius: 0.55rem;
+  border: 1px solid var(--line);
+  background: #fff;
+  cursor: grab;
+  touch-action: none;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.28);
+}
+
+.ic-preview-canvas:active {
+  cursor: grabbing;
+}
+
+.ic-preview-caption {
+  margin: 0;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+
+.ic-side {
+  display: grid;
+  gap: 1rem;
+}
+
+.ic-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.55rem;
+  align-items: center;
+}
+
+.ic-controls .btn.is-active {
+  border-color: rgba(61, 255, 192, 0.55);
+  color: var(--mint);
+}
+
+.ic-zoom {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.55rem;
+  color: var(--muted);
+  font-size: 0.84rem;
+}
+
+.ic-zoom-btns {
+  display: inline-flex;
+  gap: 0.35rem;
+}
+
+.ic-zoom-btns .btn {
+  min-width: 2.4rem;
+  padding-inline: 0.55rem;
+}
+
+.ic-checklist {
+  list-style: none;
+  margin: 0;
+  padding: 0.85rem 1rem;
+  border: 1px solid var(--line);
+  border-radius: 0.85rem;
+  background: rgba(11, 21, 32, 0.72);
+  display: grid;
+  gap: 0.45rem;
+  font-size: 0.86rem;
+  color: var(--muted);
+}
+
+.ic-checklist li.is-ok {
+  color: var(--mint);
+}
+
+.ic-checklist li.is-warn {
+  color: #ffc27a;
+}
+
+.ic-disclaimer {
+  margin: 0;
+  font-size: 0.78rem;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.ic-disclaimer a {
+  color: var(--text);
+}
+
+@media (max-width: 820px) {
+  .ic-edit-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .ic-preview-canvas {
+    width: min(18rem, 88vw);
+  }
+}
